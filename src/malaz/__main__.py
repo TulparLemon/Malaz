@@ -391,6 +391,12 @@ def _warn_ignored_options(args: argparse.Namespace, modus: str) -> None:
             "--cli/--evaluate-Modus und werden ignoriert.",
             file=sys.stderr,
         )
+    if modus != "evaluate" and getattr(args, "no_remediate", False):
+        print(
+            "Hinweis: --no-remediate gilt nur im --evaluate --with-av-Modus "
+            "mit MALAZ_LAB_MODE=1 und wird ignoriert.",
+            file=sys.stderr,
+        )
     if modus in ("cli", "evaluate") and args.files:
         ziel = (
             "hinter --cli"
@@ -449,6 +455,14 @@ def main(argv: list[str] | None = None) -> int:
         "--with-av",
         action="store_true",
         help="Korpus-Messung mit Defender/ClamAV (Standard für --evaluate)",
+    )
+    parser.add_argument(
+        "--no-remediate",
+        action="store_true",
+        help=(
+            "Defender-Quarantaene bei --evaluate --with-av abschalten "
+            "(nur isoliertes Labor; erfordert MALAZ_LAB_MODE=1)"
+        ),
     )
     parser.add_argument("--report", metavar="OUT.html", help="write an HTML5 report (CLI mode)")
     parser.add_argument(
@@ -534,7 +548,24 @@ def main(argv: list[str] | None = None) -> int:
         from .evaluation import build_dispatcher, evaluate
 
         with_av = not args.static_only
-        dispatcher = build_dispatcher(with_av=with_av)
+        disable_remediation = bool(args.no_remediate)
+        if disable_remediation and not with_av:
+            print(
+                "FEHLER: --no-remediate darf nicht mit --static-only "
+                "kombiniert werden.",
+                file=sys.stderr,
+            )
+            return 2
+        if disable_remediation and os.environ.get("MALAZ_LAB_MODE") != "1":
+            print(
+                "FEHLER: --no-remediate ist nur im isolierten Labor erlaubt "
+                "(erfordert Umgebungsvariable MALAZ_LAB_MODE=1).",
+                file=sys.stderr,
+            )
+            return 2
+        dispatcher = build_dispatcher(
+            with_av=with_av, disable_remediation=disable_remediation
+        )
         _print_engines(dispatcher)
         return evaluate(
             Path(args.evaluate[0]),
@@ -543,6 +574,7 @@ def main(argv: list[str] | None = None) -> int:
             report_path=Path(args.report) if args.report else None,
             dispatcher=dispatcher,
             with_av=with_av,
+            disable_remediation=disable_remediation,
             json_path=Path(args.json) if args.json else None,
         )
 

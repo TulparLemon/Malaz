@@ -39,6 +39,15 @@ $logPath = Join-Path $OutDir 'sandbox.log'
 $status = 'error'
 $exitCode = 1
 $manifestSha = ''
+$engineProfile = 'static_only'
+$guestMode = 'sandbox'
+$noRemediate = $false
+$runId = ''
+$avEngines = 'disabled'
+$defenderSigVersion = ''
+$defenderSigDateUtc = ''
+$clamavSigVersion = ''
+$clamavSigDateUtc = ''
 $samplesExtracted = 0
 $hashMismatches = 0
 $errorDetail = ''
@@ -205,6 +214,16 @@ try {
     $manifestSha = [string]$cfg.manifest_sha256
     $zipPassword = [string]$cfg.zip_password
     $autoShutdown = [bool]$cfg.auto_shutdown
+    $engineProfile = [string]$cfg.engine_profile
+    if ($cfg.PSObject.Properties['guest_mode'] -and -not [string]::IsNullOrWhiteSpace([string]$cfg.guest_mode)) {
+        $guestMode = [string]$cfg.guest_mode
+    }
+    if ($cfg.PSObject.Properties['no_remediate']) {
+        $noRemediate = [bool]$cfg.no_remediate
+    }
+    if ($cfg.PSObject.Properties['run_id'] -and $null -ne $cfg.run_id) {
+        $runId = [string]$cfg.run_id
+    }
 
     if ([string]::IsNullOrEmpty($zipPassword)) {
         $status = 'custody_failed'
@@ -212,10 +231,34 @@ try {
         $errorDetail = 'zip_password in sandbox_cfg.json is empty'
         throw $errorDetail
     }
-    if ([string]$cfg.engine_profile -ne 'static_only') {
+    if ($guestMode -notin @('sandbox', 'proxmox')) {
         $status = 'custody_failed'
         $exitCode = 3
-        $errorDetail = "unsupported engine_profile: $($cfg.engine_profile)"
+        $errorDetail = "unsupported guest_mode: $guestMode"
+        throw $errorDetail
+    }
+    if ($engineProfile -notin @('static_only', 'with_av')) {
+        $status = 'custody_failed'
+        $exitCode = 3
+        $errorDetail = "unsupported engine_profile: $engineProfile"
+        throw $errorDetail
+    }
+    if ($guestMode -eq 'sandbox' -and $engineProfile -eq 'with_av') {
+        $status = 'custody_failed'
+        $exitCode = 3
+        $errorDetail = 'engine_profile=with_av is not allowed in sandbox guest_mode'
+        throw $errorDetail
+    }
+    if ($engineProfile -eq 'static_only' -and $noRemediate) {
+        $status = 'custody_failed'
+        $exitCode = 3
+        $errorDetail = 'no_remediate=true is incompatible with engine_profile=static_only'
+        throw $errorDetail
+    }
+    if ($guestMode -eq 'proxmox' -and ($runId -notmatch '^[0-9a-f]{32}$')) {
+        $status = 'custody_failed'
+        $exitCode = 3
+        $errorDetail = "invalid or missing run_id for proxmox guest_mode: $runId"
         throw $errorDetail
     }
 
@@ -225,12 +268,21 @@ try {
     $guardOut = Join-Path $OutDir 'guard.json'
 
     $guardArgs = @{
-        SandboxGuest   = $true
-        SkipEicar      = $true
         ManifestPath   = $manifestPath
         ManifestSha256 = $manifestSha
         OutputDir      = $OutDir
         JsonOut        = $guardOut
+    }
+    if ($guestMode -eq 'proxmox') {
+        $guardArgs['ProxmoxGuest'] = $true
+        if ($engineProfile -eq 'with_av') {
+            $guardArgs['ExpectDefenderRtpOff'] = $true
+        } else {
+            $guardArgs['SkipEicar'] = $true
+        }
+    } else {
+        $guardArgs['SandboxGuest'] = $true
+        $guardArgs['SkipEicar'] = $true
     }
     if (-not [string]::IsNullOrWhiteSpace($GuardStatePath)) {
         $guardArgs['StatePath'] = $GuardStatePath
@@ -462,10 +514,22 @@ try {
     }
     Write-LabLog "Step 1 passed: custody verified (malicious=$($maliciousEntries.Count), benign=$($benignEntries.Count))"
 
-    # Step 2: Run Malaz evaluation (--static-only)
+    # Step 2: Run Malaz evaluation (static_only or with_av)
     $csvOut = Join-Path $OutDir 'results.csv'
     $jsonOut = Join-Path $OutDir 'eval.json'
-    & $malazExe --evaluate $workBadDir $benignInDir --static-only --csv $csvOut --json $jsonOut
+    $evalArgs = @('--evaluate', $workBadDir, $benignInDir)
+    if ($engineProfile -eq 'with_av') {
+        $evalArgs += '--with-av'
+        if ($noRemediate) {
+            $env:MALAZ_LAB_MODE = '1'
+            $evalArgs += '--no-remediate'
+        }
+    } else {
+        $evalArgs += '--static-only'
+    }
+    $evalArgs += @('--csv', $csvOut, '--json', $jsonOut)
+
+    & $malazExe @evalArgs
     $evalRc = $LASTEXITCODE
     if ($evalRc -ne 0) {
         $status = 'eval_failed'
@@ -473,7 +537,39 @@ try {
         $errorDetail = "Malaz.exe --evaluate exited with code $evalRc"
         throw $errorDetail
     }
-    Write-LabLog "Step 2 passed: Malaz.exe --evaluate succeeded"
+
+    # Read compact AV engine summary from eval.json (best-effort) so the Proxmox
+    # controller does not need to fetch full eval.json over QGA by default.
+    $avEngines = if ($engineProfile -eq 'static_only') { 'disabled' } else { 'unknown' }
+    if (Test-Path -LiteralPath $jsonOut -PathType Leaf) {
+        try {
+            $evalObj = Get-Content -LiteralPath $jsonOut -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($evalObj.PSObject.Properties['mode'] -and $evalObj.mode -and $evalObj.mode.PSObject.Properties['av_engines'] -and $evalObj.mode.av_engines) {
+                $avEngines = [string]$evalObj.mode.av_engines
+            }
+        } catch { }
+    }
+    if ($engineProfile -eq 'with_av') {
+        try {
+            $mpKey = 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Signature Updates'
+            if (Test-Path -LiteralPath $mpKey) {
+                $mpProps = Get-ItemProperty -LiteralPath $mpKey -ErrorAction SilentlyContinue
+                if ($mpProps -and $mpProps.PSObject.Properties['AVSignatureVersion'] -and $mpProps.AVSignatureVersion) {
+                    $defenderSigVersion = [string]$mpProps.AVSignatureVersion
+                }
+                if ($mpProps -and $mpProps.PSObject.Properties['SignaturesLastUpdated'] -and $mpProps.SignaturesLastUpdated) {
+                    try {
+                        $ftBytes = [byte[]]$mpProps.SignaturesLastUpdated
+                        if ($ftBytes.Length -eq 8) {
+                            $ft = [BitConverter]::ToInt64($ftBytes, 0)
+                            $defenderSigDateUtc = [DateTime]::FromFileTimeUtc($ft).ToString('yyyy-MM-dd')
+                        }
+                    } catch { }
+                }
+            }
+        } catch { }
+    }
+    Write-LabLog "Step 2 passed: Malaz.exe --evaluate succeeded (profile=$engineProfile, av_engines=$avEngines)"
 
     $status = 'ok'
     $exitCode = 0
@@ -490,17 +586,34 @@ try {
         Flush-LabLog
     }
     $finishedUtc = (Get-Date).ToUniversalTime().ToString('o')
+    $outputSha256 = [ordered]@{}
+    foreach ($outName in @('guard.json', 'results.csv', 'eval.json')) {
+        $outFile = Join-Path $OutDir $outName
+        if (Test-Path -LiteralPath $outFile -PathType Leaf) {
+            try {
+                $outputSha256[$outName] = (Get-FileHash -LiteralPath $outFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            } catch { }
+        }
+    }
     $doneObj = [ordered]@{
-        schema_version    = 1
-        status            = $status
-        engine_profile    = 'static_only'
-        exit_code         = $exitCode
-        manifest_sha256   = $manifestSha
-        samples_extracted = $samplesExtracted
-        hash_mismatches   = $hashMismatches
-        started_utc       = $startedUtc
-        finished_utc      = $finishedUtc
-        error             = $errorDetail
+        schema_version        = 1
+        status                = $status
+        engine_profile        = $engineProfile
+        guest_mode            = $guestMode
+        run_id                = $runId
+        av_engines            = $avEngines
+        defender_sig_version  = $defenderSigVersion
+        defender_sig_date_utc = $defenderSigDateUtc
+        clamav_sig_version    = $clamavSigVersion
+        clamav_sig_date_utc   = $clamavSigDateUtc
+        exit_code             = $exitCode
+        manifest_sha256       = $manifestSha
+        samples_extracted     = $samplesExtracted
+        hash_mismatches       = $hashMismatches
+        output_sha256         = $outputSha256
+        started_utc           = $startedUtc
+        finished_utc          = $finishedUtc
+        error                 = $errorDetail
     }
     $doneJson = $doneObj | ConvertTo-Json -Depth 6
     $doneTmp = Join-Path $OutDir 'DONE.json.tmp'
