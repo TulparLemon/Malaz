@@ -52,6 +52,8 @@ param(
     [string]$CheckpointName = "",
     [switch]$SkipEicar,
     [switch]$SandboxGuest,
+    [switch]$ProxmoxGuest,
+    [switch]$ExpectDefenderRtpOff,
     [string]$JsonOut = ""
 )
 
@@ -289,27 +291,164 @@ function Get-SandboxGuestLiveState {
     return [pscustomobject]$state
 }
 
-$source = if ($SandboxGuest) { if ($StatePath) { 'sandbox_simulated' } else { 'sandbox_live' } } else { if ($StatePath) { 'simulated' } else { 'live' } }
-if ($StatePath) {
-    if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf)) {
-        Add-Check 'state' $false "State-Datei fehlt: $StatePath"
-        $state = $null
+
+function Find-MpCmdRunExe {
+    $platformMatches = @(Get-ChildItem -Path "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -File -ErrorAction SilentlyContinue |
+        Sort-Object FullName -Descending)
+    if ($platformMatches.Count -gt 0) {
+        return $platformMatches[0].FullName
+    }
+    $fallback = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe'
+    if (Test-Path -LiteralPath $fallback -PathType Leaf) {
+        return $fallback
+    }
+    return $null
+}
+
+
+function Get-ProxmoxGuestLiveState {
+    $state = [ordered]@{}
+
+    try {
+        $adapters = @(Get-NetAdapter -ErrorAction Stop |
+            Where-Object {
+                $_.Status -eq 'Up' -and
+                $_.InterfaceDescription -notmatch 'Loopback'
+            } |
+            ForEach-Object {
+                [ordered]@{ name = $_.Name; status = $_.Status }
+            })
+        $state.adapters = $adapters
+    } catch { }
+
+    try {
+        $routes = @()
+        foreach ($prefix in @('0.0.0.0/0', '::/0')) {
+            $routes += @(Get-NetRoute -DestinationPrefix $prefix -ErrorAction SilentlyContinue |
+                ForEach-Object { "$($_.DestinationPrefix)->$($_.NextHop)" })
+        }
+        $state.default_routes = $routes
+    } catch { }
+
+    try {
+        $dns = @(Get-DnsClientServerAddress -ErrorAction Stop |
+            ForEach-Object { $_.ServerAddresses } |
+            Where-Object { $_ })
+        $state.dns_servers = $dns
+    } catch { }
+
+    try {
+        $null = [System.Net.Dns]::GetHostEntry('example.com')
+        $state.dns_resolves = $true
+    } catch {
+        $state.dns_resolves = $false
+    }
+
+    try {
+        $shares = @(Get-CimInstance -ClassName Win32_Share -ErrorAction Stop |
+            Where-Object { $_.Name -notin @('IPC$', 'ADMIN$', 'C$', 'D$') } |
+            ForEach-Object { [string]$_.Name })
+        $state.shared_folders = $shares
+    } catch { }
+
+    try {
+        $usb = @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction Stop |
+            Where-Object { $_.InterfaceType -eq 'USB' } |
+            ForEach-Object { [string]$_.Model })
+        $state.usb_storage = $usb
+    } catch { }
+
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        $state.is_admin = $principal.IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator
+        )
+    } catch { }
+
+    if ($ExpectDefenderRtpOff) {
+        # Construct 68-byte EICAR string in memory from ASCII codes (never literal in source).
+        $eicarChars = [char[]](88, 53, 79, 33, 80, 37, 64, 65, 80, 91, 52, 92, 80, 90, 88, 53,
+            52, 40, 80, 94, 41, 55, 67, 67, 41, 55, 125, 36, 69, 73, 67, 65, 82, 45,
+            83, 84, 65, 78, 68, 65, 82, 68, 45, 65, 78, 84, 73, 86, 73, 82, 85, 83,
+            45, 84, 69, 83, 84, 45, 70, 73, 76, 69, 33, 36, 72, 43, 72, 42)
+        $eicarStr = -join $eicarChars
+        $probe = Join-Path $env:TEMP ('malaz_pve_eicar_' + [guid]::NewGuid().ToString('N') + '.txt')
+        try {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($probe, $eicarStr, $utf8NoBom)
+            Start-Sleep -Seconds 2
+            $survivedRtp = Test-Path -LiteralPath $probe -PathType Leaf
+            $state.defender_rtp_disabled = [bool]$survivedRtp
+            if (-not $SkipEicar) {
+                $mpExe = Find-MpCmdRunExe
+                if ($survivedRtp -and $mpExe) {
+                    & $mpExe -Scan -ScanType 3 -DisableRemediation -File $probe | Out-Null
+                    $mpRc = $LASTEXITCODE
+                    $stillPresent = Test-Path -LiteralPath $probe -PathType Leaf
+                    $state.eicar_ondemand_ok = ($mpRc -eq 2) -and $stillPresent
+                } else {
+                    $state.eicar_ondemand_ok = $false
+                }
+            }
+        } catch {
+            $state.defender_rtp_disabled = $false
+            if (-not $SkipEicar) {
+                $state.eicar_ondemand_ok = $false
+            }
+        } finally {
+            if (Test-Path -LiteralPath $probe) {
+                Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } elseif ($SkipEicar) {
+        $state.eicar = 'skip'
+    }
+
+    return [pscustomobject]$state
+}
+
+if ($SandboxGuest -and $ProxmoxGuest) {
+    Add-Check 'mode_conflict' $false '-SandboxGuest und -ProxmoxGuest schliessen sich gegenseitig aus'
+    $source = 'conflict'
+    $state = $null
+} else {
+    $source = if ($ProxmoxGuest) {
+        if ($StatePath) { 'proxmox_simulated' } else { 'proxmox_live' }
+    } elseif ($SandboxGuest) {
+        if ($StatePath) { 'sandbox_simulated' } else { 'sandbox_live' }
+    } else {
+        if ($StatePath) { 'simulated' } else { 'live' }
+    }
+}
+if ($source -ne 'conflict') {
+    if ($StatePath) {
+        if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf)) {
+            Add-Check 'state' $false "State-Datei fehlt: $StatePath"
+            $state = $null
+        } else {
+            try {
+                $state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
+                Add-Check 'state' $true "simulierter Zustand: $StatePath"
+            } catch {
+                Add-Check 'state' $false "State-Datei nicht lesbar: $($_.Exception.Message)"
+                $state = $null
+            }
+        }
     } else {
         try {
-            $state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json
-            Add-Check 'state' $true "simulierter Zustand: $StatePath"
+            $state = if ($ProxmoxGuest) {
+                Get-ProxmoxGuestLiveState
+            } elseif ($SandboxGuest) {
+                Get-SandboxGuestLiveState
+            } else {
+                Get-LiveState
+            }
+            Add-Check 'state' $true 'Live-Abfrage abgeschlossen'
         } catch {
-            Add-Check 'state' $false "State-Datei nicht lesbar: $($_.Exception.Message)"
+            Add-Check 'state' $false "Live-Abfrage fehlgeschlagen: $($_.Exception.Message)"
             $state = $null
         }
-    }
-} else {
-    try {
-        $state = if ($SandboxGuest) { Get-SandboxGuestLiveState } else { Get-LiveState }
-        Add-Check 'state' $true 'Live-Abfrage abgeschlossen'
-    } catch {
-        Add-Check 'state' $false "Live-Abfrage fehlgeschlagen: $($_.Exception.Message)"
-        $state = $null
     }
 }
 
@@ -353,7 +492,7 @@ if ($null -eq $shares) {
         "Freigaben: $(Format-Items $shares)"
 }
 
-if (-not $SandboxGuest) {
+if (-not $SandboxGuest -and -not $ProxmoxGuest) {
 $clipboard = Get-StateValue $state 'clipboard_text'
 if ($null -eq $clipboard) {
     Add-Check 'clipboard_clear' $false 'Zwischenablage nicht ermittelbar'
@@ -401,6 +540,7 @@ if ($null -eq $isAdmin) {
     Add-Check 'not_admin' ($isAdmin -eq $false) "is_admin=$isAdmin"
 }
 
+if (-not $ProxmoxGuest) {
 # -- VM identity --------------------------------------------------------------
 $stateVm = Get-StateValue $state 'vm_name'
 $stateCheckpoint = Get-StateValue $state 'checkpoint'
@@ -425,6 +565,7 @@ if ($null -ne $stateVm) {
     }
 }
 Add-Check 'vm_identity' $identityOk $identityDetail
+}
 
 }
 
@@ -457,16 +598,35 @@ if (-not $OutputDir) {
 }
 
 # -- Optional AV liveness -----------------------------------------------------
-$eicar = Get-StateValue $state 'eicar'
-if ($SkipEicar) {
-    Add-Check 'eicar_av_alive' $true 'uebersprungen (-SkipEicar): AV-Status unbekannt'
-} elseif ($null -eq $eicar) {
-    Add-Check 'eicar_av_alive' $false 'EICAR-Status nicht ermittelbar'
-} elseif ([string]$eicar -eq 'error') {
-    Add-Check 'eicar_av_alive' $false 'Schreibversuch fehlgeschlagen (auch Kontrollschreibversuch) - kein AV-Nachweis'
+if ($ProxmoxGuest -and $ExpectDefenderRtpOff) {
+    $rtpOff = Get-StateValue $state 'defender_rtp_disabled'
+    if ($null -eq $rtpOff) {
+        Add-Check 'defender_rtp_disabled' $false 'Defender-RTP-Status nicht ermittelbar'
+    } else {
+        Add-Check 'defender_rtp_disabled' ($rtpOff -eq $true) "defender_rtp_disabled=$rtpOff"
+    }
+    if ($SkipEicar) {
+        Add-Check 'eicar_ondemand_ok' $true 'uebersprungen (-SkipEicar)'
+    } else {
+        $onDemand = Get-StateValue $state 'eicar_ondemand_ok'
+        if ($null -eq $onDemand) {
+            Add-Check 'eicar_ondemand_ok' $false 'On-Demand-EICAR-Status nicht ermittelbar'
+        } else {
+            Add-Check 'eicar_ondemand_ok' ($onDemand -eq $true) "eicar_ondemand_ok=$onDemand"
+        }
+    }
 } else {
-    $alive = @('blocked', 'detected', 'quarantined') -contains [string]$eicar
-    Add-Check 'eicar_av_alive' $alive "Reaktion: $eicar"
+    $eicar = Get-StateValue $state 'eicar'
+    if ($SkipEicar) {
+        Add-Check 'eicar_av_alive' $true 'uebersprungen (-SkipEicar): AV-Status unbekannt'
+    } elseif ($null -eq $eicar) {
+        Add-Check 'eicar_av_alive' $false 'EICAR-Status nicht ermittelbar'
+    } elseif ([string]$eicar -eq 'error') {
+        Add-Check 'eicar_av_alive' $false 'Schreibversuch fehlgeschlagen (auch Kontrollschreibversuch) - kein AV-Nachweis'
+    } else {
+        $alive = @('blocked', 'detected', 'quarantined') -contains [string]$eicar
+        Add-Check 'eicar_av_alive' $alive "Reaktion: $eicar"
+    }
 }
 
 $failed = @($script:Checks | Where-Object { $_.status -eq 'fail' })
@@ -485,7 +645,7 @@ if ($JsonOut) {
     if ($parent -and -not (Test-Path -LiteralPath $parent)) {
         New-Item -ItemType Directory -Path $parent -Force | Out-Null
     }
-    if ($SandboxGuest) {
+    if ($SandboxGuest -or $ProxmoxGuest) {
         $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         $resolvedJsonOut = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($JsonOut)
         [System.IO.File]::WriteAllText($resolvedJsonOut, $json, $utf8NoBom)

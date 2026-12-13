@@ -1,0 +1,1144 @@
+"""T3 + T4 tests for lab_guard -ProxmoxGuest, sandbox_inner.ps1 & run_lab_proxmox.py (Spec 018)."""
+
+from __future__ import annotations
+
+import base64
+import datetime as dt
+import hashlib
+import http.server
+import ipaddress
+import json
+import os
+import shutil
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+import pytest
+import pyzipper
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import lab_ingest  # noqa: E402
+import run_lab_proxmox  # noqa: E402
+
+LAB_GUARD = ROOT / "scripts" / "lab_guard.ps1"
+SANDBOX_INNER = ROOT / "scripts" / "sandbox_inner.ps1"
+POWERSHELL = shutil.which("powershell.exe") or "powershell.exe"
+
+
+@pytest.fixture
+def tmp_path():
+    """Stage outside repo even when CI runs pytest with --basetemp=.pytest-tmp/ci."""
+    with tempfile.TemporaryDirectory(prefix="malaz_pve_test_") as td:
+        yield Path(td)
+
+
+def _ps_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for k in list(env):
+        if k.lower() == "psmodulepath":
+            env.pop(k)
+    return env
+
+
+def _run_ps(script: Path, args: list[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            POWERSHELL,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            *args,
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_ps_env(),
+        timeout=timeout,
+    )
+
+
+def _write_aes_zip(path: Path, member: str, data: bytes, pw: bytes = b"infected") -> None:
+    with pyzipper.AESZipFile(
+        path, "w", compression=pyzipper.ZIP_DEFLATED, encryption=pyzipper.WZ_AES
+    ) as zf:
+        zf.setpassword(pw)
+        zf.writestr(member, data)
+
+
+def _stage_minimal_corpus(tmp_path: Path, *, benign_ext: str = ".abcdefghij") -> tuple[Path, Path, str]:
+    """Create a staged corpus (including a 75-char benign filename) via lab_ingest."""
+    raw_bad = tmp_path / "raw_bad"
+    raw_good = tmp_path / "raw_good"
+    staging = tmp_path / "staging"
+    raw_bad.mkdir()
+    raw_good.mkdir()
+
+    _write_aes_zip(raw_bad / "m1.zip", "payload.pdf", b"%PDF-1.7\nmalicious_dummy\n%%EOF\n")
+    (raw_good / f"clean_doc{benign_ext}").write_bytes(b"Harmloser Inhalt fuer Labortest.\n")
+
+    rc = lab_ingest.main(
+        [
+            "--bad-zips",
+            str(raw_bad),
+            "--benign-dir",
+            str(raw_good),
+            "--staging-dir",
+            str(staging),
+            "--corpus-id",
+            "pve-unit-test",
+            "--test-ratio",
+            "0.0",
+        ]
+    )
+    assert rc == 0
+    manifest_path = staging / "input_ro" / "manifest.json"
+    manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    return staging, manifest_path, manifest_sha
+
+
+def _make_bundle_stubs(bundle_dir: Path, *, malaz_cs: str, sevenz_cs: str) -> None:
+    """Compile real Win32 console stubs via PowerShell Add-Type for T3."""
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    helper = bundle_dir / "_compile_stubs.ps1"
+    helper.write_text(
+        f"""
+Add-Type -TypeDefinition @'
+{malaz_cs}
+'@ -OutputAssembly '{bundle_dir / "Malaz.exe"}' -OutputType ConsoleApplication
+Add-Type -TypeDefinition @'
+{sevenz_cs}
+'@ -OutputAssembly '{bundle_dir / "7za.exe"}' -OutputType ConsoleApplication
+""",
+        encoding="utf-8",
+    )
+    res = _run_ps(helper, [])
+    helper.unlink(missing_ok=True)
+    assert res.returncode == 0, f"stub compile failed: {res.stderr}"
+
+
+# ---------------------------------------------------------------------------
+# T3: PowerShell lab_guard.ps1 -ProxmoxGuest & sandbox_inner.ps1 (Windows)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell scripts target Windows")
+def test_t3_lab_guard_proxmox_guest_pass_fail_and_conflict(tmp_path: Path):
+    _staging, manifest_path, manifest_sha = _stage_minimal_corpus(tmp_path)
+    out_dir = tmp_path / "out_ok"
+    out_dir.mkdir()
+    state_p = tmp_path / "state.json"
+
+    good_state = {
+        "adapters": [],
+        "default_routes": [],
+        "dns_servers": [],
+        "dns_resolves": False,
+        "shared_folders": [],
+        "usb_storage": [],
+        "is_admin": False,
+        "defender_rtp_disabled": True,
+        "eicar_ondemand_ok": True,
+    }
+    state_p.write_text(json.dumps(good_state), encoding="utf-8")
+
+    guard_out = out_dir / "guard.json"
+    res = _run_ps(
+        LAB_GUARD,
+        [
+            "-ProxmoxGuest",
+            "-ExpectDefenderRtpOff",
+            "-StatePath",
+            str(state_p),
+            "-ManifestPath",
+            str(manifest_path),
+            "-ManifestSha256",
+            manifest_sha,
+            "-OutputDir",
+            str(out_dir),
+            "-JsonOut",
+            str(guard_out),
+        ],
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    raw_bytes = guard_out.read_bytes()
+    assert not raw_bytes.startswith(b"\xef\xbb\xbf")  # UTF-8 without BOM
+    g = json.loads(raw_bytes.decode("utf-8"))
+    assert g["ok"] is True
+    assert g["source"] == "proxmox_simulated"
+    ids = {c["id"]: c["status"] for c in g["checks"]}
+    assert ids["not_admin"] == "pass"
+    assert ids["defender_rtp_disabled"] == "pass"
+    assert ids["eicar_ondemand_ok"] == "pass"
+    assert "vm_identity" not in ids
+
+    # Admin user -> must FAIL
+    out_admin = tmp_path / "out_admin"
+    out_admin.mkdir()
+    bad_state = dict(good_state, is_admin=True)
+    state_p.write_text(json.dumps(bad_state), encoding="utf-8")
+    res_admin = _run_ps(
+        LAB_GUARD,
+        [
+            "-ProxmoxGuest",
+            "-ExpectDefenderRtpOff",
+            "-StatePath",
+            str(state_p),
+            "-ManifestPath",
+            str(manifest_path),
+            "-ManifestSha256",
+            manifest_sha,
+            "-OutputDir",
+            str(out_admin),
+        ],
+    )
+    assert res_admin.returncode == 1
+
+    # RTP not disabled -> must FAIL
+    out_rtp = tmp_path / "out_rtp"
+    out_rtp.mkdir()
+    state_p.write_text(json.dumps(dict(good_state, defender_rtp_disabled=False)), encoding="utf-8")
+    res_rtp = _run_ps(
+        LAB_GUARD,
+        [
+            "-ProxmoxGuest",
+            "-ExpectDefenderRtpOff",
+            "-StatePath",
+            str(state_p),
+            "-ManifestPath",
+            str(manifest_path),
+            "-ManifestSha256",
+            manifest_sha,
+            "-OutputDir",
+            str(out_rtp),
+        ],
+    )
+    assert res_rtp.returncode == 1
+
+    # Conflicting switches -SandboxGuest + -ProxmoxGuest -> must FAIL
+    out_conf = tmp_path / "out_conf"
+    out_conf.mkdir()
+    res_conf = _run_ps(
+        LAB_GUARD,
+        [
+            "-SandboxGuest",
+            "-ProxmoxGuest",
+            "-StatePath",
+            str(state_p),
+            "-ManifestPath",
+            str(manifest_path),
+            "-ManifestSha256",
+            manifest_sha,
+            "-OutputDir",
+            str(out_conf),
+        ],
+    )
+    assert res_conf.returncode == 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell scripts target Windows")
+def test_t3_sandbox_inner_proxmox_with_av_no_remediate_and_output_sha256(tmp_path: Path):
+    staging, manifest_path, manifest_sha = _stage_minimal_corpus(tmp_path, benign_ext=".abcdefghij")
+    in_dir = staging / "input_ro"
+    manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+    # Confirm we actually exercise a 75-char benign filename (<64-hex>.abcdefghij)
+    benign_entry = next(e for e in manifest_obj["files"] if e["label"] == "benign")
+    assert len(benign_entry["name"]) == 75
+    mal_entry = next(e for e in manifest_obj["files"] if e["label"] == "malicious")
+
+    shutil.copyfile(LAB_GUARD, in_dir / "lab_guard.ps1")
+    run_id = "a" * 32
+    (in_dir / "sandbox_cfg.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "guest_mode": "proxmox",
+                "engine_profile": "with_av",
+                "no_remediate": True,
+                "run_id": run_id,
+                "manifest_sha256": manifest_sha,
+                "zip_password": "infected",
+                "auto_shutdown": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state_p = tmp_path / "guard_state.json"
+    state_p.write_text(
+        json.dumps(
+            {
+                "adapters": [],
+                "default_routes": [],
+                "dns_servers": [],
+                "dns_resolves": False,
+                "shared_folders": [],
+                "usb_storage": [],
+                "is_admin": False,
+                "defender_rtp_disabled": True,
+                "eicar_ondemand_ok": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Compile tiny Win32 console stubs for 7za.exe and Malaz.exe
+    mal_payload_hex = (b"%PDF-1.7\nmalicious_dummy\n%%EOF\n").hex()
+    sevenz_cs = f"""
+using System;
+using System.IO;
+public class Program {{
+    public static int Main(string[] args) {{
+        if (args.Length > 0 && args[0] == "l") {{
+            Console.WriteLine("Path = archive.zip");
+            Console.WriteLine("----------");
+            Console.WriteLine("Path = payload.pdf");
+            Console.WriteLine("Folder = -");
+            Console.WriteLine("Attributes = A");
+            return 0;
+        }}
+        if (args.Length > 0 && args[0] == "e") {{
+            string outDir = "";
+            foreach (var a in args) {{
+                if (a.StartsWith("-o")) outDir = a.Substring(2);
+            }}
+            Directory.CreateDirectory(outDir);
+            string hex = "{mal_payload_hex}";
+            byte[] raw = new byte[hex.Length / 2];
+            for (int i = 0; i < raw.Length; i++)
+                raw[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+            File.WriteAllBytes(Path.Combine(outDir, "payload.pdf"), raw);
+            return 0;
+        }}
+        return 1;
+    }}
+}}
+"""
+    malaz_cs = f"""
+using System;
+using System.IO;
+using System.Text;
+public class Program {{
+    public static int Main(string[] args) {{
+        bool hasWithAv = false;
+        bool hasNoRem = false;
+        string csvPath = "";
+        string jsonPath = "";
+        for (int i = 0; i < args.Length; i++) {{
+            if (args[i] == "--with-av") hasWithAv = true;
+            if (args[i] == "--no-remediate") hasNoRem = true;
+            if (args[i] == "--csv" && i + 1 < args.Length) csvPath = args[i + 1];
+            if (args[i] == "--json" && i + 1 < args.Length) jsonPath = args[i + 1];
+        }}
+        string labMode = Environment.GetEnvironmentVariable("MALAZ_LAB_MODE") ?? "";
+        if (!hasWithAv || !hasNoRem || labMode != "1") return 9;
+        var enc = new UTF8Encoding(false);
+        string csv = "Gruppe,Datei,Typ,Urteil,Score,Top-Findings,Ungeprueft,Datei_ID\\n"
+            + "bad,{mal_entry['name']},pdf,ROT,85,AV_DEFENDER,,{mal_entry['name']}\\n"
+            + "good,{benign_entry['name']},txt,GR\\u00dcN,0,,,{benign_entry['name']}\\n";
+        File.WriteAllText(csvPath, csv, enc);
+        string b64 = "eyJzY2hlbWEiOiAibWFsYXouZXZhbHVhdGlvbi8xIiwgIm1vZGUiOiB7Indp"
+            + "dGhfYXYiOiB0cnVlLCAiZGlzYWJsZV9yZW1lZGlhdGlvbiI6IHRydWUsICJhdl9l"
+            + "bmdpbmVzIjogImRlZmVuZGVyK2NsYW1hdiJ9fQ==";
+        File.WriteAllBytes(jsonPath, Convert.FromBase64String(b64));
+        return 0;
+    }}
+}}
+"""
+    bundle_dir = tmp_path / "bundle"
+    _make_bundle_stubs(bundle_dir, malaz_cs=malaz_cs, sevenz_cs=sevenz_cs)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    res = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir",
+            str(in_dir),
+            "-MalazDir",
+            str(bundle_dir),
+            "-OutDir",
+            str(out_dir),
+            "-WorkDir",
+            str(tmp_path / "work"),
+            "-TmpDir",
+            str(tmp_path / "tmp"),
+            "-GuardStatePath",
+            str(state_p),
+        ],
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+
+    done = json.loads((out_dir / "DONE.json").read_text(encoding="utf-8"))
+    assert done["status"] == "ok"
+    assert done["engine_profile"] == "with_av"
+    assert done["guest_mode"] == "proxmox"
+    assert done["run_id"] == run_id
+    assert done["av_engines"] == "defender+clamav"
+    assert done["manifest_sha256"] == manifest_sha
+    for fname in ("guard.json", "results.csv", "eval.json"):
+        actual_sha = hashlib.sha256((out_dir / fname).read_bytes()).hexdigest()
+        assert done["output_sha256"][fname] == actual_sha
+        assert done["output_sha256"][fname].islower()
+
+    # Invalid combo: sandbox + with_av -> custody_failed (Exit 3)
+    out_bad = tmp_path / "out_bad_combo"
+    out_bad.mkdir()
+    (in_dir / "sandbox_cfg.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "guest_mode": "sandbox",
+                "engine_profile": "with_av",
+                "manifest_sha256": manifest_sha,
+                "zip_password": "infected",
+                "auto_shutdown": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_bad = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir",
+            str(in_dir),
+            "-MalazDir",
+            str(bundle_dir),
+            "-OutDir",
+            str(out_bad),
+            "-WorkDir",
+            str(tmp_path / "work2"),
+            "-TmpDir",
+            str(tmp_path / "tmp2"),
+            "-GuardStatePath",
+            str(state_p),
+        ],
+    )
+    assert res_bad.returncode == 3
+    done_bad = json.loads((out_bad / "DONE.json").read_text(encoding="utf-8"))
+    assert done_bad["status"] == "custody_failed"
+
+    # Invalid combo: static_only + no_remediate=True -> custody_failed (Exit 3)
+    out_nr = tmp_path / "out_static_norem"
+    out_nr.mkdir()
+    (in_dir / "sandbox_cfg.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "guest_mode": "proxmox",
+                "engine_profile": "static_only",
+                "no_remediate": True,
+                "run_id": run_id,
+                "manifest_sha256": manifest_sha,
+                "zip_password": "infected",
+                "auto_shutdown": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_nr = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir), "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_nr), "-WorkDir", str(tmp_path / "work3"),
+            "-TmpDir", str(tmp_path / "tmp3"), "-GuardStatePath", str(state_p),
+        ],
+    )
+    assert res_nr.returncode == 3
+    assert json.loads((out_nr / "DONE.json").read_text(encoding="utf-8"))["status"] == "custody_failed"
+
+    # Invalid run_id in proxmox mode -> custody_failed (Exit 3)
+    out_rid = tmp_path / "out_bad_runid"
+    out_rid.mkdir()
+    (in_dir / "sandbox_cfg.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "guest_mode": "proxmox",
+                "engine_profile": "static_only",
+                "run_id": "not-32-hex!",
+                "manifest_sha256": manifest_sha,
+                "zip_password": "infected",
+                "auto_shutdown": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_rid = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir), "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_rid), "-WorkDir", str(tmp_path / "work4"),
+            "-TmpDir", str(tmp_path / "tmp4"), "-GuardStatePath", str(state_p),
+        ],
+    )
+    assert res_rid.returncode == 3
+    assert json.loads((out_rid / "DONE.json").read_text(encoding="utf-8"))["status"] == "custody_failed"
+
+
+# ---------------------------------------------------------------------------
+# T4: run_lab_proxmox.py against real TLS Mock-PVE-9 HTTP Server
+# ---------------------------------------------------------------------------
+
+
+def _generate_localhost_cert(tmp_path: Path) -> tuple[Path, Path]:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = dt.datetime.now(dt.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(minutes=5))
+        .not_valid_after(now + dt.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]),
+            critical=False,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    cert_p = tmp_path / "pve_ca.pem"
+    key_p = tmp_path / "pve_key.pem"
+    cert_p.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_p.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+    )
+    return cert_p, key_p
+
+
+class _MockPveState:
+    def __init__(self, expected_token: str) -> None:
+        self.expected_token = expected_token
+        self.calls: list[tuple[str, str]] = []
+        self.vm_running = False
+        self.uploaded_isos: set[str] = {"malaz_run_staleorphan.iso"}
+        self.guest_files: dict[str, bytes] = {}
+        self.done_polls_before_ready = 2
+        self.done_poll_count = 0
+        self.exec_cmds: list[list[str]] = []
+        self.exec_pid_seq = 100
+        self.exec_rc_override: int | None = None
+        self.upid_fail_on: str | None = None
+        self.fail_second_rollback = False
+        self.rollback_count = 0
+        self.file_reads: list[str] = []
+        self.truncate_file: str | None = None
+        self.mutate_done_on_second_read = False
+        self.done_read_after_ready = 0
+        self.storage_avail = 2 * 1024 * 1024 * 1024
+        self.captured_run_id: str | None = None
+
+
+def _start_mock_pve(
+    state: _MockPveState, cert_p: Path, key_p: Path
+) -> tuple[http.server.ThreadingHTTPServer, int]:
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _check_auth(self) -> bool:
+            if self.headers.get("Authorization") != state.expected_token:
+                self._send_json(401, {"data": None})
+                return False
+            return True
+
+        def do_GET(self) -> None:
+            if not self._check_auth():
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            state.calls.append(("GET", parsed.path))
+
+            if parsed.path.endswith("/status/current"):
+                self._send_json(200, {"data": {"status": "running" if state.vm_running else "stopped"}})
+                return
+            if parsed.path.endswith("/storage/lab-iso/status"):
+                self._send_json(200, {"data": {"avail": state.storage_avail}})
+                return
+            if parsed.path.endswith("/storage/lab-iso/content"):
+                items = [{"volid": f"lab-iso:iso/{n}"} for n in sorted(state.uploaded_isos)]
+                self._send_json(200, {"data": items})
+                return
+            if "/tasks/" in parsed.path and parsed.path.endswith("/status"):
+                upid = urllib.parse.unquote(parsed.path.split("/tasks/")[1].split("/status")[0])
+                fail_hit = bool(state.upid_fail_on and state.upid_fail_on in upid)
+                if state.fail_second_rollback and "rollback" in upid and state.rollback_count >= 2:
+                    fail_hit = True
+                exitstatus = "ERROR: simulated failure" if fail_hit else "OK"
+                self._send_json(200, {"data": {"status": "stopped", "exitstatus": exitstatus}})
+                return
+            if parsed.path.endswith("/agent/exec-status"):
+                rc = state.exec_rc_override if state.exec_rc_override is not None else 0
+                self._send_json(200, {"data": {"exited": 1, "exitcode": rc, "out-data": "Running\n"}})
+                return
+            if parsed.path.endswith("/agent/file-read"):
+                # Must pass decode=0 per Spec 018!
+                assert qs.get("decode") == ["0"], f"missing decode=0: {self.path}"
+                fpath = qs["file"][0]
+                fname = fpath.split("\\")[-1]
+                state.file_reads.append(fname)
+                if fname == "DONE.json" and state.done_poll_count < state.done_polls_before_ready:
+                    state.done_poll_count += 1
+                    self._send_json(500, {"data": None, "message": "file not found yet"})
+                    return
+                if fname not in state.guest_files:
+                    self._send_json(500, {"data": None, "message": f"missing {fname}"})
+                    return
+                raw = state.guest_files[fname]
+                if fname == "DONE.json":
+                    state.done_read_after_ready += 1
+                    if state.mutate_done_on_second_read and state.done_read_after_ready >= 3:
+                        raw = raw + b" "
+                data: dict[str, Any] = {
+                    "content": base64.b64encode(raw).decode("ascii")
+                }
+                if state.truncate_file == fname:
+                    data["truncated"] = 1
+                self._send_json(200, {"data": data})
+                return
+            self._send_json(404, {"data": None})
+
+        def do_POST(self) -> None:
+            if not self._check_auth():
+                return
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length > 0 else b""
+            parsed = urllib.parse.urlsplit(self.path)
+            state.calls.append(("POST", parsed.path))
+
+            if parsed.path.endswith("/status/stop"):
+                state.vm_running = False
+                self._send_json(200, {"data": "UPID:pve:stop"})
+                return
+            if parsed.path.endswith("/rollback"):
+                state.rollback_count += 1
+                self._send_json(200, {"data": "UPID:pve:rollback"})
+                return
+            if parsed.path.endswith("/storage/lab-iso/upload"):
+                m = re.search(rb'filename="([^"]+)"', body)
+                assert m is not None
+                fname = m.group(1).decode("utf-8")
+                state.uploaded_isos.add(fname)
+                self._send_json(200, {"data": "UPID:pve:upload"})
+                return
+            if parsed.path.endswith("/status/start"):
+                state.vm_running = True
+                self._send_json(200, {"data": "UPID:pve:start"})
+                return
+            if parsed.path.endswith("/agent/ping"):
+                self._send_json(200, {"data": {"result": {}}})
+                return
+            if parsed.path.endswith("/agent/exec"):
+                payload = json.loads(body.decode("utf-8"))
+                state.exec_cmds.append(payload["command"])
+                state.exec_pid_seq += 1
+                self._send_json(200, {"data": {"pid": state.exec_pid_seq}})
+                return
+            self._send_json(404, {"data": None})
+
+        def do_PUT(self) -> None:
+            if not self._check_auth():
+                return
+            length = int(self.headers.get("Content-Length") or "0")
+            _ = self.rfile.read(length) if length > 0 else b""
+            parsed = urllib.parse.urlsplit(self.path)
+            state.calls.append(("PUT", parsed.path))
+            self._send_json(200, {"data": None})
+
+        def do_DELETE(self) -> None:
+            if not self._check_auth():
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            state.calls.append(("DELETE", parsed.path))
+            if "/storage/lab-iso/content/" in parsed.path:
+                volid = urllib.parse.unquote(parsed.path.split("/content/")[1])
+                fname = volid.split("/", 1)[1]
+                state.uploaded_isos.discard(fname)
+                self._send_json(200, {"data": "UPID:pve:delete"})
+                return
+            self._send_json(404, {"data": None})
+
+    import re
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certfile=str(cert_p), keyfile=str(key_p))
+    srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, port
+
+
+def _setup_pve_test_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, Path, Path, Path, str, list[dict[str, Any]]]:
+    staging, manifest_path, manifest_sha = _stage_minimal_corpus(tmp_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "Malaz.exe").write_bytes(b"MZ_FAKE_MALAZ_EXE")
+    (bundle / "7za.exe").write_bytes(b"MZ_FAKE_7ZA")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    token_p = tmp_path / "pve_token"
+    tok = "PVEAPIToken=malaz-lab@pve!runner=11111111-2222-3333-4444-555555555555\n"
+    token_p.write_text(tok, encoding="utf-8")
+    cert_p, _ = _generate_localhost_cert(tmp_path)
+
+    # Speed up polling in unit tests
+    monkeypatch.setattr(run_lab_proxmox, "UPID_POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(run_lab_proxmox, "QGA_PING_INTERVAL", 0.01)
+    monkeypatch.setattr(run_lab_proxmox, "DONE_POLL_INTERVAL", 0.01)
+
+    return staging, bundle, out_dir, token_p, cert_p, manifest_sha, manifest["files"]
+
+
+def test_t4_proxmox_happy_path_decode0_utf8_gruen_and_postprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    staging, bundle, out_dir, token_p, cert_p, manifest_sha, entries = _setup_pve_test_env(
+        tmp_path, monkeypatch
+    )
+    key_p = tmp_path / "pve_key.pem"
+    state = _MockPveState(token_p.read_text(encoding="utf-8").strip())
+
+    mal_name = next(e["name"] for e in entries if e["label"] == "malicious")
+    good_name = next(e["name"] for e in entries if e["label"] == "benign")
+
+    def fake_build_iso(stage_dir: Path, iso_path: Path) -> None:
+        cfg = json.loads((stage_dir / "input_ro" / "sandbox_cfg.json").read_text(encoding="utf-8"))
+        state.captured_run_id = cfg["run_id"]
+        guard_bytes = json.dumps({"ok": True, "source": "proxmox_live", "checks": []}).encode("utf-8")
+        # Include UTF-8 umlaut GRÜN to prove decode=0 preserves exact bytes & SHA-256!
+        csv_bytes = (
+            f"{run_lab_proxmox.EXPECTED_CSV_HEADER}\n"
+            f"bad,{mal_name},pdf,ROT,85,AV_DEFENDER,,{mal_name}\n"
+            f"good,{good_name},txt,GRÜN,0,,,{good_name}\n"
+        ).encode()
+        done_bytes = json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "engine_profile": "with_av",
+                "guest_mode": "proxmox",
+                "run_id": cfg["run_id"],
+                "av_engines": "defender+clamav",
+                "defender_sig_version": "1.465.64.0",
+                "defender_sig_date_utc": dt.datetime.now(dt.UTC).date().isoformat(),
+                "clamav_sig_version": "daily.cld",
+                "clamav_sig_date_utc": dt.datetime.now(dt.UTC).date().isoformat(),
+                "manifest_sha256": manifest_sha,
+                "output_sha256": {
+                    "guard.json": hashlib.sha256(guard_bytes).hexdigest(),
+                    "results.csv": hashlib.sha256(csv_bytes).hexdigest(),
+                },
+            }
+        ).encode()
+        state.guest_files = {
+            "guard.json": guard_bytes,
+            "results.csv": csv_bytes,
+            "DONE.json": done_bytes,
+        }
+        iso_path.write_bytes(b"ISO_STUB_CONTENT" * 5000)  # > 64 KiB -> tests multi-chunk stream
+
+    monkeypatch.setattr(run_lab_proxmox, "build_run_iso", fake_build_iso)
+    srv, port = _start_mock_pve(state, cert_p, key_p)
+    try:
+        rc = run_lab_proxmox.main(
+            [
+                "--staging-dir",
+                str(staging),
+                "--malaz-bundle-dir",
+                str(bundle),
+                "--output-dir",
+                str(out_dir),
+                "--engine-profile",
+                "with_av",
+                "--pve-host",
+                "127.0.0.1",
+                "--pve-port",
+                str(port),
+                "--pve-node",
+                "pve",
+                "--vmid",
+                "200",
+                "--pve-token-file",
+                str(token_p),
+                "--pve-ca-cert",
+                str(cert_p),
+                "--build-sha",
+                "deadbeef" * 5,
+            ]
+        )
+    finally:
+        srv.shutdown()
+
+    assert rc == 0
+    # Orphan ISO + Run ISO must both be deleted; VM stopped & rolled back twice (pre + finally)
+    assert len(state.uploaded_isos) == 0
+    assert state.vm_running is False
+    rollback_calls = [c for c in state.calls if c[1].endswith("/rollback")]
+    assert len(rollback_calls) == 2
+    assert any("taskkill.exe" in cmd[0] for cmd in state.exec_cmds)
+
+    # Verify UTF-8 GRÜN preserved byte-for-byte & Spec 017 lab_meta + ai_triage_dev generated
+    assert "GRÜN" in (out_dir / "results.csv").read_text(encoding="utf-8")
+    meta = json.loads((out_dir / "lab_meta.json").read_text(encoding="utf-8"))
+    assert meta["schema_version"] == 1
+    assert meta["engine_profile"] == "with_av"
+    assert meta["av_engines"] == "defender+clamav"
+    assert meta["av_signatures_stale"] is False
+    assert meta["sandbox_status"] == "ok"
+    assert (out_dir / "report.json").is_file()
+    triage = json.loads((out_dir / "ai_triage_dev.json").read_text(encoding="utf-8"))
+    assert triage["schema"] == "malaz.ai_triage_dev/1"
+    assert triage["totals_dev"]["malicious_detected_red"] == 1
+    assert triage["totals_dev"]["benign_clean"] == 1
+
+
+@pytest.mark.parametrize(
+    "fault_mode,expected_rc",
+    [
+        ("truncated", 4),
+        ("sha_mismatch", 4),
+        ("nul_byte", 4),
+        ("guard_false", 4),
+        ("done_mutated", 4),
+        ("custody_failed", 3),
+        ("run_id_mismatch", 4),
+        ("upid_rollback_fail", 4),
+        ("post_scan_rollback_fail", 4),
+    ],
+)
+def test_t4_proxmox_fail_closed_and_guaranteed_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault_mode: str,
+    expected_rc: int,
+):
+    staging, bundle, out_dir, token_p, cert_p, manifest_sha, entries = _setup_pve_test_env(
+        tmp_path, monkeypatch
+    )
+    key_p = tmp_path / "pve_key.pem"
+    state = _MockPveState(token_p.read_text(encoding="utf-8").strip())
+    mal_name = next(e["name"] for e in entries if e["label"] == "malicious")
+
+    if fault_mode == "upid_rollback_fail":
+        state.upid_fail_on = "rollback"
+    if fault_mode == "post_scan_rollback_fail":
+        state.fail_second_rollback = True
+    if fault_mode == "truncated":
+        state.truncate_file = "results.csv"
+    if fault_mode == "done_mutated":
+        state.mutate_done_on_second_read = True
+
+    def fake_build_iso(stage_dir: Path, iso_path: Path) -> None:
+        cfg = json.loads((stage_dir / "input_ro" / "sandbox_cfg.json").read_text(encoding="utf-8"))
+        guard_ok = fault_mode != "guard_false"
+        guard_bytes = json.dumps({"ok": guard_ok, "checks": []}).encode("utf-8")
+        csv_bytes = (
+            f"{run_lab_proxmox.EXPECTED_CSV_HEADER}\n"
+            f"bad,{mal_name},pdf,ROT,80,RULE,,{mal_name}\n"
+        ).encode()
+        if fault_mode == "nul_byte":
+            csv_bytes = csv_bytes + b"\x00"
+        csv_hash = hashlib.sha256(csv_bytes).hexdigest()
+        if fault_mode == "sha_mismatch":
+            csv_hash = "0" * 64
+
+        status = "custody_failed" if fault_mode == "custody_failed" else "ok"
+        out_hashes: dict[str, str] = {"guard.json": hashlib.sha256(guard_bytes).hexdigest()}
+        guest_files: dict[str, bytes] = {"guard.json": guard_bytes}
+        if status == "ok":
+            out_hashes["results.csv"] = csv_hash
+            guest_files["results.csv"] = csv_bytes
+
+        done_bytes = json.dumps(
+            {
+                "schema_version": 1,
+                "status": status,
+                "engine_profile": "static_only",
+                "run_id": ("f" * 32 if fault_mode == "run_id_mismatch" else cfg["run_id"]),
+                "av_engines": "disabled",
+                "manifest_sha256": manifest_sha,
+                "output_sha256": out_hashes,
+            }
+        ).encode()
+        guest_files["DONE.json"] = done_bytes
+        state.guest_files = guest_files
+        iso_path.write_bytes(b"ISO_STUB")
+
+    monkeypatch.setattr(run_lab_proxmox, "build_run_iso", fake_build_iso)
+    srv, port = _start_mock_pve(state, cert_p, key_p)
+    try:
+        rc = run_lab_proxmox.main(
+            [
+                "--staging-dir",
+                str(staging),
+                "--malaz-bundle-dir",
+                str(bundle),
+                "--output-dir",
+                str(out_dir),
+                "--engine-profile",
+                "static_only",
+                "--pve-host",
+                "127.0.0.1",
+                "--pve-port",
+                str(port),
+                "--pve-token-file",
+                str(token_p),
+                "--pve-ca-cert",
+                str(cert_p),
+            ]
+        )
+    finally:
+        srv.shutdown()
+
+    assert rc == expected_rc
+    assert state.vm_running is False
+    if fault_mode != "upid_rollback_fail":
+        assert len(state.uploaded_isos) == 0
+    if fault_mode == "custody_failed":
+        assert "results.csv" not in state.file_reads
+        meta = json.loads((out_dir / "lab_meta.json").read_text(encoding="utf-8"))
+        assert meta["sandbox_status"] == "custody_failed"
+        assert not (out_dir / "report.json").exists()
+    elif fault_mode == "post_scan_rollback_fail":
+        assert state.rollback_count == 2
+        assert not (out_dir / "lab_meta.json").exists()
+        assert not (out_dir / "report.json").exists()
+    else:
+        assert not (out_dir / "report.json").exists()
+
+
+def test_t4_preflight_only_succeeds_without_pve_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    staging, bundle, out_dir, _tok, _cert, _sha, _entries = _setup_pve_test_env(
+        tmp_path, monkeypatch
+    )
+    rc = run_lab_proxmox.main(
+        [
+            "--staging-dir",
+            str(staging),
+            "--malaz-bundle-dir",
+            str(bundle),
+            "--output-dir",
+            str(out_dir),
+            "--engine-profile",
+            "static_only",
+            "--preflight-only",
+            "--skip-iso-build",
+        ]
+    )
+    assert rc == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell scripts target Windows")
+def test_t3_proxmox_guest_launch_writes_done_on_missing_iso(tmp_path: Path):
+    out_dir = tmp_path / "out_boot"
+    out_dir.mkdir()
+    missing_root = tmp_path / "nonexistent_iso_root"
+    res = _run_ps(
+        ROOT / "scripts" / "proxmox_guest_launch.ps1",
+        ["-OverrideRoot", str(missing_root), "-OutDir", str(out_dir)],
+    )
+    assert res.returncode == 1
+    done = json.loads((out_dir / "DONE.json").read_text(encoding="utf-8"))
+    assert done["status"] == "error"
+    assert "bootstrap_failed" in done["error"]
+
+
+def test_t4_sevenz_dir_trust_boundary_and_clamav_stale_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    staging, bundle, out_dir, token_p, cert_p, manifest_sha, entries = _setup_pve_test_env(
+        tmp_path, monkeypatch
+    )
+    sevenz_dir = tmp_path / "admin_7z"
+    sevenz_dir.mkdir()
+    (sevenz_dir / "7za.exe").write_bytes(b"ADMIN_7ZA")
+
+    # 1. Bundle still has 7za.exe alongside --sevenz-dir -> MUST fail preflight (Exit 2)
+    rc_bad = run_lab_proxmox.main(
+        [
+            "--staging-dir", str(staging), "--malaz-bundle-dir", str(bundle),
+            "--sevenz-dir", str(sevenz_dir), "--output-dir", str(out_dir),
+            "--engine-profile", "static_only", "--preflight-only", "--skip-iso-build",
+        ]
+    )
+    assert rc_bad == 2
+
+    # 2. Remove 7za.exe from untrusted bundle -> --sevenz-dir succeeds & copies admin 7za.exe
+    (bundle / "7za.exe").unlink()
+    key_p = tmp_path / "pve_key.pem"
+    state = _MockPveState(token_p.read_text(encoding="utf-8").strip())
+    mal_name = next(e["name"] for e in entries if e["label"] == "malicious")
+    staged_has_admin_7z = {"ok": False}
+
+    def fake_build_iso(stage_dir: Path, iso_path: Path) -> None:
+        staged_has_admin_7z["ok"] = (
+            (stage_dir / "malaz" / "7za.exe").read_bytes() == b"ADMIN_7ZA"
+        )
+        cfg = json.loads((stage_dir / "input_ro" / "sandbox_cfg.json").read_text(encoding="utf-8"))
+        guard_b = json.dumps({"ok": True, "checks": []}).encode()
+        csv_b = (
+            f"{run_lab_proxmox.EXPECTED_CSV_HEADER}\n"
+            f"bad,{mal_name},pdf,ROT,80,AV_CLAM,,{mal_name}\n"
+        ).encode()
+        # Missing clamav_sig_date_utc while av_engines="defender+clamav" -> av_signatures_stale MUST be True!
+        done_b = json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "engine_profile": "with_av",
+                "run_id": cfg["run_id"],
+                "av_engines": "defender+clamav",
+                "defender_sig_date_utc": dt.datetime.now(dt.UTC).date().isoformat(),
+                "clamav_sig_date_utc": "",
+                "manifest_sha256": manifest_sha,
+                "output_sha256": {
+                    "guard.json": hashlib.sha256(guard_b).hexdigest(),
+                    "results.csv": hashlib.sha256(csv_b).hexdigest(),
+                },
+            }
+        ).encode()
+        state.guest_files = {"guard.json": guard_b, "results.csv": csv_b, "DONE.json": done_b}
+        iso_path.write_bytes(b"ISO")
+
+    monkeypatch.setattr(run_lab_proxmox, "build_run_iso", fake_build_iso)
+    srv, port = _start_mock_pve(state, cert_p, key_p)
+    try:
+        rc = run_lab_proxmox.main(
+            [
+                "--staging-dir", str(staging), "--malaz-bundle-dir", str(bundle),
+                "--sevenz-dir", str(sevenz_dir), "--output-dir", str(out_dir),
+                "--engine-profile", "with_av", "--pve-host", "127.0.0.1",
+                "--pve-port", str(port), "--pve-token-file", str(token_p),
+                "--pve-ca-cert", str(cert_p), "--skip-postprocess",
+            ]
+        )
+    finally:
+        srv.shutdown()
+
+    assert rc == 0
+    assert staged_has_admin_7z["ok"] is True
+    meta = json.loads((out_dir / "lab_meta.json").read_text(encoding="utf-8"))
+    assert meta["av_signatures_stale"] is True
+
+
+def test_t4_qga_timeout_guarantees_stop_rollback_and_iso_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    staging, bundle, out_dir, token_p, cert_p, _sha, _entries = _setup_pve_test_env(
+        tmp_path, monkeypatch
+    )
+    key_p = tmp_path / "pve_key.pem"
+    state = _MockPveState(token_p.read_text(encoding="utf-8").strip())
+    state.done_polls_before_ready = 999  # DONE.json never appears
+
+    def fake_build_iso(_stage: Path, iso_path: Path) -> None:
+        iso_path.write_bytes(b"ISO")
+
+    monkeypatch.setattr(run_lab_proxmox, "build_run_iso", fake_build_iso)
+    monkeypatch.setattr(
+        run_lab_proxmox,
+        "_wait_for_done",
+        lambda *_a, **_kw: (_ for _ in ()).throw(run_lab_proxmox.IntegrityError("timeout")),
+    )
+    srv, port = _start_mock_pve(state, cert_p, key_p)
+    try:
+        rc = run_lab_proxmox.main(
+            [
+                "--staging-dir", str(staging), "--malaz-bundle-dir", str(bundle),
+                "--output-dir", str(out_dir), "--engine-profile", "static_only",
+                "--pve-host", "127.0.0.1", "--pve-port", str(port),
+                "--pve-token-file", str(token_p), "--pve-ca-cert", str(cert_p),
+            ]
+        )
+    finally:
+        srv.shutdown()
+
+    assert rc == 4
+    assert state.vm_running is False
+    assert state.rollback_count == 2
+    assert len(state.uploaded_isos) == 0
+
+
+def test_t4_r2_case_insensitive_sevenz_sig_stale_and_preflight_iso_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    staging, bundle, out_dir, _tok, _cert, _sha, _entries = _setup_pve_test_env(
+        tmp_path, monkeypatch
+    )
+    sevenz_dir = tmp_path / "admin_7z_r2"
+    sevenz_dir.mkdir()
+    (sevenz_dir / "7za.exe").write_bytes(b"ADMIN_7ZA")
+    (bundle / "7za.exe").unlink()
+    # Uppercase untrusted 7Z.EXE must be rejected case-insensitively even on Linux!
+    (bundle / "7Z.EXE").write_bytes(b"UNTRUSTED_UPPER")
+    rc_upper = run_lab_proxmox.main(
+        [
+            "--staging-dir", str(staging), "--malaz-bundle-dir", str(bundle),
+            "--sevenz-dir", str(sevenz_dir), "--output-dir", str(out_dir),
+            "--engine-profile", "static_only", "--preflight-only", "--skip-iso-build",
+        ]
+    )
+    assert rc_upper == 2
+    (bundle / "7Z.EXE").unlink()
+
+    # PreflightError from build_run_iso in --preflight-only must exit 2 cleanly (no traceback)
+    def _boom(_stage: Path, _iso: Path) -> None:
+        raise run_lab_proxmox.PreflightError("xorriso missing")
+
+    monkeypatch.setattr(run_lab_proxmox, "build_run_iso", _boom)
+    rc_iso_err = run_lab_proxmox.main(
+        [
+            "--staging-dir", str(staging), "--malaz-bundle-dir", str(bundle),
+            "--sevenz-dir", str(sevenz_dir), "--output-dir", str(out_dir),
+            "--engine-profile", "static_only", "--preflight-only",
+        ]
+    )
+    assert rc_iso_err == 2
+
+    # MAJOR-2: _is_sig_stale fails closed for disabled/none/unknown even with fresh date
+    today = dt.datetime.now(dt.UTC).date()
+    fresh = today.isoformat()
+    for non_active in ("disabled", "none", "unknown"):
+        assert (
+            run_lab_proxmox._is_sig_stale(
+                fresh, fresh, engine_profile="with_av", av_engines=non_active, today_utc=today
+            )
+            is True
+        )

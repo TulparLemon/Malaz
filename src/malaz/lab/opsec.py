@@ -52,7 +52,7 @@ def find_opsec_leaks(
             if len(leaks) >= 20:
                 return leaks
 
-    for env_key in ("COMPUTERNAME", "USERNAME"):
+    for env_key in ("COMPUTERNAME", "USERNAME", "HOSTNAME", "USER"):
         raw_val = os.environ.get(env_key)
         if not raw_val:
             continue

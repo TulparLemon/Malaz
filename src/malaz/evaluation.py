@@ -319,7 +319,21 @@ def _print_section(
     return stats
 
 
-def build_dispatcher(*, with_av: bool = True) -> Dispatcher:
+def _av_engines_label(dispatcher: Dispatcher, *, with_av: bool) -> str:
+    """Summarize active AV engines for machine-readable evaluation metadata."""
+    if not with_av:
+        return "disabled"
+    active: list[str] = []
+    if getattr(dispatcher.av_scanner, "available", False):
+        active.append("defender")
+    if getattr(dispatcher.clam_scanner, "available", False):
+        active.append("clamav")
+    return "+".join(active) if active else "none"
+
+
+def build_dispatcher(
+    *, with_av: bool = True, disable_remediation: bool = False
+) -> Dispatcher:
     """Dispatcher for the measurement; ``with_av=False`` disables both engines.
 
     ``--static-only`` must not silently probe ``MpCmdRun``/``clamscan``: a
@@ -328,12 +342,20 @@ def build_dispatcher(*, with_av: bool = True) -> Dispatcher:
     The dispatcher still emits weight-0 ``AV_SKIPPED``/``CLAMAV_SKIPPED``
     notes per file (the score contract wants them visible); ``evaluate``
     therefore treats them as configuration via ``_AV_SKIP_RULES``.
+
+    When ``with_av=True`` and ``disable_remediation=True`` (lab opt-in),
+    Defender receives ``-DisableRemediation`` so parallel ClamAV scans can
+    still read the sample without racing quarantine removal.
     """
-    if with_av:
-        return Dispatcher()
     from .analysis.clamav import ClamAVScanner
     from .analysis.windows_av import WindowsDefenderScanner
 
+    if with_av:
+        if disable_remediation:
+            return Dispatcher(
+                av_scanner=WindowsDefenderScanner(disable_remediation=True),
+            )
+        return Dispatcher()
     return Dispatcher(
         av_scanner=WindowsDefenderScanner(enabled=False),
         clam_scanner=ClamAVScanner(enabled=False),
@@ -362,6 +384,8 @@ def _write_json(
     results: list[ScanResult],
     path_labels: dict[int, str],
     with_av: bool,
+    disable_remediation: bool,
+    av_engines: str,
     ignore_rules: frozenset[str],
     truncated: dict[str, bool],
 ) -> None:
@@ -369,6 +393,8 @@ def _write_json(
         "schema": "malaz.evaluation/1",
         "mode": {
             "with_av": with_av,
+            "disable_remediation": disable_remediation,
+            "av_engines": av_engines,
             "ignored_skips": sorted(ignore_rules),
         },
         "corpora": {"bad": str(known_bad), "good": str(known_good)},
@@ -412,6 +438,7 @@ def evaluate(
     dispatcher: Dispatcher | None = None,
     *,
     with_av: bool = True,
+    disable_remediation: bool = False,
     json_path: Path | None = None,
 ) -> int:
     """Scan both corpora, print rates, optionally write CSV/JSON/HTML report.
@@ -442,7 +469,9 @@ def evaluate(
     # Defender and ClamAV (subprocesses), which must not happen for a call
     # that is rejected anyway.
     if dispatcher is None:
-        dispatcher = build_dispatcher(with_av=with_av)
+        dispatcher = build_dispatcher(
+            with_av=with_av, disable_remediation=disable_remediation
+        )
 
     # With --static-only the AV notes are a configuration fact, not a content
     # gap (see _is_unchecked). The decision is printed once so the number is
@@ -542,6 +571,11 @@ def evaluate(
             results=all_results,
             path_labels=labels,
             with_av=with_av,
+            disable_remediation=bool(
+                disable_remediation
+                or getattr(dispatcher.av_scanner, "disable_remediation", False)
+            ),
+            av_engines=_av_engines_label(dispatcher, with_av=with_av),
             ignore_rules=ignore_rules,
             truncated={"bad": bad_truncated, "good": good_truncated},
         )
