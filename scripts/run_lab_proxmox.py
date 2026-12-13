@@ -64,6 +64,12 @@ MAX_QGA_FILE_BYTES = 16 * 1024 * 1024
 MAX_SAMPLES_HARD_CAP = 1000
 UPLOAD_CHUNK_BYTES = 65536
 SIG_STALE_DAYS = 14
+_VALID_AV_ENGINES = frozenset(
+    {"disabled", "defender", "clamav", "defender+clamav", "none", "unknown"}
+)
+_SEVENZ_NAMES = frozenset({"7z.exe", "7z.dll", "7za.exe"})
+XORRISO_TIMEOUT = 600
+POSTPROCESS_TIMEOUT = 120
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -205,17 +211,33 @@ def build_run_iso(stage_dir: Path, iso_path: Path) -> None:
         "--",
         str(stage_dir),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(
+        cmd, capture_output=True, text=True, check=False, timeout=XORRISO_TIMEOUT
+    )
     if res.returncode != 0 or not iso_path.is_file():
         raise PreflightError(
             f"xorriso failed (rc={res.returncode}): {res.stderr.strip()[:300]}"
         )
 
 
+def _default_lock_path(vmid: int) -> Path:
+    if os.name == "posix":
+        run_dir = Path("/run/malaz-lab")
+        if run_dir.is_dir() and os.access(run_dir, os.W_OK):
+            return run_dir / f"vm-{vmid}.lock"
+        return Path.home() / ".cache" / "malaz-lab" / f"vm-{vmid}.lock"
+    return Path(tempfile.gettempdir()) / f"malaz_lab_vm_{vmid}.lock"
+
+
 @contextlib.contextmanager
 def _vm_lock(lock_path: Path) -> Iterator[None]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = lock_path.open("a+", encoding="utf-8")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError as exc:
+        raise PreflightError(f"failed to open VM lock {lock_path}: {exc}") from exc
+    fh = os.fdopen(fd, "a+", encoding="utf-8")
     try:
         if fcntl is not None:
             try:
@@ -321,14 +343,31 @@ def _validate_preflight(args: argparse.Namespace) -> dict[str, Any]:
     malaz_exe = args.malaz_bundle_dir / "Malaz.exe"
     if not malaz_exe.is_file():
         raise PreflightError(f"Malaz.exe missing in --malaz-bundle-dir: {malaz_exe}")
-    has_7z = (
-        (args.malaz_bundle_dir / "7z.exe").is_file()
-        and (args.malaz_bundle_dir / "7z.dll").is_file()
-    ) or (args.malaz_bundle_dir / "7za.exe").is_file()
-    if not has_7z:
-        raise PreflightError(
-            "7z.exe+7z.dll or 7za.exe missing in --malaz-bundle-dir"
-        )
+    sevenz_source = args.sevenz_dir
+    if sevenz_source is not None:
+        if sevenz_source.is_symlink() or not sevenz_source.is_dir():
+            raise PreflightError(f"--sevenz-dir must be an existing directory: {sevenz_source}")
+        _assert_no_symlinks(sevenz_source)
+        for bad_name in _SEVENZ_NAMES:
+            if (args.malaz_bundle_dir / bad_name).exists():
+                raise PreflightError(
+                    f"untrusted {bad_name} rejected in --malaz-bundle-dir when --sevenz-dir is set"
+                )
+        has_7z = (
+            (sevenz_source / "7z.exe").is_file()
+            and (sevenz_source / "7z.dll").is_file()
+        ) or (sevenz_source / "7za.exe").is_file()
+        if not has_7z:
+            raise PreflightError("7z.exe+7z.dll or 7za.exe missing in --sevenz-dir")
+    else:
+        has_7z = (
+            (args.malaz_bundle_dir / "7z.exe").is_file()
+            and (args.malaz_bundle_dir / "7z.dll").is_file()
+        ) or (args.malaz_bundle_dir / "7za.exe").is_file()
+        if not has_7z:
+            raise PreflightError(
+                "7z.exe+7z.dll or 7za.exe missing in --malaz-bundle-dir (or pass --sevenz-dir)"
+            )
 
     scripts_dir = args.scripts_dir
     for req_script in ("sandbox_inner.ps1", "lab_guard.ps1"):
@@ -379,11 +418,17 @@ def _stage_iso_tree(
     manifest_sha256: str,
     zip_password: str,
     run_id: str,
+    sevenz_dir: Path | None = None,
 ) -> None:
     dst_in = stage_dir / "input_ro"
     dst_malaz = stage_dir / "malaz"
     shutil.copytree(input_ro, dst_in, symlinks=False)
     shutil.copytree(malaz_bundle_dir, dst_malaz, symlinks=False)
+    if sevenz_dir is not None:
+        for name in ("7z.exe", "7z.dll", "7za.exe"):
+            src_file = sevenz_dir / name
+            if src_file.is_file():
+                shutil.copyfile(src_file, dst_malaz / name)
 
     for script_name in ("sandbox_inner.ps1", "lab_guard.ps1"):
         shutil.copyfile(scripts_dir / script_name, dst_in / script_name)
@@ -589,7 +634,12 @@ class ProxmoxClient:
                 f"ISO upload -> HTTP {resp.status}: {snippet}",
                 status_code=resp.status,
             )
-        doc = json.loads(raw.decode("utf-8"))
+        try:
+            doc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ProxmoxApiError(f"ISO upload returned invalid JSON: {exc}") from exc
+        if not isinstance(doc, dict):
+            raise ProxmoxApiError("ISO upload returned non-object JSON")
         upid = doc.get("data")
         if isinstance(upid, str) and upid.startswith("UPID:"):
             self.wait_upid(upid, timeout=HTTP_UPLOAD_TIMEOUT)
@@ -736,7 +786,7 @@ def _is_sig_stale(
     stale = False
     if "defender" in engines or engines in {"unknown", "none"}:
         stale = stale or _date_is_stale(def_sig_date, today_utc)
-    if "clamav" in engines and clam_sig_date:
+    if "clamav" in engines:
         stale = stale or _date_is_stale(clam_sig_date, today_utc)
     return stale
 
@@ -813,10 +863,16 @@ def _wait_for_done(
             try:
                 qres = client.agent_exec_wait(
                     vmid,
-                    ["schtasks.exe", "/query", "/tn", "MalazLabRun", "/fo", "LIST"],
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "(Get-ScheduledTask -TaskName 'MalazLabRun').State",
+                    ],
                 )
-                out_txt = str(qres.get("out-data") or "")
-                if "Status:" in out_txt and "Running" not in out_txt:
+                state_tok = str(qres.get("out-data") or "").strip().lower()
+                if state_tok and state_tok != "running":
                     now = time.monotonic()
                     if task_ready_since is None:
                         task_ready_since = now
@@ -962,6 +1018,7 @@ def _run_postprocessing(
         capture_output=True,
         text=True,
         check=False,
+        timeout=POSTPROCESS_TIMEOUT,
     )
     if r1.returncode != 0:
         raise IntegrityError(
@@ -982,6 +1039,7 @@ def _run_postprocessing(
         capture_output=True,
         text=True,
         check=False,
+        timeout=POSTPROCESS_TIMEOUT,
     )
     if r2.returncode != 0:
         raise IntegrityError(
@@ -1013,6 +1071,7 @@ def run_proxmox_lab(args: argparse.Namespace) -> int:
                 manifest_sha256=ctx["manifest_sha256"],
                 zip_password=ctx["zip_password"],
                 run_id=run_id,
+                sevenz_dir=args.sevenz_dir,
             )
             if not args.skip_iso_build:
                 build_run_iso(stage_dir, iso_path)
@@ -1030,9 +1089,7 @@ def run_proxmox_lab(args: argparse.Namespace) -> int:
         )
         return 0
 
-    lock_path = args.lock_file or (
-        Path(tempfile.gettempdir()) / f"malaz_lab_vm_{args.vmid}.lock"
-    )
+    lock_path = args.lock_file or _default_lock_path(args.vmid)
 
     def _on_signal(signum: int, _frame: object) -> None:
         raise KeyboardInterrupt(f"received signal {signum}")
@@ -1075,6 +1132,7 @@ def run_proxmox_lab(args: argparse.Namespace) -> int:
                 manifest_sha256=ctx["manifest_sha256"],
                 zip_password=ctx["zip_password"],
                 run_id=run_id,
+                sevenz_dir=args.sevenz_dir,
             )
             build_run_iso(stage_dir, iso_path)
 
@@ -1154,10 +1212,11 @@ def run_proxmox_lab(args: argparse.Namespace) -> int:
     if exit_code in {0, 3}:
         for fname, raw in collected_files.items():
             (args.output_dir / fname).write_bytes(raw)
-        av_engines = str(
+        raw_av = str(
             done_obj.get("av_engines")
             or ("disabled" if args.engine_profile == "static_only" else "unknown")
-        )
+        ).strip().lower()
+        av_engines = raw_av if raw_av in _VALID_AV_ENGINES else "unknown"
         _write_lab_meta(
             args.output_dir,
             engine_profile=args.engine_profile,
@@ -1191,6 +1250,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--staging-dir", type=Path, required=True)
     ap.add_argument("--malaz-bundle-dir", type=Path, required=True)
+    ap.add_argument("--sevenz-dir", type=Path, default=None)
     ap.add_argument("--output-dir", type=Path, required=True)
     ap.add_argument(
         "--engine-profile",

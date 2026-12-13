@@ -1,6 +1,6 @@
 """Build a safe Phase-1 seed corpus for end-to-end Proxmox malware-lab testing.
 
-Implements Spec 018 §3.7:
+Implements Spec 018 PR 1 Phase-1 seed corpus:
 - Builds ``<out-dir>/benign_v1/`` via existing ``scripts/make_benign_corpus.py``
   plus optional curated signed binaries (``--signed-bin-dir``).
 - Builds ``<out-dir>/bad_zips/`` as AES-256-encrypted ZIPs (password ``infected``
@@ -150,17 +150,18 @@ def build_seed_corpus(
             seen_mal_hashes.add(eicar_sha)
             mal_count += 1
 
-    # Select diverse malicious fixtures across families up to max_malicious.
+    # Select diverse malicious fixtures across families so total (including EICAR) <= max_malicious.
+    remaining_budget = max(0, max_malicious - mal_count)
     mal_fixtures = [fx for fx in fixtures if fx.kind == "malicious"]
     # Round-robin by family so every malware category is represented even for small caps.
     by_family: dict[str, list[make_corpus_v2.Fixture]] = {}
     for fx in mal_fixtures:
         by_family.setdefault(fx.family, []).append(fx)
     ordered: list[make_corpus_v2.Fixture] = []
-    while len(ordered) < max_malicious and any(by_family.values()):
+    while len(ordered) < remaining_budget and any(by_family.values()):
         for fam in sorted(by_family):
             bucket = by_family[fam]
-            if bucket and len(ordered) < max_malicious:
+            if bucket and len(ordered) < remaining_budget:
                 ordered.append(bucket.pop(0))
 
     for idx, fx in enumerate(ordered, start=1):

@@ -39,6 +39,9 @@ _RULE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
 
 _VALID_VERDICTS = frozenset({"RED", "YELLOW", "GREEN", "ERROR"})
 _VALID_ENGINE_PROFILES = frozenset({"static_only", "with_av"})
+_VALID_AV_ENGINES = frozenset(
+    {"disabled", "defender", "clamav", "defender+clamav", "none", "unknown"}
+)
 _VALID_ERROR_CODES = frozenset(
     {
         "NONE",
@@ -200,7 +203,7 @@ def export_ai_triage(
         raise ExportValidationError("lab_meta.json missing valid manifest_sha256")
 
     av_engines_raw = str(lab_meta.get("av_engines") or "disabled").strip().lower()
-    av_engines = av_engines_raw if re.fullmatch(r"[a-z0-9+_-]{1,32}", av_engines_raw) else "unknown"
+    av_engines = av_engines_raw if av_engines_raw in _VALID_AV_ENGINES else "unknown"
     av_stale = bool(lab_meta.get("av_signatures_stale", False))
 
     totals: dict[str, int] = {

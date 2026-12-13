@@ -97,6 +97,7 @@ python scripts/lab_compare.py `
 ```
 
 `scripts/lab_compare.py` enforces identical `engine_profile` values across `--baseline` and `--current` so `static_only` and `with_av` results are never mixed silently.
+
 ---
 
 ## 4. Proxmox VE 9 Headless KVM Lab & Anti-IPI AI Triage

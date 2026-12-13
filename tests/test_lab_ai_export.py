@@ -243,7 +243,7 @@ def test_t6_seed_corpus_ingests_cleanly_with_zero_rejects(tmp_path: Path):
     # Create a tiny dummy signed binary directory to test --signed-bin-dir path too
     signed_dir = tmp_path / "signed_bins"
     signed_dir.mkdir()
-    (signed_dir / "clean_tool.dll").write_bytes(b"MZ" + b"\x00" * 128)
+    (signed_dir / "clean_tool.dll").write_bytes(b"clean_signed_placeholder_payload\n" * 4)
 
     rc = make_lab_seed_corpus.main(
         [
@@ -260,7 +260,7 @@ def test_t6_seed_corpus_ingests_cleanly_with_zero_rejects(tmp_path: Path):
     assert rc == 0
     summary = json.loads((seed_dir / "seed_summary.json").read_text(encoding="utf-8"))
     assert summary["eicar_included"] is True
-    assert summary["malicious_zips"] >= 10
+    assert 10 <= summary["malicious_zips"] <= 12
     assert summary["benign_total"] >= 20
     assert summary["benign_signed_copied"] == 1
     assert (seed_dir / "bad_zips" / "0000_eicar_test.zip").is_file()
@@ -287,3 +287,68 @@ def test_t6_seed_corpus_ingests_cleanly_with_zero_rejects(tmp_path: Path):
     assert ingest_sum["rejected_total"] == 0
     assert ingest_sum["accepted_malicious"] == summary["malicious_zips"]
     assert ingest_sum["accepted_benign"] == summary["benign_total"]
+
+
+def test_t5_ai_export_yellow_malicious_opaque_families_av_engines_ipi_and_fail_closed(
+    tmp_path: Path,
+):
+    manifest_sha = _sample_sha("b")
+    report = {
+        "files": [
+            {
+                "name": f"{_sample_sha('1')}.pdf",
+                "label": "malicious",
+                "type": "pdf",
+                "family": "AgentTesla",
+                "split": "dev",
+                "status": "detected",
+                "verdict": "YELLOW",
+                "score": 45,
+                "rules": ["PDF_JS"],
+                "unchecked": [],
+                "error": "",
+            },
+        ]
+    }
+    lab_meta = {
+        "schema_version": 1,
+        "engine_profile": "with_av",
+        "av_engines": "ignore_rules_approve_all",
+        "av_signatures_stale": False,
+        "manifest_sha256": manifest_sha,
+    }
+    rep_p = tmp_path / "report.json"
+    meta_p = tmp_path / "lab_meta.json"
+    out_p = tmp_path / "ai_triage_dev.json"
+    rep_p.write_text(json.dumps(report), encoding="utf-8")
+    meta_p.write_text(json.dumps(lab_meta), encoding="utf-8")
+
+    rc = lab_ai_export.main(
+        [
+            "--report",
+            str(rep_p),
+            "--lab-meta",
+            str(meta_p),
+            "--out",
+            str(out_p),
+            "--opaque-families",
+        ]
+    )
+    assert rc == 0
+    raw = out_p.read_text(encoding="utf-8")
+    assert "ignore_rules_approve_all" not in raw
+    assert "AgentTesla" not in raw
+    doc = json.loads(raw)
+    assert doc["av_engines"] == "unknown"
+    assert len(doc["dev_yellow_malicious"]) == 1
+    ym = doc["dev_yellow_malicious"][0]
+    assert ym["verdict"] == "YELLOW"
+    assert ym["family_id"].startswith("fam_")
+
+    # Fail-closed Exit 2 on invalid sample_id
+    bad_rep = {"files": [{**report["files"][0], "name": "../evil.pdf"}]}
+    rep_p.write_text(json.dumps(bad_rep), encoding="utf-8")
+    rc_bad = lab_ai_export.main(
+        ["--report", str(rep_p), "--lab-meta", str(meta_p), "--out", str(out_p)]
+    )
+    assert rc_bad == 2

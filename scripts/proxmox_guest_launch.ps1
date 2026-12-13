@@ -60,12 +60,16 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($OverrideRoot)) {
         $isoRoot = $OverrideRoot
     } else {
-        $vols = @(Get-Volume -FileSystemLabel $VolumeLabel -ErrorAction Stop |
-            Where-Object { $_.DriveType -eq 'CD-ROM' -and $_.DriveLetter })
+        $vols = @([System.IO.DriveInfo]::GetDrives() |
+            Where-Object {
+                $_.DriveType -eq [System.IO.DriveType]::CDRom -and
+                $_.IsReady -and
+                $_.VolumeLabel -eq $VolumeLabel
+            })
         if ($vols.Count -ne 1) {
             throw "Expected exactly 1 CD-ROM volume labeled '$VolumeLabel', found $($vols.Count)"
         }
-        $isoRoot = "$($vols[0].DriveLetter):"
+        $isoRoot = $vols[0].Name.TrimEnd('\')
     }
 
     $inDir = Join-Path $isoRoot 'input_ro'

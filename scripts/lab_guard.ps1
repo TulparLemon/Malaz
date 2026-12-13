@@ -345,7 +345,7 @@ function Get-ProxmoxGuestLiveState {
     }
 
     try {
-        $shares = @(Get-SmbShare -ErrorAction Stop |
+        $shares = @(Get-CimInstance -ClassName Win32_Share -ErrorAction Stop |
             Where-Object { $_.Name -notin @('IPC$', 'ADMIN$', 'C$', 'D$') } |
             ForEach-Object { [string]$_.Name })
         $state.shared_folders = $shares

@@ -568,6 +568,30 @@ try {
                 }
             }
         } catch { }
+        try {
+            $clamDbDirs = @(
+                (Join-Path $MalazDir 'clamav'),
+                'C:\ProgramData\clamav',
+                'C:\Program Files\ClamAV\database'
+            )
+            $newestDb = $null
+            foreach ($dbDir in $clamDbDirs) {
+                if (Test-Path -LiteralPath $dbDir -PathType Container) {
+                    $cands = @(Get-ChildItem -LiteralPath $dbDir -File -ErrorAction SilentlyContinue |
+                        Where-Object { $_.Extension -in @('.cvd', '.cld') } |
+                        Sort-Object LastWriteTimeUtc -Descending)
+                    if ($cands.Count -gt 0) {
+                        if ($null -eq $newestDb -or $cands[0].LastWriteTimeUtc -gt $newestDb.LastWriteTimeUtc) {
+                            $newestDb = $cands[0]
+                        }
+                    }
+                }
+            }
+            if ($null -ne $newestDb) {
+                $clamavSigDateUtc = $newestDb.LastWriteTimeUtc.ToString('yyyy-MM-dd')
+                $clamavSigVersion = $newestDb.Name
+            }
+        } catch { }
     }
     Write-LabLog "Step 2 passed: Malaz.exe --evaluate succeeded (profile=$engineProfile, av_engines=$avEngines)"
 
