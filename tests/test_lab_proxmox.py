@@ -1094,3 +1094,51 @@ def test_t4_qga_timeout_guarantees_stop_rollback_and_iso_delete(
     assert state.vm_running is False
     assert state.rollback_count == 2
     assert len(state.uploaded_isos) == 0
+
+
+def test_t4_r2_case_insensitive_sevenz_sig_stale_and_preflight_iso_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    staging, bundle, out_dir, _tok, _cert, _sha, _entries = _setup_pve_test_env(
+        tmp_path, monkeypatch
+    )
+    sevenz_dir = tmp_path / "admin_7z_r2"
+    sevenz_dir.mkdir()
+    (sevenz_dir / "7za.exe").write_bytes(b"ADMIN_7ZA")
+    (bundle / "7za.exe").unlink()
+    # Uppercase untrusted 7Z.EXE must be rejected case-insensitively even on Linux!
+    (bundle / "7Z.EXE").write_bytes(b"UNTRUSTED_UPPER")
+    rc_upper = run_lab_proxmox.main(
+        [
+            "--staging-dir", str(staging), "--malaz-bundle-dir", str(bundle),
+            "--sevenz-dir", str(sevenz_dir), "--output-dir", str(out_dir),
+            "--engine-profile", "static_only", "--preflight-only", "--skip-iso-build",
+        ]
+    )
+    assert rc_upper == 2
+    (bundle / "7Z.EXE").unlink()
+
+    # PreflightError from build_run_iso in --preflight-only must exit 2 cleanly (no traceback)
+    def _boom(_stage: Path, _iso: Path) -> None:
+        raise run_lab_proxmox.PreflightError("xorriso missing")
+
+    monkeypatch.setattr(run_lab_proxmox, "build_run_iso", _boom)
+    rc_iso_err = run_lab_proxmox.main(
+        [
+            "--staging-dir", str(staging), "--malaz-bundle-dir", str(bundle),
+            "--sevenz-dir", str(sevenz_dir), "--output-dir", str(out_dir),
+            "--engine-profile", "static_only", "--preflight-only",
+        ]
+    )
+    assert rc_iso_err == 2
+
+    # MAJOR-2: _is_sig_stale fails closed for disabled/none/unknown even with fresh date
+    today = dt.datetime.now(dt.UTC).date()
+    fresh = today.isoformat()
+    for non_active in ("disabled", "none", "unknown"):
+        assert (
+            run_lab_proxmox._is_sig_stale(
+                fresh, fresh, engine_profile="with_av", av_engines=non_active, today_utc=today
+            )
+            is True
+        )

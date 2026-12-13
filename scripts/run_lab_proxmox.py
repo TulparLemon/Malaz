@@ -211,9 +211,12 @@ def build_run_iso(stage_dir: Path, iso_path: Path) -> None:
         "--",
         str(stage_dir),
     ]
-    res = subprocess.run(
-        cmd, capture_output=True, text=True, check=False, timeout=XORRISO_TIMEOUT
-    )
+    try:
+        res = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, timeout=XORRISO_TIMEOUT
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise PreflightError(f"xorriso timed out after {XORRISO_TIMEOUT}s") from exc
     if res.returncode != 0 or not iso_path.is_file():
         raise PreflightError(
             f"xorriso failed (rc={res.returncode}): {res.stderr.strip()[:300]}"
@@ -348,10 +351,11 @@ def _validate_preflight(args: argparse.Namespace) -> dict[str, Any]:
         if sevenz_source.is_symlink() or not sevenz_source.is_dir():
             raise PreflightError(f"--sevenz-dir must be an existing directory: {sevenz_source}")
         _assert_no_symlinks(sevenz_source)
-        for bad_name in _SEVENZ_NAMES:
-            if (args.malaz_bundle_dir / bad_name).exists():
+        for entry in args.malaz_bundle_dir.rglob("*"):
+            if entry.name.lower() in _SEVENZ_NAMES:
                 raise PreflightError(
-                    f"untrusted {bad_name} rejected in --malaz-bundle-dir when --sevenz-dir is set"
+                    f"untrusted {entry.name} rejected in --malaz-bundle-dir "
+                    "when --sevenz-dir is set"
                 )
         has_7z = (
             (sevenz_source / "7z.exe").is_file()
@@ -502,7 +506,7 @@ class ProxmoxClient:
             raw = resp.read(MAX_QGA_FILE_BYTES * 2 + 1)
             if len(raw) > MAX_QGA_FILE_BYTES * 2:
                 raise IntegrityError(f"{method} {path} response exceeded 32 MiB cap")
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise ProxmoxApiError(f"{method} {path} failed: {exc}") from exc
         finally:
             conn.close()
@@ -623,7 +627,7 @@ class ProxmoxClient:
             conn.send(closing)
             resp = conn.getresponse()
             raw = resp.read(1024 * 1024)
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise ProxmoxApiError(f"ISO upload failed: {exc}") from exc
         finally:
             conn.close()
@@ -782,9 +786,11 @@ def _is_sig_stale(
 ) -> bool:
     if engine_profile != "with_av":
         return False
-    engines = av_engines.lower()
+    engines = av_engines.strip().lower()
+    if engines not in {"defender", "clamav", "defender+clamav"}:
+        return True
     stale = False
-    if "defender" in engines or engines in {"unknown", "none"}:
+    if "defender" in engines:
         stale = stale or _date_is_stale(def_sig_date, today_utc)
     if "clamav" in engines:
         stale = stale or _date_is_stale(clam_sig_date, today_utc)
@@ -872,7 +878,9 @@ def _wait_for_done(
                     ],
                 )
                 state_tok = str(qres.get("out-data") or "").strip().lower()
-                if state_tok and state_tok != "running":
+                if state_tok == "running":
+                    task_ready_since = None
+                elif state_tok:
                     now = time.monotonic()
                     if task_ready_since is None:
                         task_ready_since = now
@@ -1004,43 +1012,53 @@ def _run_postprocessing(
     lab_meta = output_dir / "lab_meta.json"
     triage_out = output_dir / "ai_triage_dev.json"
 
-    r1 = subprocess.run(
-        [
-            python_exe,
-            str(scripts_dir / "realworld_report.py"),
-            str(manifest_path),
-            str(output_dir / "results.csv"),
-            "--json",
-            str(report_json),
-            "--markdown",
-            str(report_md),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=POSTPROCESS_TIMEOUT,
-    )
+    try:
+        r1 = subprocess.run(
+            [
+                python_exe,
+                str(scripts_dir / "realworld_report.py"),
+                str(manifest_path),
+                str(output_dir / "results.csv"),
+                "--json",
+                str(report_json),
+                "--markdown",
+                str(report_md),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=POSTPROCESS_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise IntegrityError(
+            f"realworld_report.py timed out after {POSTPROCESS_TIMEOUT}s"
+        ) from exc
     if r1.returncode != 0:
         raise IntegrityError(
             f"realworld_report.py failed (rc={r1.returncode}): {r1.stderr.strip()[:240]}"
         )
 
-    r2 = subprocess.run(
-        [
-            python_exe,
-            str(scripts_dir / "lab_ai_export.py"),
-            "--report",
-            str(report_json),
-            "--lab-meta",
-            str(lab_meta),
-            "--out",
-            str(triage_out),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=POSTPROCESS_TIMEOUT,
-    )
+    try:
+        r2 = subprocess.run(
+            [
+                python_exe,
+                str(scripts_dir / "lab_ai_export.py"),
+                "--report",
+                str(report_json),
+                "--lab-meta",
+                str(lab_meta),
+                "--out",
+                str(triage_out),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=POSTPROCESS_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise IntegrityError(
+            f"lab_ai_export.py timed out after {POSTPROCESS_TIMEOUT}s"
+        ) from exc
     if r2.returncode != 0:
         raise IntegrityError(
             f"lab_ai_export.py failed (rc={r2.returncode}): {r2.stderr.strip()[:240]}"
@@ -1058,23 +1076,27 @@ def run_proxmox_lab(args: argparse.Namespace) -> int:
     iso_filename = f"malaz_run_{run_id}.iso"
 
     if args.preflight_only:
-        with tempfile.TemporaryDirectory(prefix="malaz_iso_preflight_") as tmp_str:
-            tmp_dir = Path(tmp_str)
-            stage_dir = tmp_dir / "stage"
-            iso_path = tmp_dir / iso_filename
-            _stage_iso_tree(
-                stage_dir,
-                input_ro=ctx["input_ro"],
-                malaz_bundle_dir=args.malaz_bundle_dir,
-                scripts_dir=args.scripts_dir,
-                engine_profile=args.engine_profile,
-                manifest_sha256=ctx["manifest_sha256"],
-                zip_password=ctx["zip_password"],
-                run_id=run_id,
-                sevenz_dir=args.sevenz_dir,
-            )
-            if not args.skip_iso_build:
-                build_run_iso(stage_dir, iso_path)
+        try:
+            with tempfile.TemporaryDirectory(prefix="malaz_iso_preflight_") as tmp_str:
+                tmp_dir = Path(tmp_str)
+                stage_dir = tmp_dir / "stage"
+                iso_path = tmp_dir / iso_filename
+                _stage_iso_tree(
+                    stage_dir,
+                    input_ro=ctx["input_ro"],
+                    malaz_bundle_dir=args.malaz_bundle_dir,
+                    scripts_dir=args.scripts_dir,
+                    engine_profile=args.engine_profile,
+                    manifest_sha256=ctx["manifest_sha256"],
+                    zip_password=ctx["zip_password"],
+                    run_id=run_id,
+                    sevenz_dir=args.sevenz_dir,
+                )
+                if not args.skip_iso_build:
+                    build_run_iso(stage_dir, iso_path)
+        except (PreflightError, OSError) as exc:
+            print(f"run_lab_proxmox [preflight]: {exc}", file=sys.stderr)
+            return 2
         print(
             json.dumps(
                 {

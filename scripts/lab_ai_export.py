@@ -337,8 +337,12 @@ def main(argv: list[str] | None = None) -> int:
     if "\x00" in rendered:
         print("lab_ai_export: NUL byte rejected", file=sys.stderr)
         return 2
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(rendered, encoding="utf-8")
+    try:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(rendered, encoding="utf-8")
+    except OSError as exc:
+        print(f"lab_ai_export: failed writing output: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

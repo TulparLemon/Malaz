@@ -255,7 +255,7 @@ try {
         $errorDetail = 'no_remediate=true is incompatible with engine_profile=static_only'
         throw $errorDetail
     }
-    if ($guestMode -eq 'proxmox' -and ($runId -notmatch '^[0-9a-f]{32}$')) {
+    if ($guestMode -eq 'proxmox' -and ($runId -cnotmatch '^[0-9a-f]{32}$')) {
         $status = 'custody_failed'
         $exitCode = 3
         $errorDetail = "invalid or missing run_id for proxmox guest_mode: $runId"
@@ -571,6 +571,7 @@ try {
         try {
             $clamDbDirs = @(
                 (Join-Path $MalazDir 'clamav'),
+                (Join-Path $MalazDir 'clamav\database'),
                 'C:\ProgramData\clamav',
                 'C:\Program Files\ClamAV\database'
             )
