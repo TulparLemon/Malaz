@@ -324,9 +324,9 @@ def _av_engines_label(dispatcher: Dispatcher, *, with_av: bool) -> str:
     if not with_av:
         return "disabled"
     active: list[str] = []
-    if getattr(dispatcher.av_scanner, "available", False):
+    if getattr(getattr(dispatcher, "av_scanner", None), "available", False):
         active.append("defender")
-    if getattr(dispatcher.clam_scanner, "available", False):
+    if getattr(getattr(dispatcher, "clam_scanner", None), "available", False):
         active.append("clamav")
     return "+".join(active) if active else "none"
 
@@ -573,7 +573,7 @@ def evaluate(
             with_av=with_av,
             disable_remediation=bool(
                 disable_remediation
-                or getattr(dispatcher.av_scanner, "disable_remediation", False)
+                or getattr(getattr(dispatcher, "av_scanner", None), "disable_remediation", False)
             ),
             av_engines=_av_engines_label(dispatcher, with_av=with_av),
             ignore_rules=ignore_rules,

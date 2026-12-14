@@ -27,11 +27,11 @@ The block below is generated and verified automatically by `python scripts/run_c
 - **Profile:** `deterministic_static_only` (offline, no external AV/CLI subprocesses)
 - **Active engines:** `static_pipelines`, `yara_builtin`
 - **Intentionally disabled/pinned engines:** `windows_defender`, `clamav`, `7zip`, `die`, `capa`, `user_threat_intel_feeds`
-- **Registered mutation checks:** 45 (verified separately in CI via `scripts/check_tests_bite.py`)
+- **Registered mutation checks:** 50 (verified separately in CI via `scripts/check_tests_bite.py`)
 
 | Synthetic Corpus | Files | RED | YELLOW | GREEN | Crashes | Unexpected Incomplete | Key Rates (denominator = all files) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| Malicious fixtures (`scripts/make_test_corpus_extended.py`) | 69 | 25 | 23 | 21 | 0 | 0 | 69.6% flagged (`RED+YELLOW`), 36.2% `RED` |
+| Malicious fixtures (`scripts/make_test_corpus_extended.py`) | 69 | 26 | 22 | 21 | 0 | 1 | 69.6% flagged (`RED+YELLOW`), 37.7% `RED` |
 | Benign fixtures (`scripts/make_benign_corpus.py`) | 28 | 0 | 0 | 28 | 0 | 0 | 0.0% `RED` FP, 0.0% `YELLOW` |
 | Broad corpus v2 - malicious (`scripts/make_corpus_v2.py`) | 283 | 178 | 105 | 0 | 0 | 0 | 100.0% flagged (`RED+YELLOW`), 62.9% `RED` |
 | Broad corpus v2 - benign (`scripts/make_corpus_v2.py`) | 136 | 0 | 0 | 136 | 0 | 0 | 0.0% `RED` FP, 0.0% `YELLOW` |

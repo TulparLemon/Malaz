@@ -34,6 +34,11 @@ class _GraphWalk:
     js_values: list = field(default_factory=list)
     uri_values: list = field(default_factory=list)
     launch_hits: int = 0
+    submit_form_hits: int = 0
+    goto_external_hits: int = 0
+    richmedia_hits: int = 0
+    xfa_hits: int = 0
+    open_action_hits: int = 0
     truncated: bool = False
     visited: set[tuple[int, int]] = field(default_factory=set)
     incomplete: bool = False
@@ -142,7 +147,16 @@ def walk_action_graph(
     uri_values: list = []
     seen_uri_objgens: set[tuple[int, int]] = set()
     visited: set[tuple[int, int]] = set()
-    state = {"nodes": 0, "launch": 0, "truncated": False}
+    state = {
+        "nodes": 0,
+        "launch": 0,
+        "submit_form": 0,
+        "goto_external": 0,
+        "richmedia": 0,
+        "xfa": 0,
+        "open_action": 0,
+        "truncated": False,
+    }
 
     def _record_uri(val: object) -> None:
         uid = _identity(val)
@@ -203,6 +217,20 @@ def walk_action_graph(
                 is_launch = False
         if is_launch:
             state["launch"] += 1
+        try:
+            action_s = obj.get(pikepdf.Name("/S"))
+        except Exception:
+            action_s = None
+        if action_s == pikepdf.Name("/SubmitForm") or "/SubmitForm" in key_names:
+            state["submit_form"] += 1
+        if action_s in (pikepdf.Name("/GoToR"), pikepdf.Name("/GoToE")):
+            state["goto_external"] += 1
+        if "/RichMedia" in key_names:
+            state["richmedia"] += 1
+        if "/XFA" in key_names:
+            state["xfa"] += 1
+        if "/OpenAction" in key_names:
+            state["open_action"] += 1
         # Collect THIS dictionary's JS carriers before descending into
         # its other values: the old whole-object pass checked /JS and
         # /JavaScript first, so a shallow payload keeps being analysed
@@ -268,6 +296,11 @@ def walk_action_graph(
         js_values=js_values,
         uri_values=uri_values,
         launch_hits=state["launch"],
+        submit_form_hits=state["submit_form"],
+        goto_external_hits=state["goto_external"],
+        richmedia_hits=state["richmedia"],
+        xfa_hits=state["xfa"],
+        open_action_hits=state["open_action"],
         truncated=bool(state["truncated"]),
         visited=visited,
         incomplete=graph_incomplete,

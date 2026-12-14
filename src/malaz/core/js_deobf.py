@@ -45,7 +45,10 @@ _HEX_ESCAPE = re.compile(r"(?<!\\)\\x([0-9a-fA-F]{2})")
 _UNICODE_ESCAPE = re.compile(r"(?<!\\)\\u([0-9a-fA-F]{4})")
 _UNICODE_ES6_ESCAPE = re.compile(r"(?<!\\)\\u\{([0-9a-fA-F]{1,6})\}")
 _FROM_CHAR_CODE = re.compile(
-    r"String\s*\.\s*fromCharCode\s*\(([^()]*)\)", re.IGNORECASE
+    r"String\s*\.\s*fromCharCode\s*"
+    r"(?:\.\s*apply\s*\(\s*(?:null|undefined|String|this|\{\})\s*,\s*\[([^\[\]]*)\]\s*\)"
+    r"|\(\s*(?:\.\.\.\s*\[([^\[\]]*)\]|([^()]*))\))",
+    re.IGNORECASE,
 )
 _CONCAT = re.compile(
     r"(['\"])([^'\"\\]*)\1\s*\+\s*(['\"])([^'\"\\]*)\3"
@@ -254,7 +257,10 @@ def _decode_from_char_code(text: str) -> tuple[str, bool, bool]:
 
     def _repl(match: re.Match) -> str:
         nonlocal changed, limit_hit
-        raw_parts = match.group(1).split(",")
+        raw_inner = match.group(1) if match.group(1) is not None else (
+            match.group(2) if match.group(2) is not None else (match.group(3) or "")
+        )
+        raw_parts = raw_inner.split(",")
         if len(raw_parts) > MAX_CHAR_ITEMS:
             limit_hit = True
             raw_parts = raw_parts[:MAX_CHAR_ITEMS]
@@ -665,6 +671,236 @@ def _decode_js_atob_calls(
     return "".join(out), True, high_conf, limit_hit, limit_reason
 
 
+_DEAN_EDWARDS_HEAD_RE = re.compile(
+    r"eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*[dr]\s*\)\s*\{",
+    re.IGNORECASE,
+)
+_DEAN_WORD_RE = re.compile(r"\b[0-9A-Za-z]+\b")
+_DEAN_MAX_DICT = 4096
+_BASE62_ALPHA = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def _encode_base_n(num: int, radix: int) -> str:
+    """Encode non-negative integer ``num`` in base ``radix`` (2..62) matching Dean Edwards."""
+    if num == 0:
+        return "0"
+    digits: list[str] = []
+    val = num
+    while val > 0:
+        val, rem = divmod(val, radix)
+        digits.append(_BASE62_ALPHA[rem])
+    return "".join(reversed(digits))
+
+
+def _decode_split_join_literals(
+    text: str, *, max_output: int = MAX_TOTAL_DECODED_CHARS
+) -> tuple[str, bool, bool, bool]:
+    """Linear O(N) decoder for ``'p#o#w#e#r'.split('#').join('')`` string obfuscation.
+
+    Returns ``(new_text, changed, high_confidence, limit_hit)``.
+    """
+    marker = ".split("
+    if marker not in text or ".join(" not in text:
+        return text, False, False, False
+
+    out: list[str] = []
+    out_len = 0
+    pos = 0
+    n = len(text)
+    changed = False
+    high_conf = False
+    limit_hit = False
+
+    while pos < n:
+        idx = text.find(marker, pos)
+        if idx == -1:
+            tail = text[pos:]
+            if out_len + len(tail) > max_output:
+                limit_hit = True
+                out.append(tail[: max(0, max_output - out_len)])
+            else:
+                out.append(tail)
+            break
+
+        # Must immediately precede .split( with a closing quote of a string literal
+        q_end = idx - 1
+        while q_end >= pos and text[q_end] in " \t":
+            q_end -= 1
+        replaced = False
+        if q_end >= pos and text[q_end] in ("'", '"'):
+            quote = text[q_end]
+            # Scan backwards within bounded window for opening quote
+            search_lo = max(pos, q_end - 16_384)
+            q_start = q_end - 1
+            while q_start >= search_lo:
+                if text[q_start] == quote:
+                    # Ensure not escaped by odd number of backslashes
+                    bs = 0
+                    t = q_start - 1
+                    while t >= search_lo and text[t] == "\\":
+                        bs += 1
+                        t -= 1
+                    if bs % 2 == 0:
+                        break
+                elif text[q_start] in ("\r", "\n"):
+                    q_start = -1
+                    break
+                q_start -= 1
+            else:
+                q_start = -1
+
+            if q_start >= pos:
+                lit_parsed = _read_js_quoted_literal(text, q_start)
+                if lit_parsed is not None and lit_parsed[1] == q_end + 1:
+                    raw_str = lit_parsed[0]
+                    # Parse .split('delim')
+                    j = idx + len(marker)
+                    while j < n and text[j] in " \t":
+                        j += 1
+                    delim_lit = _read_js_quoted_literal(text, j)
+                    if delim_lit is not None and 1 <= len(delim_lit[0]) <= 8:
+                        delim, after_d = delim_lit
+                        while after_d < n and text[after_d] in " \t":
+                            after_d += 1
+                        if after_d < n and text[after_d] == ")":
+                            k = after_d + 1
+                            while k < n and text[k] in " \t":
+                                k += 1
+                            if text.startswith(".join(", k):
+                                m = k + len(".join(")
+                                while m < n and text[m] in " \t":
+                                    m += 1
+                                join_lit = _read_js_quoted_literal(text, m)
+                                if join_lit is not None and len(join_lit[0]) <= 8:
+                                    join_sep, after_j = join_lit
+                                    while after_j < n and text[after_j] in " \t":
+                                        after_j += 1
+                                    if after_j < n and text[after_j] == ")":
+                                        splits = raw_str.count(delim)
+                                        if splits >= 2:
+                                            rebuilt = join_sep.join(raw_str.split(delim))
+                                            merged = json.dumps(rebuilt)
+                                            prefix = text[pos:q_start]
+                                            if out_len + len(prefix) + len(merged) > max_output:
+                                                limit_hit = True
+                                                out.append(
+                                                    text[pos : pos + max(0, max_output - out_len)]
+                                                )
+                                                pos = n
+                                                break
+                                            out.append(prefix)
+                                            out.append(merged)
+                                            out_len += len(prefix) + len(merged)
+                                            changed = True
+                                            if splits >= 6 and join_sep == "":
+                                                high_conf = True
+                                            pos = after_j + 1
+                                            replaced = True
+
+        if not replaced:
+            seg = text[pos : idx + len(marker)]
+            if out_len + len(seg) > max_output:
+                limit_hit = True
+                out.append(seg[: max(0, max_output - out_len)])
+                pos = n
+                break
+            out.append(seg)
+            out_len += len(seg)
+            pos = idx + len(marker)
+
+    if not changed and not limit_hit:
+        return text, False, False, False
+    return "".join(out), changed, high_conf, limit_hit
+
+
+def _decode_dean_edwards_packer(
+    text: str, *, max_output: int = MAX_TOTAL_DECODED_CHARS
+) -> tuple[str, bool, bool]:
+    """Static O(N) unpacker for Dean Edwards ``eval(function(p,a,c,k,e,d)...)``.
+
+    Performs pure dictionary substitution with zero code execution and strict
+    dictionary/output bounds. Returns ``(new_text, changed, limit_hit)``.
+    """
+    if "function(p,a,c,k,e," not in text.replace(" ", ""):
+        return text, False, False
+    m = _DEAN_EDWARDS_HEAD_RE.search(text)
+    if m is None:
+        return text, False, False
+
+    # Find matching closing '}' of function body bounded within 2048 chars
+    n = len(text)
+    i = m.end()
+    depth = 1
+    body_limit = min(n, i + 2048)
+    while i < body_limit and depth > 0:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        i += 1
+    if depth != 0:
+        return text, False, False
+
+    # Advance to argument list '('
+    while i < n and text[i] in " \t\r\n":
+        i += 1
+    if i >= n or text[i] != "(":
+        return text, False, False
+    i += 1
+    while i < n and text[i] in " \t\r\n":
+        i += 1
+
+    payload_lit = _read_js_quoted_literal(text, i)
+    if payload_lit is None:
+        return text, False, False
+    payload, i = payload_lit
+
+    # Parse ", radix, count, "
+    args_tail = text[i : min(n, i + 64)]
+    num_m = re.match(
+        r"^[ \t\r\n]{0,16},[ \t\r\n]{0,16}(\d{1,2})"
+        r"[ \t\r\n]{0,16},[ \t\r\n]{0,16}(\d{1,5})"
+        r"[ \t\r\n]{0,16},[ \t\r\n]{0,16}",
+        args_tail,
+    )
+    if num_m is None:
+        return text, False, False
+    radix = int(num_m.group(1))
+    count = int(num_m.group(2))
+    if not (2 <= radix <= 62) or count <= 0:
+        return text, False, False
+    if count > _DEAN_MAX_DICT:
+        return text, False, True
+    i += num_m.end()
+
+    dict_lit = _read_js_quoted_literal(text, i)
+    if dict_lit is None:
+        return text, False, False
+    dict_raw, i = dict_lit
+    if not text[i : i + 32].lstrip().startswith(".split("):
+        return text, False, False
+
+    symbols = dict_raw.split("|")
+    if len(symbols) > _DEAN_MAX_DICT:
+        return text, False, True
+    lookup: dict[str, str] = {}
+    for idx in range(min(count, len(symbols))):
+        sym = symbols[idx]
+        if sym:
+            lookup[_encode_base_n(idx, radix)] = sym
+    if not lookup:
+        return text, False, False
+
+    unpacked = _DEAN_WORD_RE.sub(lambda tok: lookup.get(tok.group(0), tok.group(0)), payload)
+    if len(unpacked) > max_output:
+        return text, False, True
+    combined = text + "\n" + unpacked
+    if len(combined) > max_output:
+        return text[: max(0, max_output - len(unpacked) - 1)] + "\n" + unpacked, True, True
+    return combined, True, False
+
+
 def _run_js_single_pass(
     current: str,
     *,
@@ -717,6 +953,33 @@ def _run_js_single_pass(
         if dry_run:
             return current, True
         current = fcc_text
+
+    # 1b. Static .split('d').join('') obfuscation
+    sj_text, sj_chg, sj_hi, sj_lim = _decode_split_join_literals(
+        current, max_output=max_out
+    )
+    if sj_lim and not dry_run:
+        result.set_limit(REASON_OUTPUT_LIMIT)
+    if sj_chg:
+        step_changed = True
+        if dry_run:
+            return current, True
+        current = sj_text
+        result.add_technique("js_split_join", high_confidence=sj_hi)
+
+    # 1c. Dean Edwards p,a,c,k,e,d static unpacker (only once per pass when present)
+    if "dean_edwards_packer" not in result.techniques:
+        de_text, de_chg, de_lim = _decode_dean_edwards_packer(
+            current, max_output=max_out
+        )
+        if de_lim and not dry_run:
+            result.set_limit(REASON_OUTPUT_LIMIT)
+        if de_chg:
+            step_changed = True
+            if dry_run:
+                return current, True
+            current = de_text
+            result.add_technique("dean_edwards_packer", high_confidence=True)
 
     # 2. Array joins (['a','b'].join(''), .reverse().join(''))
     aj_text, aj_chg, aj_lim = merge_js_array_joins(current, max_output=max_out)

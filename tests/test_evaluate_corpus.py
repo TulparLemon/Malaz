@@ -361,6 +361,8 @@ def test_json_report_contains_unchecked_bucket(tmp_path):
     assert document["schema"] == "malaz.evaluation/1"
     assert document["mode"] == {
         "with_av": False,
+        "disable_remediation": False,
+        "av_engines": "disabled",
         "ignored_skips": ["AV_SKIPPED", "CLAMAV_SKIPPED"],
     }
     assert document["bad"]["total"] == 2
@@ -419,6 +421,8 @@ def test_cli_evaluate_static_only_and_mutual_exclusion(tmp_path, monkeypatch):
     assert rc == 0
     assert json.loads(json_path.read_text(encoding="utf-8"))["mode"] == {
         "with_av": False,
+        "disable_remediation": False,
+        "av_engines": "disabled",
         "ignored_skips": ["AV_SKIPPED", "CLAMAV_SKIPPED"],
     }
 

@@ -1241,8 +1241,22 @@ class OfficePipeline(Pipeline):
             )
         if not relationships:
             return out
-        templates = [target for typ, target in relationships if typ == "attachedTemplate"]
-        others = [(typ, target) for typ, target in relationships if typ != "attachedTemplate"]
+        _active_rel_types = frozenset(
+            {"attachedTemplate", "oleObject", "frame", "subDocument", "aFChunk"}
+        )
+        _active_rel_schemes = ("mhtml:", "ms-msdt:", "search-ms:", "ms-officecmd:")
+        templates = [
+            target
+            for typ, target in relationships
+            if typ in _active_rel_types
+            or target.lower().startswith(_active_rel_schemes)
+        ]
+        others = [
+            (typ, target)
+            for typ, target in relationships
+            if typ not in _active_rel_types
+            and not target.lower().startswith(_active_rel_schemes)
+        ]
         if templates:
             shown = " | ".join(target[:200] for target in templates[:8])
             out.append(

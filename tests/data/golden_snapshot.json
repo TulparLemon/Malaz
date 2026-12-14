@@ -6108,9 +6108,10 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
-      "PDF_PARSE_WARN"
+      "PDF_PARSE_WARN",
+      "PE_UNSIGNED"
     ],
-    "score": 65,
+    "score": 70,
     "type": "zip"
   },
   "v2/zip_exe_1.zip": {
@@ -6124,9 +6125,10 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
-      "PDF_PARSE_WARN"
+      "PDF_PARSE_WARN",
+      "PE_UNSIGNED"
     ],
-    "score": 65,
+    "score": 70,
     "type": "zip"
   },
   "v2/zip_exe_2.zip": {
@@ -6140,9 +6142,10 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
-      "PDF_PARSE_WARN"
+      "PDF_PARSE_WARN",
+      "PE_UNSIGNED"
     ],
-    "score": 65,
+    "score": 70,
     "type": "zip"
   },
   "v2/zip_exe_3.zip": {
@@ -6156,9 +6159,10 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
-      "PDF_PARSE_WARN"
+      "PDF_PARSE_WARN",
+      "PE_UNSIGNED"
     ],
-    "score": 65,
+    "score": 70,
     "type": "zip"
   },
   "v2/zip_exe_4.zip": {
@@ -6172,9 +6176,10 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
-      "PDF_PARSE_WARN"
+      "PDF_PARSE_WARN",
+      "PE_UNSIGNED"
     ],
-    "score": 65,
+    "score": 70,
     "type": "zip"
   },
   "v2/zip_many_0.zip": {

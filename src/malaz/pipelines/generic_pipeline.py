@@ -47,6 +47,7 @@ from ..core.hashlist import is_listed_with_status, matched_source
 from ..core.js_deobf import deobfuscate_js_detailed
 from ..core.lnk import parse_lnk
 from ..core.magic import expected_type_for_extension
+from ..core.rtf_extract import inspect_rtf_exploits
 from ..core.script_deobf import (
     REASON_INPUT_LIMIT,
     DeobfBudget,
@@ -61,6 +62,9 @@ from ..core.suspicious_tokens import (
 )
 from ..core.suspicious_tokens import (
     SCRIPT_MALWARE_TOKENS as _SCRIPT_MALWARE_TOKENS,
+)
+from ..core.suspicious_tokens import (
+    SCRIPT_REMOTE_ACTION_TOKENS as _SCRIPT_REMOTE_ACTION_TOKENS,
 )
 from ..core.suspicious_tokens import (
     SUSPICIOUS_COMMAND_TOKENS as _SUSPICIOUS_TOKENS,
@@ -93,6 +97,8 @@ _PS_CRADLE_DOWNLOAD = (
     "invoke-restmethod",
     "start-bitstransfer",
     "urlcache",
+    "iwr ",
+    "irm ",
 )
 _PS_CRADLE_EXEC = (
     "invoke-expression",
@@ -101,6 +107,17 @@ _PS_CRADLE_EXEC = (
     "iex$",
     ".invoke(",
     "start-process",
+    "invoke-item",
+    "[scriptblock]::create",
+)
+_WSH_ACTIVEX_TRIGGERS = ("activexobject", "createobject")
+_WSH_ACTIVEX_METHODS = (
+    ".run(",
+    ".exec(",
+    ".shellexecute(",
+    ".savetofile(",
+    ".regwrite(",
+    "expandenvironmentstrings",
 )
 
 # LOLBin abuse: binary name + a characteristic abuse argument (both required),
@@ -854,6 +871,8 @@ class GenericPipeline(Pipeline):
             out.extend(self._lnk(ctx))
         if ctx.detected_type == "url":
             out.extend(self._internet_shortcut(ctx))
+        if ctx.detected_type == "rtf":
+            out.extend(self._rtf_analysis(ctx))
         if ctx.detected_type in _TEXT_CONTENT_TYPES:
             # Bound the heuristics to a leading sample: decoding/lowering and
             # the regex passes are O(n) each and would otherwise repeat dozens
@@ -942,8 +961,18 @@ class GenericPipeline(Pipeline):
                     ctx.detected_type in _SCRIPT_CONTEXT_TYPES
                     or Path(ctx.path).suffix.lower() in _SCRIPT_CONTEXT_SUFFIXES
                 )
-                out.extend(self._suspicious_strings(eval_text, is_script=is_script_ctx))
-                out.extend(self._powershell_analysis(eval_text))
+                has_ext_url = bool(
+                    is_script_ctx
+                    and _collect(_URL_RE.finditer(eval_bytes), _not_benign_url, 1)
+                )
+                out.extend(
+                    self._suspicious_strings(
+                        eval_text,
+                        is_script=is_script_ctx,
+                        has_external_url=has_ext_url,
+                    )
+                )
+                out.extend(self._powershell_analysis(eval_text, is_script=is_script_ctx))
                 out.extend(self._iocs(ctx, eval_bytes))
                 # The tail pass covers an appended payload (the classic append
                 # trick). Only the region BEYOND the head sample is scanned:
@@ -1240,8 +1269,67 @@ class GenericPipeline(Pipeline):
             or (c_ioc - r_ioc)
         )
 
+    def _rtf_analysis(self, ctx: AnalysisContext) -> list[Indicator]:
+        """Static RTF header-obfuscation & exploit triage (Spec 020 / Paket A)."""
+        findings = inspect_rtf_exploits(ctx.data)
+        out: list[Indicator] = []
+        if findings.obfuscated_header:
+            out.append(
+                self._indicator(
+                    "RTF_OBFUSCATED_HEADER",
+                    "Verschleierter RTF-Dateikopf",
+                    detail=(
+                        "RTF-Dokument beginnt nicht mit dem regulären Header {\\rtf "
+                        "(z. B. {\\rt ohne 'f', Mischschreibung oder Vorlauf-Bytes) - "
+                        "bekannte Umgehungstechnik bösartiger RTF-Exploits."
+                    ),
+                    severity=Severity.MEDIUM,
+                    category=CAT_FORMAT,
+                    weight=25,
+                )
+            )
+        if findings.equation_editor:
+            out.append(
+                self._indicator(
+                    "RTF_EQUATION_EXPLOIT",
+                    "RTF-Equation-Editor-Exploit (CVE-2017-11882)",
+                    detail=(
+                        "RTF bettet ein Equation-Editor-Objekt (Equation.3 / CLSID "
+                        "0002CE02) ein - klassischer Ausnutzungsvektor für "
+                        "CVE-2017-11882 / CVE-2018-0802 ohne legitimen Alltagsfall."
+                    ),
+                    severity=Severity.CRITICAL,
+                    category=CAT_SCRIPT,
+                    weight=50,
+                )
+            )
+        if findings.auto_object or findings.external_field:
+            reasons: list[str] = []
+            if findings.auto_object:
+                reasons.append(
+                    "automatisch aktualisiertes/verknüpftes Objekt "
+                    "(\\objupdate/\\objautlink/\\objlink)"
+                )
+            if findings.external_field:
+                reasons.append("externes/DDE-Feld (\\fldinst)")
+            out.append(
+                self._indicator(
+                    "RTF_ACTIVE_OBJECT",
+                    "Aktives/externes RTF-Objekt oder -Feld",
+                    detail="RTF nutzt aktiven Nachlade-/Ausführungsmechanismus: " + "; ".join(reasons) + ".",
+                    severity=Severity.HIGH,
+                    category=CAT_SCRIPT,
+                    weight=30,
+                )
+            )
+        return out
+
     def _suspicious_strings(
-        self, text: str, *, is_script: bool = False
+        self,
+        text: str,
+        *,
+        is_script: bool = False,
+        has_external_url: bool = False,
     ) -> list[Indicator]:
         lowered = text.lower()
         vocab = (
@@ -1253,11 +1341,15 @@ class GenericPipeline(Pipeline):
         if not hits:
             return []
         # Severity scales with token count; an unambiguous high-signal abuse/evasion
-        # token inside an executable script already warrants YELLOW (25, AV-immune).
+        # token (or a download/exec primitive combined with an external URL) inside
+        # an executable script already warrants YELLOW (25, AV-immune).
         if len(hits) >= 2:
             severity = Severity.HIGH
             weight = 30
-        elif is_script and hits[0] in _SCRIPT_HIGH_SIGNAL_TOKENS:
+        elif is_script and (
+            hits[0] in _SCRIPT_HIGH_SIGNAL_TOKENS
+            or (has_external_url and hits[0] in _SCRIPT_REMOTE_ACTION_TOKENS)
+        ):
             severity = Severity.MEDIUM
             weight = 25
         else:
@@ -1274,7 +1366,7 @@ class GenericPipeline(Pipeline):
             )
         ]
 
-    def _powershell_analysis(self, text: str) -> list[Indicator]:
+    def _powershell_analysis(self, text: str, *, is_script: bool = False) -> list[Indicator]:
         """Deeper PowerShell / LOLBin heuristics (purely static).
 
         Decodes ``-EncodedCommand`` payloads and scans the cleartext, detects
@@ -1330,6 +1422,10 @@ class GenericPipeline(Pipeline):
                 arg = next((a for a in args if a in lowered), None)
                 if arg:
                     abuse.append(f"{binary} {arg}")
+        if is_script and any(t in lowered for t in _WSH_ACTIVEX_TRIGGERS):
+            wsh_m = next((m for m in _WSH_ACTIVEX_METHODS if m in lowered), None)
+            if wsh_m:
+                abuse.append(f"wsh_activex {wsh_m}")
         if abuse:
             out.append(
                 self._indicator(

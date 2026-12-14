@@ -169,10 +169,52 @@ _JS_EXFIL_RE = re.compile(
     re.IGNORECASE,
 )
 _JS_HTTP_SEND_RE = re.compile(
-    r"(?:\bfetch|\bsendBeacon|\$\s*\.\s*(?:ajax|post)|\baxios\s*\.\s*post)\s*\(|"
-    r"\bXMLHttpRequest\b",
+    r"(?:\bfetch|\bsendBeacon|\$\s*\.\s*(?:ajax|post)|\baxios\s*\.\s*post|\bnew\s+Image)\s*\(|"
+    r"\bXMLHttpRequest\b|\.\s*action\s*=",
     re.IGNORECASE,
 )
+_DYNAMIC_EXEC_SINK_RE = re.compile(
+    r"(?<![A-Za-z0-9_$.])"
+    r"(?:eval\s*\(|new\s+Function\s*\(|document\s*\.\s*write(?:ln)?\s*\(|"
+    r"(?:(?:window|document|top|self|parent)\s*\.\s*)?location(?:\s*\.\s*(?:href|replace|assign))?\s*(?:=|\()|"
+    r"\.\s*innerHTML\s*=|\.\s*insertAdjacentHTML\s*\(|"
+    r"ActiveXObject\s*\(|WScript\s*\.)",
+    re.IGNORECASE,
+)
+_OBF_ATOB_LONG_RE = re.compile(
+    r"""(?<![A-Za-z0-9_$.])(?:window\s*\.\s*)?atob\s*\(\s*['"`][A-Za-z0-9+/=]{40,}['"`]\s*\)""",
+    re.IGNORECASE,
+)
+_OBF_PERCENT_CALL_RE = re.compile(
+    r"""(?<![A-Za-z0-9_$.])(?:unescape|decodeURIComponent|decodeURI)\s*\(\s*(['"`])([^'"`\r\n]{24,})""",
+    re.IGNORECASE,
+)
+_OBF_FCC_CALL_RE = re.compile(
+    r"String\s*\.\s*fromCharCode\s*(?:\.\s*apply\s*\(|\()",
+    re.IGNORECASE,
+)
+_OBF_PACKER_RE = re.compile(
+    r"eval\s*\(\s*function\s*\(\s*p\s*,\s*a\s*,\s*c\s*,\s*k\s*,\s*e\s*,\s*[dr]\s*\)",
+    re.IGNORECASE,
+)
+_PASSWORD_ATTR_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:password|passwd)(?:$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _has_obf_decoder_literal(code: str) -> bool:
+    """True if ``code`` has a substantial static obfuscation decoder literal (O(N))."""
+    if _OBF_PACKER_RE.search(code) or _OBF_ATOB_LONG_RE.search(code):
+        return True
+    for m in _OBF_PERCENT_CALL_RE.finditer(code):
+        if m.group(2).count("%") >= 8:
+            return True
+    for m in _OBF_FCC_CALL_RE.finditer(code):
+        tail = code[m.end() : m.end() + 512]
+        if tail.count(",") >= 7:
+            return True
+    return False
 _JS_EXT_URL_LIT_RE = re.compile(
     r"""['"`]https?://(?!localhost(?:[:/?#'"`])|127\.0\.0\.1(?:[:/?#'"`])|\[::1\](?:[:/?#'"`]))[^'"`\r\n]{4,240}['"`]""",
     re.IGNORECASE,
@@ -360,6 +402,8 @@ class _WebTagCollector(HTMLParser):
         self.has_meta_refresh = False
         self.suspicious_meta_refresh_targets: list[str] = []
         self.external_meta_refresh_urls: list[str] = []
+        self.external_iframe_urls: list[str] = []
+        self.external_script_urls: list[str] = []
         self.has_any_dl = False
         self.has_risky_dl = False
         self.has_non_benign_dl = False
@@ -482,7 +526,10 @@ class _WebTagCollector(HTMLParser):
                 self.deobf_js_chunks.append(pre)
                 self.deobf_script_pairs.append((chunk, pre))
                 self._deobf_pair_chars += len(pre)
-        if not self.has_obf_sink and _OBF_SINK_RE.search(pre):
+        if not self.has_obf_sink and (
+            _OBF_SINK_RE.search(pre)
+            or (_has_obf_decoder_literal(chunk) and _DYNAMIC_EXEC_SINK_RE.search(pre))
+        ):
             self.has_obf_sink = True
         if not self.has_js_exfil and _JS_EXFIL_RE.search(pre):
             self.has_js_exfil = True
@@ -639,10 +686,40 @@ class _WebTagCollector(HTMLParser):
         elif in_html_ns and local in _RAWTEXT_CLOSE_RES:
             self.rawtext_tag = local
 
-        if local == "input" and attr_map.get("type", "").strip().lower() == "password":
-            self.has_password_input = True
-            if self.foreign_depth > 0:
-                self.has_foreign_password_input = True
+        if local == "input":
+            itype = attr_map.get("type", "").strip().lower()
+            is_pw = itype == "password"
+            if not is_pw and itype in ("", "text"):
+                ac = attr_map.get("autocomplete", "").strip().lower()
+                if ac in ("current-password", "new-password"):
+                    is_pw = True
+                else:
+                    for key in ("name", "id"):
+                        if _PASSWORD_ATTR_RE.search(attr_map.get(key, "")):
+                            is_pw = True
+                            break
+            if is_pw:
+                self.has_password_input = True
+                if self.foreign_depth > 0:
+                    self.has_foreign_password_input = True
+
+        if local == "iframe":
+            src = _clean_uri_scheme(attr_map.get("src", "").strip())
+            if (
+                src.startswith(("http://", "https://"))
+                and not _is_local_http_url(src)
+                and len(self.external_iframe_urls) < 8
+            ):
+                self.external_iframe_urls.append(src[:160])
+
+        if local == "script":
+            src = _clean_uri_scheme(attr_map.get("src", "").strip())
+            if (
+                src.startswith(("http://", "https://"))
+                and not _is_local_http_url(src)
+                and len(self.external_script_urls) < 8
+            ):
+                self.external_script_urls.append(src[:160])
 
         if local == "form":
             action = attr_map.get("action", "").strip()
@@ -1687,6 +1764,15 @@ class WebContentPipeline(Pipeline):
                 )
         if collector.has_js_external_redirect:
             reasons.append("JS-Weiterleitung (location -> http(s)://)")
+        if collector.visible_text_len < 100 and collector.external_iframe_urls:
+            reasons.append(
+                "externes <iframe> -> " + collector.external_iframe_urls[0][:100]
+            )
+        if collector.visible_text_len < 40 and collector.external_script_urls:
+            reasons.append(
+                "externes <script src> in leerem HTML-Stub -> "
+                + collector.external_script_urls[0][:100]
+            )
         if not reasons:
             return None
         return self._indicator(
