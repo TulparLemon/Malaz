@@ -657,6 +657,67 @@ MUTATIONS: tuple[Mutation, ...] = (
             "im Skript muss GEN_DEOBF_LIMIT (is_incomplete=True) melden."
         ),
     ),
+    Mutation(
+        name="gen-deobf-limit-weight-null",
+        file="src/malaz/pipelines/generic_pipeline.py",
+        old=(
+            '                                severity=Severity.MEDIUM,\n'
+            '                                category=CAT_SCRIPT,\n'
+            '                                weight=20,\n'
+        ),
+        new=(
+            '                                severity=Severity.INFO,\n'
+            '                                category=CAT_SCRIPT,\n'
+            '                                weight=0,\n'
+        ),
+        test="tests/test_realworld_detection_hardening.py::test_gen_deobf_limit_carries_yellow_weight_and_survives_av_clean",
+        why=(
+            "Spec 019 (Paket A): GEN_DEOBF_LIMIT muss Gewicht 20 tragen, damit "
+            "AV_CLEAN-Rabatt unvollstaendig deobfuskierte Skripte nicht GRUEN faerbt."
+        ),
+    ),
+    Mutation(
+        name="lnk-env-target-aus",
+        file="src/malaz/core/lnk.py",
+        old=(
+            "            if sig == _EXTRA_ENV_BLOCK_SIG "
+            "and block_size >= _EXTRA_ENV_MIN_SIZE and not env_target:"
+        ),
+        new=(
+            "            if False and sig == _EXTRA_ENV_BLOCK_SIG "
+            "and block_size >= _EXTRA_ENV_MIN_SIZE and not env_target:"
+        ),
+        test="tests/test_realworld_detection_hardening.py::test_lnk_env_target_triggers_high_risk_without_relative_path",
+        why=(
+            "Spec 019 (Paket B): ohne EnvironmentVariableDataBlock (0xA0000001) "
+            "bleiben %comspec%-LNKs ohne relative_path auf GRUEN 15."
+        ),
+    ),
+    Mutation(
+        name="html-hta-rule-aus",
+        file="src/malaz/pipelines/web_pipeline.py",
+        old='        if collector.has_hta_application:\n            reason = "<hta:application>-Deklaration"',
+        new=(
+            "        if False and collector.has_hta_application:\n"
+            '            reason = "<hta:application>-Deklaration"'
+        ),
+        test="tests/test_realworld_detection_hardening.py::test_hta_executable_rule_fires_on_active_hta_and_skips_plain_text",
+        why=(
+            "Spec 019 (Paket C): ohne HTML_HTA_EXECUTABLE werden aktive .hta-Dropper "
+            "als harmlose HTML-Seiten durchgewunken."
+        ),
+    ),
+    Mutation(
+        name="pe-strings-selfsigned-bypass",
+        file="src/malaz/pipelines/pe_pipeline.py",
+        old='            if auth_status == "Valid":',
+        new='            if signature_matches_file(auth_status):',
+        test="tests/test_realworld_detection_hardening.py::test_pe_strings_suspicious_three_state_calibration",
+        why=(
+            "Spec 019 (Paket E): selbstsignierte NotTrusted-Malware darf "
+            "PE_STRINGS_SUSPICIOUS nicht auf Gewicht 0 umgehen."
+        ),
+    ),
 )
 
 

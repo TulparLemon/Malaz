@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+from urllib.parse import unquote as _url_unquote
 
 from .script_deobf import (
     MAX_B64_DECODED_BYTES,
@@ -88,26 +89,84 @@ def _skip_space(text: str, pos: int) -> int:
     return pos
 
 
-def _decode_unescape_calls(text: str) -> str:
-    """Decode ``unescape('...')`` in ONE linear forward pass."""
-    if "unescape" not in text:
-        return text
+_PERCENT_HIGH_SIGNAL_MARKERS = (
+    "<script",
+    "<form",
+    "<input",
+    "<iframe",
+    "<meta",
+    "<object",
+    "http://",
+    "https://",
+    "eval(",
+    "document.write",
+    "activexobject",
+    "wscript",
+    "location",
+)
+_PERCENT_CALL_NAMES = ("decodeURIComponent", "decodeURI", "unescape")
+
+
+def _decode_percent_calls(
+    text: str, *, budget: DeobfBudget | None = None
+) -> tuple[str, bool, bool, bool, bool]:
+    """Decode ``unescape(...)``, ``decodeURIComponent(...)``, and ``decodeURI(...)`` in O(N).
+
+    Returns ``(decoded_text, unescape_changed, uri_changed, uri_high_conf, limit_hit)``.
+    Guards against oversized literals before calling ``unquote`` and tracks
+    unclosed quote positions to prevent O(N^2) rescanning.
+    """
+    if (
+        "unescape" not in text
+        and "decodeURIComponent" not in text
+        and "decodeURI" not in text
+    ):
+        return text, False, False, False, False
+
     out: list[str] = []
     pos = 0
     end = len(text)
     exhausted: dict[str, int] = {}
+    unescape_changed = False
+    uri_changed = False
+    uri_high_conf = False
+    limit_hit = False
+    max_literal = (
+        budget.remaining_extra() if budget is not None else MAX_TOTAL_DECODED_CHARS
+    )
+    decoded_budget_left = max(0, max_literal)
+
+    # Cache next occurrence per name so absent names never rescan to EOF (O(N) guarantee).
+    next_hit: dict[str, int] = {fname: text.find(fname, 0) for fname in _PERCENT_CALL_NAMES}
+
     while pos < end:
-        start = text.find("unescape", pos)
-        if start < 0:
+        best_start = -1
+        best_name = ""
+        for fname in _PERCENT_CALL_NAMES:
+            idx = next_hit[fname]
+            if idx != -1 and idx < pos:
+                idx = text.find(fname, pos)
+                next_hit[fname] = idx
+            if idx >= 0 and (best_start < 0 or idx < best_start):
+                best_start = idx
+                best_name = fname
+        if best_start < 0:
             out.append(text[pos:])
             break
-        open_paren = _skip_space(text, start + len("unescape"))
+        # Require identifier boundary on the left so foo_unescape() is skipped.
+        if best_start > 0 and (
+            text[best_start - 1].isalnum() or text[best_start - 1] in ("_", "$")
+        ):
+            out.append(text[pos : best_start + len(best_name)])
+            pos = best_start + len(best_name)
+            continue
+        open_paren = _skip_space(text, best_start + len(best_name))
         if open_paren >= end or text[open_paren] != "(":
             out.append(text[pos:open_paren])
             pos = open_paren
             continue
         quote_at = _skip_space(text, open_paren + 1)
-        if quote_at >= end or text[quote_at] not in "'\"":
+        if quote_at >= end or text[quote_at] not in "'\"`":
             out.append(text[pos:quote_at])
             pos = quote_at
             continue
@@ -125,13 +184,38 @@ def _decode_unescape_calls(text: str) -> str:
             continue
         after = _skip_space(text, close + 1)
         if after < end and text[after] == ")":
-            out.append(text[pos:start])
-            out.append(_percent_decode(text[search:close]))
+            lit_len = close - search
+            if lit_len > decoded_budget_left and lit_len > 0:
+                limit_hit = True
+                out.append(text[pos:])
+                break
+            raw_lit = text[search:close]
+            if best_name == "unescape":
+                decoded = _percent_decode(raw_lit)
+                unescape_changed = True
+            else:
+                decoded = _url_unquote(raw_lit)
+                uri_changed = True
+                if not uri_high_conf and raw_lit.count("%") >= 16:
+                    low_dec = decoded.lower()
+                    if any(m in low_dec for m in _PERCENT_HIGH_SIGNAL_MARKERS):
+                        uri_high_conf = True
+            decoded_budget_left = max(0, decoded_budget_left - len(decoded))
+            out.append(text[pos:best_start])
+            out.append(decoded)
             pos = after + 1
             continue
         out.append(text[pos : quote_at + 1])
         pos = quote_at + 1
-    return "".join(out)
+
+    if not (unescape_changed or uri_changed):
+        return text, False, False, False, limit_hit
+    return "".join(out), unescape_changed, uri_changed, uri_high_conf, limit_hit
+
+
+def _decode_unescape_calls(text: str) -> str:
+    """Backwards-compatible wrapper decoding ``unescape/decodeURI*`` calls."""
+    return _decode_percent_calls(text)[0]
 
 
 def _normalise_surrogates(text: str) -> str:
@@ -610,12 +694,20 @@ def _run_js_single_pass(
         current = es6_text
         result.add_technique("js_unicode_es6", high_confidence=False)
 
-    un_text = _decode_unescape_calls(current)
+    un_text, un_chg, uri_chg, uri_hi, un_lim = _decode_percent_calls(
+        current, budget=budget
+    )
+    if un_lim and not dry_run:
+        result.set_limit(REASON_OUTPUT_LIMIT)
     if un_text != current:
         step_changed = True
         if dry_run:
             return current, True
         current = un_text
+        if un_chg:
+            result.add_technique("unescape", high_confidence=False)
+        if uri_chg:
+            result.add_technique("decode_uri_component", high_confidence=uri_hi)
 
     fcc_text, fcc_chg, fcc_lim = _decode_from_char_code(current)
     if fcc_lim and not dry_run:

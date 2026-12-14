@@ -367,15 +367,17 @@ def test_die_stufenausfall_wird_sichtbar(monkeypatch):
 # -- AP9: bounded string extraction ---------------------------------------- #
 
 
-def test_strings_stage_reports_section_and_stays_weightless():
+def test_strings_stage_reports_section_and_calibrated_weight():
     payload = b"\x90" * 8 + b"powershell -nop -w hidden -enc SQBFAFgA"
     data = _minimal_pe(
         raw_size=len(payload), virtual_size=len(payload), raw_content=payload
     )
     inds = PePipeline().analyze(_ctx(data))
     hit = next(i for i in inds if i.rule_id == "PE_STRINGS_SUSPICIOUS")
-    assert hit.weight == 0, "AP9 startet mit Gewicht 0 bis zur Kalibrierung"
-    assert hit.severity.name == "INFO"
+    # Spec 019 (Paket E): calibrated 3-state weight; in-memory PE (status is None)
+    # with high-signal abuse token "-nop " carries weight 20 (YELLOW).
+    assert hit.weight == 20
+    assert hit.severity.name == "MEDIUM"
     assert "powershell" in hit.detail
     # The section table is what makes the finding actionable.
     assert ".text" in hit.detail
