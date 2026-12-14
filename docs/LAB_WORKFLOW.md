@@ -193,8 +193,10 @@ Separate privileges across four dedicated Linux users on the controller KVM VM w
 | `/var/lib/malaz-lab/corpora` (`corpora_dir`) | `2750` `lab-fetch:malaz-lab-data` | Written only by `lab-fetch` (`umask 0027`, `lab_ingest.py` uses `shutil.copyfile`); read by `lab-runner` via `malaz-lab-data`; **inaccessible to `lab-ai`** |
 | `/var/lib/malaz-lab/runs` (`runs_dir`) | `0700` `lab-runner:lab-runner` | Strictly private to `lab-runner`; **inaccessible to `lab-ai` and `lab-fetch`** |
 | `/var/lib/malaz-lab/bundles` (`bundles_dir`) | `2750` `lab-ai:malaz-lab-data` | `lab-ai` stages and atomically renames bundles (`0o750` during `os.rename`, then `0o550` dir / `0o440` files); `lab-runner` reads via `malaz-lab-data` (`run_lab_proxmox.py` copies to writable `0o700`/`0o600` temp ISO staging) |
-| `/var/lib/malaz-lab/state` (`state_dir`) | `2770` `lab-ai:malaz-lab` | Setgid handoff directory for `lab-ai` quota ledger, ephemeral `--triage-out` files, and `--result-json` files (unlinked in `finally`) |
-| `/run/malaz-lab` | `/etc/tmpfiles.d/malaz-lab.conf` (`d /run/malaz-lab 0770 root malaz-lab -`) | Persistent across reboots for `lab-runner` `fcntl.flock` VM lock files |
+| `/var/lib/malaz-lab/state` (`state_dir`) | `2770` `lab-ai:malaz-lab` | Setgid handoff directory for `lab-ai` quota ledger (`0600`), ephemeral `--triage-out` files, and `--result-json` files (wrappers run with `umask 0027` so `0640` files are group-readable by `lab-ai`, unlinked in `finally`) |
+| `/run/malaz-lab` | `/etc/tmpfiles.d/malaz-lab.conf` (`d /run/malaz-lab 0700 lab-runner lab-runner -`) | Persistent across reboots, strictly private to `lab-runner` for `fcntl.flock` VM lock files (inaccessible to `lab-ai`) |
+
+**Group memberships:** `malaz-lab` contains `lab-ai`, `lab-runner`, and `lab-fetch` (used exclusively for `state_dir` handoff and `/etc/malaz-lab` directory traversal; secret files are `0400` owner-only); `malaz-lab-data` contains `lab-fetch` and `lab-runner` only (**never `lab-ai`**).
 
 | Linux UID | Network Egress (`table inet nftables`) | Secrets Accessible (`0400`) | Responsibility |
 | :--- | :--- | :--- | :--- |

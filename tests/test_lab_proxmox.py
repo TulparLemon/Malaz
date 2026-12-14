@@ -1308,3 +1308,57 @@ $mpPath = Find-MpCmdRunExe
     launch_text = (ROOT / "scripts" / "proxmox_guest_launch.ps1").read_text(encoding="utf-8-sig")
     assert "$env:TEMP = $TmpDir" in launch_text
     assert "$env:TMP = $TmpDir" in launch_text
+
+
+def test_t4_copy_tree_writable_fails_closed_on_walk_error_and_reparse_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Completeness & symlink/reparse safety: _copy_tree_writable must fail closed on
+    unreadable subdirectories (os.walk onerror), reparse points/junctions, and non-regular files.
+    """
+    src = tmp_path / "src_tree"
+    sub = src / "sub"
+    sub.mkdir(parents=True)
+    f = sub / "sample.bin"
+    f.write_bytes(b"data")
+
+    # 1. os.walk onerror callback must raise PreflightError instead of silently skipping dirs
+    def _walk_with_err(
+        _top: object, *, topdown: bool = True, onerror: object = None, followlinks: bool = False
+    ):
+        assert callable(onerror)
+        onerror(PermissionError("unreadable subdir"))
+        return iter(())
+
+    monkeypatch.setattr(os, "walk", _walk_with_err)
+    with pytest.raises(run_lab_proxmox.PreflightError, match="unreadable directory"):
+        run_lab_proxmox._copy_tree_writable(src, tmp_path / "dst_walk_err")
+    monkeypatch.undo()
+
+    # 2. Reparse point / NTFS junction on inner subdir must raise PreflightError
+    real_reparse = run_lab_proxmox._is_symlink_or_reparse
+    monkeypatch.setattr(
+        run_lab_proxmox,
+        "_is_symlink_or_reparse",
+        lambda p: True if p == sub else real_reparse(p),
+    )
+    with pytest.raises(run_lab_proxmox.PreflightError, match="symlink/reparse"):
+        run_lab_proxmox._copy_tree_writable(src, tmp_path / "dst_reparse")
+    monkeypatch.undo()
+
+    # 3. Non-regular file (e.g. FIFO/special mode) must raise PreflightError
+    import stat as _stat
+
+    real_lstat = os.lstat
+
+    class _FakeFifoStat:
+        st_mode = _stat.S_IFIFO | 0o600
+        st_file_attributes = 0
+
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda p: _FakeFifoStat() if Path(str(p)) == f else real_lstat(p),
+    )
+    with pytest.raises(run_lab_proxmox.PreflightError, match="non-regular file"):
+        run_lab_proxmox._copy_tree_writable(src, tmp_path / "dst_fifo")

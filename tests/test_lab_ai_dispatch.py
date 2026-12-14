@@ -1,4 +1,4 @@
-"""Tests for scripts/lab_ai_dispatch.py (Spec 018 PR 2 â€” upload-bundle, run, guarded fetch)."""
+"""Tests for scripts/lab_ai_dispatch.py (Spec 018 PR 2 — upload-bundle, run, guarded fetch)."""
 
 from __future__ import annotations
 
@@ -201,7 +201,7 @@ def test_upload_bundle_posix_chmod_order_and_rename_errno_mapping(tmp_path, monk
     after = events[rename_idx + 1 :]
 
     # Before rename: inner files are 0o440, inner subdir 'sub' is 0o550,
-    # and extract_root ('extracted') is 0o750 â€” NEVER 0o550!
+    # and extract_root ('extracted') is 0o750 — NEVER 0o550!
     assert ("chmod", "Malaz.exe", 0o440) in before
     assert ("chmod", "runtime.dll", 0o440) in before
     assert ("chmod", "sub", 0o550) in before
@@ -211,7 +211,10 @@ def test_upload_bundle_posix_chmod_order_and_rename_errno_mapping(tmp_path, monk
     # Immediately after rename: finalized target_dir (<build_sha>) is 0o550
     assert ("chmod", _BUILD_SHA, 0o550) in after
 
-    # EACCES on os.rename must map to INTERNAL_ERROR (exit 3), NOT BUNDLE_EXISTS (exit 2)
+    # EACCES on os.rename must map to INTERNAL_ERROR (exit 3), NOT BUNDLE_EXISTS (exit 2),
+    # and finally cleanup must restore writable 0o700/0o600 modes on stage_parent before rmtree.
+    events.clear()
+
     def _eacces_rename(_src: object, _dst: object) -> None:
         raise PermissionError(errno.EACCES, "Permission denied")
 
@@ -220,6 +223,8 @@ def test_upload_bundle_posix_chmod_order_and_rename_errno_mapping(tmp_path, monk
         lab_ai_dispatch.handle_upload_bundle(cfg, _BUILD_SHA_2, stdin_stream=io.BytesIO(zdata))
     assert exc_eacces.value.error_code == "INTERNAL_ERROR"
     assert exc_eacces.value.exit_code == 3
+    assert ("chmod", "sub", 0o700) in events
+    assert ("chmod", "Malaz.exe", 0o600) in events
 
     # EEXIST on os.rename race still maps to BUNDLE_EXISTS (exit 2)
     def _eexist_rename(_src: object, _dst: object) -> None:
@@ -751,3 +756,33 @@ def test_run_and_fetch_timeout_map_to_exit_3(tmp_path, capsys, monkeypatch):
     )
     assert rc_fetch == 3
     assert json.loads(capsys.readouterr().out)["error_code"] == "FETCH_TIMEOUT"
+
+
+def test_handle_run_rejects_symlink_malaz_exe_and_oversize_quota_ledger(tmp_path, monkeypatch):
+    cfg = lab_ai_dispatch.load_config(_make_config(tmp_path))
+    bundle_dir = tmp_path / "bundles" / _BUILD_SHA
+    bundle_dir.mkdir(parents=True)
+    malaz_exe = bundle_dir / "Malaz.exe"
+    malaz_exe.write_bytes(b"MZ")
+
+    real_reparse = lab_ai_dispatch._is_reparse_or_symlink
+    monkeypatch.setattr(
+        lab_ai_dispatch,
+        "_is_reparse_or_symlink",
+        lambda p: True if p == malaz_exe else real_reparse(p),
+    )
+    with pytest.raises(lab_ai_dispatch.DispatchError) as exc_sym:
+        lab_ai_dispatch.handle_run(cfg, "seed-v1", "static_only", _BUILD_SHA)
+    assert exc_sym.value.error_code == "BUNDLE_NOT_FOUND"
+    assert exc_sym.value.exit_code == 2
+
+    # Oversized quota ledger (> 4 MiB) must fail closed via _read_regular_file_bounded
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "fetch_daily_quota.json").write_bytes(b" " * (4 * 1024 * 1024 + 16))
+    with pytest.raises(lab_ai_dispatch.DispatchError) as exc_q:
+        lab_ai_dispatch._reserve_daily_fetch_quota(
+            state_dir, corpus_id="mb-oversize", requested_limit=1, max_per_day=200
+        )
+    assert exc_q.value.error_code == "INTERNAL_ERROR"
+    assert exc_q.value.exit_code == 3

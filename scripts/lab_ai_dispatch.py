@@ -212,7 +212,9 @@ def load_config(config_path: Path) -> DispatchConfig:
         raise DispatchError("CONFIG_INVALID", f"cannot stat config: {exc}") from exc
     if not stat.S_ISREG(st.st_mode):
         raise DispatchError("CONFIG_INVALID", "config path is not a regular file")
-    if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o002) != 0:
+    if st.st_size > 1 * 1024 * 1024:
+        raise DispatchError("CONFIG_INVALID", "config file exceeds 1 MiB limit")
+    if _is_posix() and (stat.S_IMODE(st.st_mode) & 0o002) != 0:
         raise DispatchError("CONFIG_INVALID", "config file must not be world-writable")
     try:
         data = json.loads(config_path.read_text(encoding="utf-8"))
@@ -325,10 +327,17 @@ def _extract_stream_hashed(
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     hasher = hashlib.sha256()
     written = 0
-    flags = os.O_CREAT | os.O_WRONLY | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_CREAT
+        | os.O_WRONLY
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
     fd = os.open(str(dest_path), flags, 0o600)
     try:
         with os.fdopen(fd, "wb") as out_fh:
+            fd = -1
             while True:
                 chunk = src.read(STREAM_CHUNK_BYTES)
                 if not chunk:
@@ -339,6 +348,9 @@ def _extract_stream_hashed(
                 hasher.update(chunk)
                 out_fh.write(chunk)
     except Exception:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(OSError):
             dest_path.unlink(missing_ok=True)
         raise
@@ -628,7 +640,7 @@ def handle_upload_bundle(
         }
     finally:
         with contextlib.suppress(OSError):
-            if os.name == "posix" and stage_parent.exists():
+            if _is_posix() and stage_parent.exists():
                 for root_str, _dirs, files in os.walk(stage_parent, topdown=True, followlinks=False):
                     root_p = Path(root_str)
                     with contextlib.suppress(OSError):
@@ -833,12 +845,19 @@ def handle_run(
     if not _BUILD_SHA_RE.fullmatch(build_sha):
         raise DispatchError("INVALID_ARGS", "build_sha must be 40 lowercase hex chars")
 
+    if os.path.lexists(str(cfg.bundles_dir)) and _is_reparse_or_symlink(cfg.bundles_dir):
+        raise DispatchError("CONFIG_INVALID", "bundles_dir must not be a symlink/reparse point")
     bundle_dir = _confine_child(cfg.bundles_dir, build_sha)
+    malaz_exe = bundle_dir / "Malaz.exe"
     try:
-        has_malaz = (bundle_dir / "Malaz.exe").is_file()
+        has_malaz = malaz_exe.is_file()
     except OSError as exc:
         raise DispatchError("INTERNAL_ERROR", "cannot inspect bundle_dir", exit_code=3) from exc
-    if _is_reparse_or_symlink(bundle_dir) or not has_malaz:
+    if (
+        _is_reparse_or_symlink(bundle_dir)
+        or not has_malaz
+        or _is_reparse_or_symlink(malaz_exe)
+    ):
         raise DispatchError("BUNDLE_NOT_FOUND", f"bundle not found: {build_sha}")
 
     try:
@@ -976,15 +995,19 @@ def _reserve_daily_fetch_quota(
     with _quota_lock(lock_path):
         ledger: dict[str, Any] = {}
         if os.path.lexists(str(ledger_path)):
-            if _is_reparse_or_symlink(ledger_path) or not ledger_path.is_file():
-                raise DispatchError("INTERNAL_ERROR", "quota ledger is not a regular file", exit_code=3)
+            raw_ledger = _read_regular_file_bounded(
+                ledger_path,
+                max_bytes=4 * 1024 * 1024,
+                missing_code="INTERNAL_ERROR",
+                invalid_code="INTERNAL_ERROR",
+            )
             try:
-                loaded = json.loads(ledger_path.read_text(encoding="utf-8"))
+                loaded = json.loads(raw_ledger.decode("utf-8"))
                 if not isinstance(loaded, dict):
                     raise ValueError("not an object")
                 ledger = loaded
-            except (OSError, ValueError) as exc:
-                raise DispatchError("INTERNAL_ERROR", f"corrupt quota ledger: {exc}", exit_code=3) from exc
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise DispatchError("INTERNAL_ERROR", "corrupt quota ledger", exit_code=3) from exc
 
         day_rec = ledger.get(day)
         if not isinstance(day_rec, dict):
