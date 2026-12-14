@@ -21,6 +21,7 @@ import contextlib
 import html
 import re
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 from ..core import magic, qr_scan
 from ..core.eml_parser import classify_url
@@ -173,7 +174,7 @@ _JS_HTTP_SEND_RE = re.compile(
     re.IGNORECASE,
 )
 _JS_EXT_URL_LIT_RE = re.compile(
-    r"""['"`]https?://(?!localhost\b|127\.0\.0\.1\b|\[::1\])[^'"`\r\n]{4,240}['"`]""",
+    r"""['"`]https?://(?!localhost(?:[:/?#'"`])|127\.0\.0\.1(?:[:/?#'"`])|\[::1\](?:[:/?#'"`]))[^'"`\r\n]{4,240}['"`]""",
     re.IGNORECASE,
 )
 _JS_EXT_REDIRECT_RE = re.compile(
@@ -181,7 +182,7 @@ _JS_EXT_REDIRECT_RE = re.compile(
     r"(?:(?:window|document|top|self|parent)\s*\.\s*)?"
     r"location(?:\s*\.\s*(?:href|replace|assign))?"
     r"\s*(?:=|\()\s*"
-    r"""['"`]https?://(?!localhost\b|127\.0\.0\.1\b|\[::1\])[^'"`\r\n]{4,240}['"`]""",
+    r"""['"`]https?://(?!localhost(?:[:/?#'"`])|127\.0\.0\.1(?:[:/?#'"`])|\[::1\](?:[:/?#'"`]))[^'"`\r\n]{4,240}['"`]""",
     re.IGNORECASE,
 )
 _OBF_SINK_RE = re.compile(
@@ -219,14 +220,15 @@ _DEOBF_HTML_REPARSE_MARKERS = (
     "<hta:application",
 )
 _HTA_ACTIVE_TEXT_TOKENS = ("activexobject", "createobject", "wscript")
-_LOCAL_HTTP_PREFIXES = (
-    "http://localhost",
-    "https://localhost",
-    "http://127.0.0.1",
-    "https://127.0.0.1",
-    "http://[::1]",
-    "https://[::1]",
-)
+_LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _is_local_http_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _LOCAL_HOSTNAMES
 _SVG_JS_REDIRECT_RE = re.compile(
     r"(?:\b(?:window|document|top|self|parent)\s*\.\s*location\b|"
     r"\blocation\s*\.\s*(?:href|replace|assign)\b|"
@@ -667,7 +669,7 @@ class _WebTagCollector(HTMLParser):
                             self.suspicious_meta_refresh_targets.append(cleaned_url[:64])
                     elif (
                         cleaned_url.startswith(("http://", "https://"))
-                        and not cleaned_url.startswith(_LOCAL_HTTP_PREFIXES)
+                        and not _is_local_http_url(cleaned_url)
                         and len(self.external_meta_refresh_urls) < 16
                     ):
                         self.external_meta_refresh_urls.append(cleaned_url[:160])

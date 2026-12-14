@@ -696,12 +696,12 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         name="html-hta-rule-aus",
         file="src/malaz/pipelines/web_pipeline.py",
-        old='        if collector.has_hta_application:\n            reason = "<hta:application>-Deklaration"',
-        new=(
-            "        if False and collector.has_hta_application:\n"
-            '            reason = "<hta:application>-Deklaration"'
+        old="            if hta_ind is not None:\n                _add(hta_ind)",
+        new="            if False and hta_ind is not None:\n                _add(hta_ind)",
+        test=(
+            "tests/test_realworld_detection_hardening.py"
+            "::test_hta_executable_rule_fires_on_active_hta_and_skips_plain_text"
         ),
-        test="tests/test_realworld_detection_hardening.py::test_hta_executable_rule_fires_on_active_hta_and_skips_plain_text",
         why=(
             "Spec 019 (Paket C): ohne HTML_HTA_EXECUTABLE werden aktive .hta-Dropper "
             "als harmlose HTML-Seiten durchgewunken."

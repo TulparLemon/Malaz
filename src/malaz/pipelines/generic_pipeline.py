@@ -188,9 +188,9 @@ _LNK_BENIGN_VIEWER_EXES = frozenset(
         "acrord32.exe", "acrobat.exe", "explorer.exe",
     }
 )
-_LNK_RISKY_ARG_SUFFIXES = (
-    ".exe", ".dll", ".hta", ".vbs", ".vbe", ".js", ".jse",
-    ".ps1", ".bat", ".cmd", ".msi", ".sct", ".scr", ".lnk",
+_LNK_RISKY_ARG_SUFFIX_RE = re.compile(
+    r"\.(?:exe|dll|hta|vbs|vbe|js|jse|ps1|bat|cmd|msi|sct|scr|lnk)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
 )
 # Strictly linear O(N) patterns (no nested quantifiers).
 _LNK_ARG_SHELL_RE = re.compile(
@@ -1480,7 +1480,7 @@ class GenericPipeline(Pipeline):
 
         target_paths = info.target_paths()
         target_basenames = {
-            PureWindowsPath(p).name.lower() for p in target_paths if p
+            bn for p in target_paths if p and (bn := PureWindowsPath(p).name.lower())
         }
         shell_target = bool(target_basenames & _LNK_SHELL_EXES) or any(
             "%comspec%" in p.lower() for p in target_paths
@@ -1573,12 +1573,17 @@ class GenericPipeline(Pipeline):
                 _LNK_REMOTE_URL_RE.search(eval_args) is not None
                 or _LNK_UNC_RE.search(eval_args) is not None
             )
-            low_eval = eval_args.lower()
-            has_risky_suffix = any(ext in low_eval for ext in _LNK_RISKY_ARG_SUFFIXES)
+            has_risky_suffix = _LNK_RISKY_ARG_SUFFIX_RE.search(eval_args) is not None
             remote_high_risk = has_remote_arg and (
                 not is_benign_viewer or has_risky_suffix
             )
-            high_risk = shell_target or shell_arg or padding_evasion or remote_high_risk
+            high_risk = (
+                shell_target
+                or shell_arg
+                or padding_evasion
+                or remote_high_risk
+                or info.extra_data_capped
+            )
 
             primary_target = target_paths[0] if target_paths else ""
             out.append(
@@ -1589,6 +1594,7 @@ class GenericPipeline(Pipeline):
                         f"Argumente: {raw_args[:512]}"
                         + (" | Ziel: " + primary_target if primary_target else "")
                         + (" | Whitespace-Padding-Evasion" if padding_evasion else "")
+                        + (" | ExtraData-Block-Limit erreicht" if info.extra_data_capped else "")
                     ),
                     severity=Severity.HIGH if high_risk else Severity.MEDIUM,
                     category=CAT_CONTENT,

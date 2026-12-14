@@ -113,8 +113,9 @@ def _clean_path_field(text: str) -> str:
 def _read_cstr_ansi(buf: bytes, offset: int, limit: int = _MAX_FIELD_CHARS) -> str:
     if offset < 0 or offset >= len(buf):
         return ""
-    end = buf.find(b"\x00", offset, min(len(buf), offset + limit * 2))
-    raw = buf[offset:] if end == -1 else buf[offset:end]
+    max_end = min(len(buf), offset + limit * 2)
+    end = buf.find(b"\x00", offset, max_end)
+    raw = buf[offset:max_end] if end == -1 else buf[offset:end]
     return _clean_path_field(raw.decode("cp1252", errors="replace"))
 
 
