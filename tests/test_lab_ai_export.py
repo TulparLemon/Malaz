@@ -352,3 +352,58 @@ def test_t5_ai_export_yellow_malicious_opaque_families_av_engines_ipi_and_fail_c
         ["--report", str(rep_p), "--lab-meta", str(meta_p), "--out", str(out_p)]
     )
     assert rc_bad == 2
+
+
+def test_t5_rule_ids_and_unchecked_ids_capped_at_64_sorted_and_pass_dispatch_validation():
+    """M5: >64 rule_ids and >64 unchecked_ids must be capped deterministically at 64
+    in sorted order so high-hit samples pass lab_ai_dispatch._validate_triage_doc cleanly.
+    """
+    import lab_ai_dispatch
+
+    manifest_sha = _sample_sha("c")
+    # Build 90 rules and 80 unchecked rules in reverse order with duplicates and "(detail)" suffixes
+    raw_rules = [
+        *(f"RULE_{i:03d}(detail-{i})" for i in range(89, -1, -1)),
+        "RULE_000",
+        "invalid rule with space",
+    ]
+    raw_unchecked = [f"UNCHK_{i:03d}" for i in range(79, -1, -1)] + ["UNCHK_005"]
+
+    report = {
+        "files": [
+            {
+                "name": f"{_sample_sha('a')}.pdf",
+                "label": "malicious",
+                "type": "pdf",
+                "family": "HighHitFamily",
+                "split": "dev",
+                "status": "unchecked",
+                "verdict": "YELLOW",
+                "score": 55,
+                "rules": raw_rules,
+                "unchecked": raw_unchecked,
+                "error": "",
+            }
+        ]
+    }
+    lab_meta = {
+        "schema_version": 1,
+        "engine_profile": "static_only",
+        "av_engines": "disabled",
+        "av_signatures_stale": False,
+        "manifest_sha256": manifest_sha,
+    }
+
+    doc = lab_ai_export.export_ai_triage(report, lab_meta)
+    assert lab_ai_export.MAX_IDS_PER_ENTRY == lab_ai_dispatch.HARD_MAX_TRIAGE_IDS_PER_ENTRY == 64
+    assert len(doc["dev_misses"]) == 1
+    entry = doc["dev_misses"][0]
+    assert entry["rule_ids"] == [f"RULE_{i:03d}" for i in range(64)]
+    assert entry["unchecked_ids"] == [f"UNCHK_{i:03d}" for i in range(64)]
+
+    validated = lab_ai_dispatch._validate_triage_doc(
+        doc,
+        expected_engine_profile="static_only",
+        expected_manifest_sha=manifest_sha,
+    )
+    assert validated["totals_dev"]["malicious_unchecked"] == 1

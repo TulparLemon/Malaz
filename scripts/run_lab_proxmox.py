@@ -68,7 +68,7 @@ SIG_STALE_DAYS = 14
 _VALID_AV_ENGINES = frozenset(
     {"disabled", "defender", "clamav", "defender+clamav", "none", "unknown"}
 )
-_SEVENZ_NAMES = frozenset({"7z.exe", "7z.dll", "7za.exe"})
+_SEVENZ_NAMES = frozenset({"7z.exe", "7z.dll", "7za.exe", "7zr.exe"})
 XORRISO_TIMEOUT = 600
 POSTPROCESS_TIMEOUT = 120
 
@@ -435,7 +435,12 @@ def _is_symlink_or_reparse(path: Path) -> bool:
     return False
 
 
-def _copy_tree_writable(src: Path, dst: Path) -> None:
+def _copy_tree_writable(
+    src: Path,
+    dst: Path,
+    *,
+    reject_names: frozenset[str] = frozenset(),
+) -> None:
     """Copy a directory tree with owner-writable modes (never copystat 0o550/0o440 or follow symlinks)."""
     if _is_symlink_or_reparse(src):
         raise PreflightError(f"symlink/reparse point rejected while staging ISO tree: {src}")
@@ -459,6 +464,10 @@ def _copy_tree_writable(src: Path, dst: Path) -> None:
             os.chmod(target_root, 0o700)
         for dname in dirs:
             src_d = root_p / dname
+            if reject_names and dname.lower() in reject_names:
+                raise PreflightError(
+                    f"untrusted {dname} rejected while staging ISO tree: {src_d}"
+                )
             if _is_symlink_or_reparse(src_d):
                 raise PreflightError(
                     f"symlink/reparse point rejected while staging ISO tree: {src_d}"
@@ -469,6 +478,10 @@ def _copy_tree_writable(src: Path, dst: Path) -> None:
                 os.chmod(dst_d, 0o700)
         for fname in files:
             src_f = root_p / fname
+            if reject_names and fname.lower() in reject_names:
+                raise PreflightError(
+                    f"untrusted {fname} rejected while staging ISO tree: {src_f}"
+                )
             if _is_symlink_or_reparse(src_f):
                 raise PreflightError(
                     f"symlink/reparse point rejected while staging ISO tree: {src_f}"
@@ -499,7 +512,11 @@ def _stage_iso_tree(
     dst_in = stage_dir / "input_ro"
     dst_malaz = stage_dir / "malaz"
     _copy_tree_writable(input_ro, dst_in)
-    _copy_tree_writable(malaz_bundle_dir, dst_malaz)
+    _copy_tree_writable(
+        malaz_bundle_dir,
+        dst_malaz,
+        reject_names=_SEVENZ_NAMES if sevenz_dir is not None else frozenset(),
+    )
     if sevenz_dir is not None:
         for name in ("7z.exe", "7z.dll", "7za.exe"):
             src_file = sevenz_dir / name
@@ -996,10 +1013,15 @@ def _fetch_and_validate_outputs(
     """Staged QGA output fetch & integrity validation (Spec 018 §3.4)."""
     # Terminate all unprivileged labrunner processes BEFORE reading outputs
     # to eliminate live-process TOCTOU races on C:\lab_out.
-    with contextlib.suppress(ProxmoxApiError):
+    try:
         client.agent_exec_wait(
             vmid,
             ["taskkill.exe", "/F", "/FI", "USERNAME eq labrunner"],
+        )
+    except ProxmoxApiError as exc:
+        print(
+            f"run_lab_proxmox [warn]: taskkill labrunner failed before output fetch: {exc}",
+            file=sys.stderr,
         )
 
     done_raw = client.agent_file_read_bytes(vmid, f"{guest_out_dir}\\DONE.json")
@@ -1101,6 +1123,8 @@ def _run_postprocessing(
         r1 = subprocess.run(
             [
                 python_exe,
+                "-I",
+                "-B",
                 str(scripts_dir / "realworld_report.py"),
                 str(manifest_path),
                 str(output_dir / "results.csv"),
@@ -1127,6 +1151,8 @@ def _run_postprocessing(
         r2 = subprocess.run(
             [
                 python_exe,
+                "-I",
+                "-B",
                 str(scripts_dir / "lab_ai_export.py"),
                 "--report",
                 str(report_json),
@@ -1244,9 +1270,9 @@ def run_proxmox_lab(args: argparse.Namespace) -> int:
             build_run_iso(stage_dir, iso_path)
 
             try:
-                client.cleanup_orphan_isos(args.iso_storage)
                 client.vm_stop(args.vmid)
                 client.vm_rollback(args.vmid, args.snapshot)
+                client.cleanup_orphan_isos(args.iso_storage)
                 client.upload_iso_streamed(args.iso_storage, iso_path, iso_filename)
                 iso_uploaded = True
                 client.vm_set_cdrom(

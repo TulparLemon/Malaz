@@ -1407,3 +1407,206 @@ def test_build_run_iso_xorriso_cli_flags(
     ]
     assert cmd[10] == str(iso_path)
     assert cmd[11] == str(stage.resolve())
+
+
+@pytest.mark.parametrize("bad_name", ["7z.exe", "7Z.DLL", "7za.exe", "7zr.exe", "sub/7Z.EXE"])
+def test_t4_stage_iso_tree_rejects_sevenz_names_in_bundle_when_sevenz_dir_set(
+    tmp_path: Path, bad_name: str
+):
+    """M1: _stage_iso_tree must reject untrusted 7-Zip binaries in malaz_bundle_dir
+    when sevenz_dir is set (closes bundles_dir 7z.exe-shadowing TOCTOU).
+    """
+    input_ro = tmp_path / "corpus" / "input_ro"
+    input_ro.mkdir(parents=True)
+    (input_ro / "manifest.json").write_text('{"files": []}\n', encoding="utf-8")
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "Malaz.exe").write_bytes(b"MZ")
+    bad_path = bundle_dir / bad_name
+    bad_path.parent.mkdir(parents=True, exist_ok=True)
+    bad_path.write_bytes(b"UNTRUSTED_7Z")
+
+    sevenz_dir = tmp_path / "admin_7z"
+    sevenz_dir.mkdir()
+    (sevenz_dir / "7za.exe").write_bytes(b"ADMIN_7ZA")
+
+    stage_dir = tmp_path / "stage"
+    with pytest.raises(run_lab_proxmox.PreflightError, match="untrusted"):
+        run_lab_proxmox._stage_iso_tree(
+            stage_dir,
+            input_ro=input_ro,
+            malaz_bundle_dir=bundle_dir,
+            scripts_dir=ROOT / "scripts",
+            engine_profile="static_only",
+            manifest_sha256="a" * 64,
+            zip_password="infected",
+            run_id="0" * 32,
+            sevenz_dir=sevenz_dir,
+        )
+
+
+def test_t4_stage_iso_tree_allows_bundle_7z_when_sevenz_dir_none(tmp_path: Path):
+    """M1 companion: when sevenz_dir is None, legitimate bundle 7za.exe is still copied."""
+    input_ro = tmp_path / "corpus" / "input_ro"
+    input_ro.mkdir(parents=True)
+    (input_ro / "manifest.json").write_text('{"files": []}\n', encoding="utf-8")
+
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "Malaz.exe").write_bytes(b"MZ")
+    (bundle_dir / "7za.exe").write_bytes(b"BUNDLE_7ZA")
+
+    stage_dir = tmp_path / "stage"
+    run_lab_proxmox._stage_iso_tree(
+        stage_dir,
+        input_ro=input_ro,
+        malaz_bundle_dir=bundle_dir,
+        scripts_dir=ROOT / "scripts",
+        engine_profile="static_only",
+        manifest_sha256="a" * 64,
+        zip_password="infected",
+        run_id="0" * 32,
+        sevenz_dir=None,
+    )
+    assert (stage_dir / "malaz" / "7za.exe").read_bytes() == b"BUNDLE_7ZA"
+
+
+def test_t4_startup_order_stop_rollback_before_orphan_cleanup_and_postprocess_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """M6 + Nit: vm_stop -> vm_rollback -> cleanup_orphan_isos, and postprocessing uses -I -B."""
+    staging, bundle, out_dir, token_p, cert_p, manifest_sha, entries = _setup_pve_test_env(
+        tmp_path, monkeypatch
+    )
+    key_p = tmp_path / "pve_key.pem"
+    state = _MockPveState(token_p.read_text(encoding="utf-8").strip())
+    # Simulate a crashed VM left running with an orphan ISO mounted
+    state.vm_running = True
+    mal_name = next(e["name"] for e in entries if e["label"] == "malicious")
+    ben_name = next(e["name"] for e in entries if e["label"] == "benign")
+
+    def fake_build_iso(stage_dir: Path, iso_path: Path) -> None:
+        cfg = json.loads((stage_dir / "input_ro" / "sandbox_cfg.json").read_text(encoding="utf-8"))
+        guard_bytes = json.dumps({"ok": True, "checks": []}).encode("utf-8")
+        csv_bytes = (
+            f"{run_lab_proxmox.EXPECTED_CSV_HEADER}\n"
+            f"bad,{mal_name},pdf,ROT,85,PDF_JS,,{mal_name}\n"
+            f"good,{ben_name},txt,GRÜN,0,,,{ben_name}\n"
+        ).encode()
+        done_bytes = json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "engine_profile": "static_only",
+                "guest_mode": "proxmox",
+                "run_id": cfg["run_id"],
+                "av_engines": "disabled",
+                "manifest_sha256": manifest_sha,
+                "output_sha256": {
+                    "guard.json": hashlib.sha256(guard_bytes).hexdigest(),
+                    "results.csv": hashlib.sha256(csv_bytes).hexdigest(),
+                },
+            }
+        ).encode("utf-8")
+        state.guest_files = {
+            "DONE.json": done_bytes,
+            "guard.json": guard_bytes,
+            "results.csv": csv_bytes,
+        }
+        iso_path.write_bytes(b"ISO_STUB")
+
+    monkeypatch.setattr(run_lab_proxmox, "build_run_iso", fake_build_iso)
+
+    real_run = subprocess.run
+    postprocess_cmds: list[list[str]] = []
+
+    def _spy_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if any(str(c).endswith(("realworld_report.py", "lab_ai_export.py")) for c in cmd):
+            postprocess_cmds.append([str(c) for c in cmd])
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(run_lab_proxmox.subprocess, "run", _spy_run)
+
+    srv, port = _start_mock_pve(state, cert_p, key_p)
+    try:
+        rc = run_lab_proxmox.main(
+            [
+                "--staging-dir", str(staging),
+                "--malaz-bundle-dir", str(bundle),
+                "--output-dir", str(out_dir),
+                "--engine-profile", "static_only",
+                "--pve-host", "127.0.0.1",
+                "--pve-port", str(port),
+                "--pve-node", "pve",
+                "--vmid", "200",
+                "--pve-token-file", str(token_p),
+                "--pve-ca-cert", str(cert_p),
+            ]
+        )
+    finally:
+        srv.shutdown()
+
+    assert rc == 0
+    # Assert M6 strict startup order: POST /status/stop -> POST /rollback -> GET/DELETE orphan ISO
+    idx_stop = next(i for i, c in enumerate(state.calls) if c[0] == "POST" and c[1].endswith("/status/stop"))
+    idx_rollback = next(i for i, c in enumerate(state.calls) if c[0] == "POST" and c[1].endswith("/rollback"))
+    idx_orphan_list = next(
+        i for i, c in enumerate(state.calls) if c[0] == "GET" and c[1].endswith("/content")
+    )
+    idx_orphan_del = next(
+        i for i, c in enumerate(state.calls) if c[0] == "DELETE" and "malaz_run_staleorphan.iso" in c[1]
+    )
+    assert idx_stop < idx_rollback < idx_orphan_list < idx_orphan_del
+
+    # Assert postprocessing uses -I -B on both helper scripts
+    assert len(postprocess_cmds) == 2
+    for cmd in postprocess_cmds:
+        assert cmd[1:3] == ["-I", "-B"]
+
+
+def test_t4_taskkill_proxmox_api_error_logs_warning(capsys: pytest.CaptureFixture[str]):
+    """Nit: ProxmoxApiError during pre-fetch taskkill must log a warning to stderr."""
+    guard_bytes = json.dumps({"ok": True, "checks": []}).encode("utf-8")
+    csv_bytes = f"{run_lab_proxmox.EXPECTED_CSV_HEADER}\n".encode()
+    done_bytes = json.dumps(
+        {
+            "schema_version": 1,
+            "status": "ok",
+            "engine_profile": "static_only",
+            "run_id": "a" * 32,
+            "manifest_sha256": "b" * 64,
+            "output_sha256": {
+                "guard.json": hashlib.sha256(guard_bytes).hexdigest(),
+                "results.csv": hashlib.sha256(csv_bytes).hexdigest(),
+            },
+        }
+    ).encode("utf-8")
+    files = {
+        r"C:\lab_out\DONE.json": done_bytes,
+        r"C:\lab_out\guard.json": guard_bytes,
+        r"C:\lab_out\results.csv": csv_bytes,
+    }
+
+    class _StubClient:
+        def agent_exec_wait(self, _vmid: int, _cmd: list[str]) -> dict[str, Any]:
+            raise run_lab_proxmox.ProxmoxApiError("qga exec busy", status_code=500)
+
+        def agent_file_read_bytes(self, _vmid: int, path: str) -> bytes:
+            return files[path]
+
+    rc, done_obj, collected = run_lab_proxmox._fetch_and_validate_outputs(
+        _StubClient(),  # type: ignore[arg-type]
+        202,
+        guest_out_dir=r"C:\lab_out",
+        expected_manifest_sha="b" * 64,
+        expected_engine_profile="static_only",
+        expected_run_id="a" * 32,
+        fetch_eval_json=False,
+    )
+    assert rc == 0
+    assert done_obj["status"] == "ok"
+    assert set(collected) == {"DONE.json", "guard.json", "results.csv"}
+    err = capsys.readouterr().err
+    assert "taskkill labrunner failed" in err
+    assert "qga exec busy" in err
