@@ -2,7 +2,7 @@
 
 Implements Spec 018 §3.4 (PR 1):
 - Exclusive per-VM lock (``fcntl.flock`` on POSIX) + unique ``run_id`` binding.
-- Builds a read-only Run-ISO (``xorriso -iso-level 3 -J -joliet-long -udf`` so
+- Builds a read-only Run-ISO (``xorriso -as mkisofs -iso-level 3 -J -joliet-long`` so
   Windows 11 preserves 68-75 char ``<sha256>.<ext>`` filenames without Joliet
   64-char truncation; no symlink following).
 - Streams ISO upload in 64-KiB chunks via stdlib ``http.client.HTTPSConnection``
@@ -187,7 +187,7 @@ def _assert_no_symlinks(directory: Path) -> None:
 
 
 def build_run_iso(stage_dir: Path, iso_path: Path) -> None:
-    """Build a read-only UDF + Joliet-long Run-ISO using ``xorriso``.
+    """Build a read-only ISO-9660 Level 3 + Joliet-long Run-ISO using ``xorriso``.
 
     Kept as a module-level function so Windows unit tests (T4) can monkeypatch
     it cleanly without requiring ``xorriso`` on the Windows host.
@@ -196,6 +196,11 @@ def build_run_iso(stage_dir: Path, iso_path: Path) -> None:
     xorriso = shutil.which("xorriso")
     if not xorriso:
         raise PreflightError("xorriso not found in PATH (install package 'xorriso')")
+    # xorriso 1.5.x mkisofs emulation does not accept -udf and treats '--' as
+    # end-of-emulation; resolve stage_dir so it is always an absolute path
+    # (never starting with '-'). ISO-9660 Level 3 + Joliet-long preserves up to
+    # 103 UTF-16 characters on Windows 11 (covering 75-char <sha256>.<ext> names).
+    resolved_stage = stage_dir.resolve(strict=True)
     cmd = [
         xorriso,
         "-as",
@@ -204,13 +209,11 @@ def build_run_iso(stage_dir: Path, iso_path: Path) -> None:
         "3",
         "-J",
         "-joliet-long",
-        "-udf",
         "-V",
         "MALAZLAB",
         "-o",
         str(iso_path),
-        "--",
-        str(stage_dir),
+        str(resolved_stage),
     ]
     try:
         res = subprocess.run(
