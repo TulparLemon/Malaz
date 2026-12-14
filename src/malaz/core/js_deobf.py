@@ -697,36 +697,29 @@ def _decode_split_join_literals(
 ) -> tuple[str, bool, bool, bool]:
     """Linear O(N) decoder for ``'p#o#w#e#r'.split('#').join('')`` string obfuscation.
 
-    Returns ``(new_text, changed, high_confidence, limit_hit)``.
+    Collects literal replacements first so clean files with ``.split()``/``.join()``
+    on variables never trip ``limit_hit`` or truncate even when larger than
+    ``max_output``. Returns ``(new_text, changed, high_confidence, limit_hit)``.
     """
     marker = ".split("
     if marker not in text or ".join(" not in text:
         return text, False, False, False
 
-    out: list[str] = []
-    out_len = 0
+    edits: list[tuple[int, int, str]] = []
     pos = 0
     n = len(text)
-    changed = False
     high_conf = False
-    limit_hit = False
 
     while pos < n:
         idx = text.find(marker, pos)
         if idx == -1:
-            tail = text[pos:]
-            if out_len + len(tail) > max_output:
-                limit_hit = True
-                out.append(tail[: max(0, max_output - out_len)])
-            else:
-                out.append(tail)
             break
 
         # Must immediately precede .split( with a closing quote of a string literal
         q_end = idx - 1
         while q_end >= pos and text[q_end] in " \t":
             q_end -= 1
-        replaced = False
+        matched_end = -1
         if q_end >= pos and text[q_end] in ("'", '"'):
             quote = text[q_end]
             # Scan backwards within bounded window for opening quote
@@ -780,37 +773,44 @@ def _decode_split_join_literals(
                                         if splits >= 2:
                                             rebuilt = join_sep.join(raw_str.split(delim))
                                             merged = json.dumps(rebuilt)
-                                            prefix = text[pos:q_start]
-                                            if out_len + len(prefix) + len(merged) > max_output:
-                                                limit_hit = True
-                                                out.append(
-                                                    text[pos : pos + max(0, max_output - out_len)]
-                                                )
-                                                pos = n
-                                                break
-                                            out.append(prefix)
-                                            out.append(merged)
-                                            out_len += len(prefix) + len(merged)
-                                            changed = True
+                                            edits.append((q_start, after_j + 1, merged))
                                             if splits >= 6 and join_sep == "":
                                                 high_conf = True
-                                            pos = after_j + 1
-                                            replaced = True
+                                            matched_end = after_j + 1
 
-        if not replaced:
-            seg = text[pos : idx + len(marker)]
-            if out_len + len(seg) > max_output:
-                limit_hit = True
-                out.append(seg[: max(0, max_output - out_len)])
-                pos = n
-                break
-            out.append(seg)
-            out_len += len(seg)
-            pos = idx + len(marker)
+        pos = matched_end if matched_end != -1 else idx + len(marker)
 
-    if not changed and not limit_hit:
+    if not edits:
         return text, False, False, False
-    return "".join(out), changed, high_conf, limit_hit
+
+    out: list[str] = []
+    out_len = 0
+    cursor = 0
+    limit_hit = False
+    for start, end, repl in edits:
+        prefix = text[cursor:start]
+        if out_len + len(prefix) + len(repl) > max_output:
+            limit_hit = True
+            rem = max(0, max_output - out_len)
+            out.append((prefix + repl)[:rem])
+            out_len = max_output
+            cursor = n
+            break
+        out.append(prefix)
+        out.append(repl)
+        out_len += len(prefix) + len(repl)
+        cursor = end
+    if cursor < n:
+        tail = text[cursor:]
+        if out_len + len(tail) > max_output:
+            limit_hit = True
+            out.append(tail[: max(0, max_output - out_len)])
+        else:
+            out.append(tail)
+    return "".join(out), True, high_conf, limit_hit
+
+
+_DEAN_MAX_BLOCKS = 8
 
 
 def _decode_dean_edwards_packer(
@@ -818,87 +818,127 @@ def _decode_dean_edwards_packer(
 ) -> tuple[str, bool, bool]:
     """Static O(N) unpacker for Dean Edwards ``eval(function(p,a,c,k,e,d)...)``.
 
-    Performs pure dictionary substitution with zero code execution and strict
-    dictionary/output bounds. Returns ``(new_text, changed, limit_hit)``.
+    Handles multiple packed blocks per file (up to ``_DEAN_MAX_BLOCKS``),
+    whitespace variants (tabs/newlines), and custom ``.split(delim)``
+    separators, with zero code execution and strict dictionary/output bounds.
+    Returns ``(new_text, changed, limit_hit)``.
     """
-    if "function(p,a,c,k,e," not in text.replace(" ", ""):
-        return text, False, False
-    m = _DEAN_EDWARDS_HEAD_RE.search(text)
-    if m is None:
+    low = text.lower()
+    if "eval" not in low or "function" not in low:
         return text, False, False
 
-    # Find matching closing '}' of function body bounded within 2048 chars
     n = len(text)
-    i = m.end()
-    depth = 1
-    body_limit = min(n, i + 2048)
-    while i < body_limit and depth > 0:
-        ch = text[i]
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
+    unpacked_chunks: list[str] = []
+    unpacked_len = 0
+    limit_hit = False
+
+    for m in _DEAN_EDWARDS_HEAD_RE.finditer(text):
+        if len(unpacked_chunks) >= _DEAN_MAX_BLOCKS:
+            break
+        # Find matching closing '}' of function body bounded within 2048 chars,
+        # skipping quoted strings so '{' / '}' inside strings do not miscount.
+        i = m.end()
+        depth = 1
+        body_limit = min(n, i + 2048)
+        while i < body_limit and depth > 0:
+            ch = text[i]
+            if ch in ("'", '"'):
+                lit = _read_js_quoted_literal(text, i)
+                if lit is not None:
+                    i = lit[1]
+                    continue
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            i += 1
+        if depth != 0:
+            continue
+
+        # Advance to argument list '('
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if i >= n or text[i] != "(":
+            continue
         i += 1
-    if depth != 0:
-        return text, False, False
+        while i < n and text[i] in " \t\r\n":
+            i += 1
 
-    # Advance to argument list '('
-    while i < n and text[i] in " \t\r\n":
-        i += 1
-    if i >= n or text[i] != "(":
-        return text, False, False
-    i += 1
-    while i < n and text[i] in " \t\r\n":
-        i += 1
+        payload_lit = _read_js_quoted_literal(text, i)
+        if payload_lit is None:
+            continue
+        payload, i = payload_lit
 
-    payload_lit = _read_js_quoted_literal(text, i)
-    if payload_lit is None:
-        return text, False, False
-    payload, i = payload_lit
+        # Parse ", radix, count, "
+        args_tail = text[i : min(n, i + 64)]
+        num_m = re.match(
+            r"^[ \t\r\n]{0,16},[ \t\r\n]{0,16}(\d{1,2})"
+            r"[ \t\r\n]{0,16},[ \t\r\n]{0,16}(\d{1,5})"
+            r"[ \t\r\n]{0,16},[ \t\r\n]{0,16}",
+            args_tail,
+        )
+        if num_m is None:
+            continue
+        radix = int(num_m.group(1))
+        count = int(num_m.group(2))
+        if not (2 <= radix <= 62) or count <= 0:
+            continue
+        if count > _DEAN_MAX_DICT:
+            limit_hit = True
+            continue
+        i += num_m.end()
 
-    # Parse ", radix, count, "
-    args_tail = text[i : min(n, i + 64)]
-    num_m = re.match(
-        r"^[ \t\r\n]{0,16},[ \t\r\n]{0,16}(\d{1,2})"
-        r"[ \t\r\n]{0,16},[ \t\r\n]{0,16}(\d{1,5})"
-        r"[ \t\r\n]{0,16},[ \t\r\n]{0,16}",
-        args_tail,
-    )
-    if num_m is None:
-        return text, False, False
-    radix = int(num_m.group(1))
-    count = int(num_m.group(2))
-    if not (2 <= radix <= 62) or count <= 0:
-        return text, False, False
-    if count > _DEAN_MAX_DICT:
-        return text, False, True
-    i += num_m.end()
+        dict_lit = _read_js_quoted_literal(text, i)
+        if dict_lit is None:
+            continue
+        dict_raw, i = dict_lit
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if not text.startswith(".split(", i):
+            continue
+        i += len(".split(")
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        delim_lit = _read_js_quoted_literal(text, i)
+        if delim_lit is None or not (1 <= len(delim_lit[0]) <= 8):
+            continue
+        split_delim = delim_lit[0]
 
-    dict_lit = _read_js_quoted_literal(text, i)
-    if dict_lit is None:
-        return text, False, False
-    dict_raw, i = dict_lit
-    if not text[i : i + 32].lstrip().startswith(".split("):
-        return text, False, False
+        symbols = dict_raw.split(split_delim)
+        if len(symbols) > _DEAN_MAX_DICT:
+            limit_hit = True
+            continue
+        lookup: dict[str, str] = {}
+        for idx in range(min(count, len(symbols))):
+            sym = symbols[idx]
+            if sym:
+                lookup[_encode_base_n(idx, radix)] = sym
+        if not lookup:
+            continue
 
-    symbols = dict_raw.split("|")
-    if len(symbols) > _DEAN_MAX_DICT:
-        return text, False, True
-    lookup: dict[str, str] = {}
-    for idx in range(min(count, len(symbols))):
-        sym = symbols[idx]
-        if sym:
-            lookup[_encode_base_n(idx, radix)] = sym
-    if not lookup:
-        return text, False, False
+        def _sub_tok(tok: re.Match[str], table: dict[str, str] = lookup) -> str:
+            return table.get(tok.group(0), tok.group(0))
 
-    unpacked = _DEAN_WORD_RE.sub(lambda tok: lookup.get(tok.group(0), tok.group(0)), payload)
-    if len(unpacked) > max_output:
-        return text, False, True
-    combined = text + "\n" + unpacked
+        unpacked = _DEAN_WORD_RE.sub(_sub_tok, payload)
+        if unpacked_len + len(unpacked) + (1 if unpacked_chunks else 0) > max_output:
+            limit_hit = True
+            break
+        unpacked_chunks.append(unpacked)
+        unpacked_len += len(unpacked) + (1 if len(unpacked_chunks) > 1 else 0)
+
+    if not unpacked_chunks:
+        return text, False, limit_hit
+
+    unpacked_all = "\n".join(unpacked_chunks)
+    if len(unpacked_all) >= max_output:
+        return unpacked_all[:max_output], True, True
+    combined = text + "\n" + unpacked_all
     if len(combined) > max_output:
-        return text[: max(0, max_output - len(unpacked) - 1)] + "\n" + unpacked, True, True
-    return combined, True, False
+        prefix_budget = max_output - len(unpacked_all) - 1
+        if prefix_budget <= 0:
+            return unpacked_all, True, True
+        return text[:prefix_budget] + "\n" + unpacked_all, True, True
+    return combined, True, limit_hit
 
 
 def _run_js_single_pass(

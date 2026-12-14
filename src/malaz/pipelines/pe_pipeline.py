@@ -190,6 +190,16 @@ def _is_dotnet_pe(pe) -> bool:
     dirs = getattr(pe.OPTIONAL_HEADER, "DATA_DIRECTORY", None) or []
     return len(dirs) > 14 and bool(getattr(dirs[14], "VirtualAddress", 0))
 
+
+def _is_existing_disk_file(path: Path | str | None) -> bool:
+    """Return True iff ``path`` refers to an existing regular file on disk."""
+    if not path:
+        return False
+    try:
+        return Path(path).is_file()
+    except (OSError, ValueError):
+        return False
+
 # AP10: resource/manifest/version/Rich metadata. Everything here is a report
 # fact with weight 0 — none of it is calibrated as a malware signal.
 _VERSION_FIELDS = (
@@ -1271,7 +1281,7 @@ class PePipeline(Pipeline):
         # unsigned. Deliberately skipped for on-disk files so Windows catalog-
         # signed OS binaries (empty Security Directory, Valid catalog) stay clean.
         if (
-            not ctx.path.is_file()
+            not _is_existing_disk_file(ctx.path)
             and _signature_facts(ctx) is None
             and not _has_pe_security_directory(pe)
         ):

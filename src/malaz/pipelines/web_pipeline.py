@@ -211,8 +211,21 @@ def _has_obf_decoder_literal(code: str) -> bool:
         if m.group(2).count("%") >= 8:
             return True
     for m in _OBF_FCC_CALL_RE.finditer(code):
-        tail = code[m.end() : m.end() + 512]
-        if tail.count(",") >= 7:
+        # Scan only up to the matching closing ')' of this fromCharCode call
+        # so commas in unrelated code later on the same line never false-positive.
+        limit = min(len(code), m.end() + 512)
+        depth = 1
+        j = m.end()
+        while j < limit and depth > 0:
+            ch = code[j]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == ";":
+                break
+            j += 1
+        if code[m.end() : j].count(",") >= 7:
             return True
     return False
 _JS_EXT_URL_LIT_RE = re.compile(
@@ -1765,14 +1778,29 @@ class WebContentPipeline(Pipeline):
         if collector.has_js_external_redirect:
             reasons.append("JS-Weiterleitung (location -> http(s)://)")
         if collector.visible_text_len < 100 and collector.external_iframe_urls:
-            reasons.append(
-                "externes <iframe> -> " + collector.external_iframe_urls[0][:100]
-            )
+            suspicious_iframes = [
+                u for u in collector.external_iframe_urls
+                if self._is_suspicious_redirect_url(u)
+            ]
+            if suspicious_iframes:
+                reasons.append(
+                    "externes <iframe> (verdächtige URL) -> " + suspicious_iframes[0][:100]
+                )
+            elif collector.visible_text_len == 0:
+                reasons.append(
+                    "externes <iframe> in leerem HTML-Stub -> "
+                    + collector.external_iframe_urls[0][:100]
+                )
         if collector.visible_text_len < 40 and collector.external_script_urls:
-            reasons.append(
-                "externes <script src> in leerem HTML-Stub -> "
-                + collector.external_script_urls[0][:100]
-            )
+            suspicious_scripts = [
+                u for u in collector.external_script_urls
+                if self._is_suspicious_redirect_url(u)
+            ]
+            if suspicious_scripts:
+                reasons.append(
+                    "externes <script src> (verdächtige URL) -> "
+                    + suspicious_scripts[0][:100]
+                )
         if not reasons:
             return None
         return self._indicator(

@@ -366,3 +366,147 @@ def test_pdf_decrypted_objstm_gotor_detected():
     inds = {i.rule_id for i in PdfPipeline().analyze(ctx)}
     assert "PDF_GOTO_EXTERNAL" in inds
     assert "PDF_KW_OpenAction" in inds
+
+
+# === Review Hardening Regressions (Spec 020) ===
+
+def test_pe_pipeline_accepts_string_ctx_path(monkeypatch):
+    """PePipeline._structure must accept str ctx.path without AttributeError."""
+    monkeypatch.setattr(pe_mod, "_signature_facts", lambda ctx: None)
+    pe_bytes = _minimal_pe_bytes(has_security_dir=False)
+    ctx = AnalysisContext(
+        path="virtual_member.exe",  # type: ignore[arg-type]
+        data=pe_bytes,
+        size=len(pe_bytes),
+        detected_type="pe",
+    )
+    ids = {i.rule_id for i in PePipeline().analyze(ctx)}
+    assert "PE_UNSIGNED" in ids
+
+
+def test_js_split_join_clean_large_file_no_false_limit():
+    """Clean JS > max_output with variable .split()/.join() must not trigger limit_hit."""
+    from malaz.core.js_deobf import _decode_split_join_literals
+
+    big_clean = "var a = line.split(','); var b = a.join(';');\n" * 3000
+    out, chg, hi, lim = _decode_split_join_literals(big_clean, max_output=65536)
+    assert out == big_clean
+    assert chg is False
+    assert hi is False
+    assert lim is False
+
+
+def test_dean_edwards_tabs_custom_delim_multi_block_and_exact_bound():
+    """Dean Edwards unpacker handles tabs, custom .split('^'), decoy first block, and max_output."""
+    from malaz.core.js_deobf import _decode_dean_edwards_packer
+
+    de_tab = "eval(function(\tp,a,c,k,e,d){return p}('0(1)',10,2,'eval|powershell'.split('|')))"
+    out_tab, chg_tab, _ = _decode_dean_edwards_packer(de_tab)
+    assert chg_tab is True
+    assert out_tab.splitlines()[-1] == "eval(powershell)"
+
+    de_caret = "eval(function(p,a,c,k,e,d){return p}('0(1)',10,2,'eval^powershell'.split('^')))"
+    out_c, chg_c, _ = _decode_dean_edwards_packer(de_caret)
+    assert chg_c is True
+    assert out_c.splitlines()[-1] == "eval(powershell)"
+
+    de_multi = (
+        "eval(function(p,a,c,k,e,d){return p}('0()',10,1,'noop'.split('|')));\n"
+        "eval(function(p,a,c,k,e,d){return p}('0(1)',10,2,'eval|powershell'.split('|')))"
+    )
+    out_m, chg_m, _ = _decode_dean_edwards_packer(de_multi)
+    assert chg_m is True
+    assert "eval(powershell)" in out_m.splitlines()[-1]
+
+    de_exact = "eval(function(p,a,c,k,e,d){return p}('0(1)',10,2,'eval|powershell'.split('|')))"
+    limit = len("eval(powershell)")
+    out_e, chg_e, lim_e = _decode_dean_edwards_packer(de_exact, max_output=limit)
+    assert chg_e is True
+    assert lim_e is True
+    assert len(out_e) <= limit
+
+
+def test_rtf_nested_objdata_bin_skip_and_decoy_resistance():
+    r"""RTF extractor resists nested decoy \objdata, \binN hex noise, and 20 small decoys."""
+    ole_payload = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64
+    ole1 = _build_ole1_object(b"Equation.3", ole_payload)
+    hex_ole = ole_payload.hex().encode("ascii")
+    hex_ole1 = ole1.hex().encode("ascii")
+
+    # 1. Nested sibling {\objdata ...} after a decoy {\objdata {aabb}...}
+    rtf_nested = b"{\\rtf1{\\objdata {aabb}{\\objdata " + hex_ole + b"}}}"
+    objs = list(iter_rtf_objects(rtf_nested))
+    assert len(objs) == 1
+    assert objs[0][1] == ole_payload
+
+    # 2. \bin4 with hex-looking bytes inside \objdata must be skipped as binary, not hex
+    rtf_bin = b"{\\rtf1{\\objdata \\bin4 dead" + hex_ole + b"}}"
+    objs_bin = list(iter_rtf_objects(rtf_bin))
+    assert len(objs_bin) == 1
+    assert objs_bin[0][1] == ole_payload
+
+    # 3. 20 tiny decoy \objdata blobs before Equation.3 must not blind inspect_rtf_exploits
+    decoys = b"{\\objdata 0000000000000000}" * 20
+    rtf_decoys = b"{\\rtf1" + decoys + b"{\\objdata " + hex_ole1 + b"}}"
+    assert inspect_rtf_exploits(rtf_decoys).equation_editor is True
+
+
+def test_web_pipeline_anti_fp_for_fromcharcode_spa_and_youtube_embed():
+    """Benign single-arg fromCharCode + array, CDN SPA index.html, and YouTube embed stay clean."""
+    pipe = WebContentPipeline()
+
+    # 1. Single-arg String.fromCharCode followed by an 8-element array + innerHTML
+    benign_fcc = (
+        b"<html><body><div id='x'></div><script>"
+        b"var ch = String.fromCharCode(65);"
+        b"var months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug'];"
+        b"document.getElementById('x').innerHTML = ch + months[0];"
+        b"</script></body></html>"
+    )
+    ctx_fcc = AnalysisContext(
+        path=Path("app.html"), data=benign_fcc, size=len(benign_fcc), detected_type="html"
+    )
+    assert "HTML_OBFUSCATED_SCRIPT" not in {i.rule_id for i in pipe.analyze(ctx_fcc)}
+
+    # 2. Benign CDN SPA index.html must stay clean
+    benign_spa = (
+        b"<!doctype html><html><head><title>App</title></head>"
+        b'<body><div id="root"></div>'
+        b'<script src="https://cdn.jsdelivr.net/npm/react@18/umd/react.production.min.js"></script>'
+        b"</body></html>"
+    )
+    ctx_spa = AnalysisContext(
+        path=Path("index.html"), data=benign_spa, size=len(benign_spa), detected_type="html"
+    )
+    assert "HTML_EXTERNAL_REDIRECT" not in {i.rule_id for i in pipe.analyze(ctx_spa)}
+
+    # 3. Benign YouTube embed with heading must stay clean
+    benign_yt = (
+        b"<!doctype html><html><body><h2>Demo Video</h2>"
+        b'<iframe src="https://www.youtube.com/embed/dQw4w9WgXcQ"></iframe>'
+        b"</body></html>"
+    )
+    ctx_yt = AnalysisContext(
+        path=Path("video.html"), data=benign_yt, size=len(benign_yt), detected_type="html"
+    )
+    assert "HTML_EXTERNAL_REDIRECT" not in {i.rule_id for i in pipe.analyze(ctx_yt)}
+
+    # 4. Suspicious IP-literal <script src> stub MUST still fire HTML_EXTERNAL_REDIRECT
+    bad_script = b'<html><body><script src="http://198.51.100.42/loader.js"></script></body></html>'
+    ctx_bad = AnalysisContext(
+        path=Path("stub.html"), data=bad_script, size=len(bad_script), detected_type="html"
+    )
+    assert "HTML_EXTERNAL_REDIRECT" in {i.rule_id for i in pipe.analyze(ctx_bad)}
+
+
+def test_pdf_benign_openaction_page_destination_array_not_flagged():
+    """Compressed PDF with harmless /OpenAction [page /Fit] Array must NOT fire PDF_KW_OpenAction."""
+    pdf = pikepdf.new()
+    pdf.add_blank_page()
+    pdf.Root.OpenAction = pikepdf.Array([pdf.pages[0].obj, pikepdf.Name("/Fit")])
+    buf = io.BytesIO()
+    pdf.save(buf, object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    raw = buf.getvalue()
+    ctx = AnalysisContext(path=Path("fit.pdf"), data=raw, size=len(raw), detected_type="pdf")
+    ids = {i.rule_id for i in PdfPipeline().analyze(ctx)}
+    assert "PDF_KW_OpenAction" not in ids

@@ -99,14 +99,33 @@ def _skip_rtf_control(data: bytes, pos: int, end: int) -> int:
                 i += 1
         return i
     if (65 <= ch <= 90) or (97 <= ch <= 122):
+        word_start = i
         while i < end and ((65 <= data[i] <= 90) or (97 <= data[i] <= 122)):
             i += 1
+        word_end = i
+        neg = False
         if i < end and data[i] == ord("-"):
+            neg = True
             i += 1
+        num_start = i
         while i < end and (48 <= data[i] <= 57):
             i += 1
+        num_end = i
         if i < end and data[i] == ord(" "):
             i += 1
+        # RTF \binN skips N raw binary bytes immediately following the control word.
+        if (
+            not neg
+            and num_end > num_start
+            and (word_end - word_start) == 3
+            and data[word_start:word_end].lower() == b"bin"
+        ):
+            try:
+                skip_n = int(data[num_start:num_end])
+            except ValueError:
+                skip_n = 0
+            if skip_n > 0:
+                i = min(end, i + skip_n)
         return i
     return i + 1
 
@@ -151,7 +170,7 @@ def _extract_objdata_hex(
             i += 1
             continue
         if b == ord("\\"):
-            if depth == 0 and _OBJDATA_START_RE.match(data, i) is not None:
+            if _OBJDATA_START_RE.match(data, i) is not None:
                 return bytes(hex_chars), i, oversize
             i = _skip_rtf_control(data, i, n)
             continue
@@ -332,14 +351,24 @@ def inspect_rtf_exploits(data: bytes) -> RtfExploitFindings:
     classes: list[str] = []
     pos = 0
     seen_objs = 0
+    scans = 0
+    total_hex = 0
     n = len(sample)
-    # Inspect up to _MAX_INSPECT_OBJECTS OLE1 headers (bounded 64 KiB hex each)
-    while pos < n and seen_objs < _MAX_INSPECT_OBJECTS:
+    # Inspect up to _MAX_INSPECT_OBJECTS substantive/OLE1 objects while remaining
+    # strictly O(N) even when preceded by small decoy \objdata blobs.
+    while (
+        pos < n
+        and seen_objs < _MAX_INSPECT_OBJECTS
+        and scans < 512
+        and total_hex < 2 * 1024 * 1024
+    ):
         match = _OBJDATA_START_RE.search(sample, pos)
         if match is None:
             break
+        scans += 1
         hex_blob, next_pos, _ = _extract_objdata_hex(sample, match.end(), 131_072)
         pos = max(next_pos, match.end())
+        total_hex += len(hex_blob)
         if len(hex_blob) < 16:
             continue
         if len(hex_blob) % 2 == 1:
@@ -348,7 +377,8 @@ def inspect_rtf_exploits(data: bytes) -> RtfExploitFindings:
             raw_obj = binascii.unhexlify(hex_blob)
         except (binascii.Error, ValueError):
             continue
-        seen_objs += 1
+        if raw_obj[:4] == b"\x01\x05\x00\x00" or len(raw_obj) >= 64:
+            seen_objs += 1
         class_name, native = _unwrap_ole1_object(raw_obj)
         if class_name:
             if class_name not in classes and len(classes) < 8:

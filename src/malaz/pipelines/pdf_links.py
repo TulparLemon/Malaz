@@ -230,7 +230,12 @@ def walk_action_graph(
         if "/XFA" in key_names:
             state["xfa"] += 1
         if "/OpenAction" in key_names:
-            state["open_action"] += 1
+            try:
+                oa_val = obj.get(pikepdf.Name("/OpenAction"))
+                if isinstance(oa_val, pikepdf.Dictionary):
+                    state["open_action"] += 1
+            except Exception:
+                pass
         # Collect THIS dictionary's JS carriers before descending into
         # its other values: the old whole-object pass checked /JS and
         # /JavaScript first, so a shallow payload keeps being analysed
