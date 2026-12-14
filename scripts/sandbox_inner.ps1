@@ -530,12 +530,47 @@ try {
     }
     $evalArgs += @('--csv', $csvOut, '--json', $jsonOut)
 
-    & $malazExe @evalArgs
-    $evalRc = $LASTEXITCODE
+    # Malaz.exe is built with --windows-console-mode=attach (PE GUI subsystem).
+    # In Windows PowerShell 5.1, `& $guiExe` returns asynchronously without waiting.
+    # Use System.Diagnostics.Process + WaitForExit() so both GUI-subsystem EXEs
+    # (Malaz.exe) and console stubs (tests) always run synchronously with exact ExitCode.
+    $quotedEvalArgs = ($evalArgs | ForEach-Object {
+        $a = [string]$_
+        if ($a -eq '' -or $a -match '[\s"]') {
+            $escaped = ($a -replace '(\\*)\"', '$1$1\"') -replace '(\\+)$', '$1$1'
+            '"' + $escaped + '"'
+        } else {
+            $a
+        }
+    }) -join ' '
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $malazExe
+    $psi.Arguments = $quotedEvalArgs
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $malazProc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $malazProc) {
+        $status = 'eval_failed'
+        $exitCode = 3
+        $errorDetail = "Failed to start Malaz.exe process"
+        throw $errorDetail
+    }
+    try {
+        $malazProc.WaitForExit()
+        $evalRc = $malazProc.ExitCode
+    } finally {
+        $malazProc.Dispose()
+    }
     if ($evalRc -ne 0) {
         $status = 'eval_failed'
         $exitCode = 3
         $errorDetail = "Malaz.exe --evaluate exited with code $evalRc"
+        throw $errorDetail
+    }
+    if (-not (Test-Path -LiteralPath $csvOut -PathType Leaf)) {
+        $status = 'eval_failed'
+        $exitCode = 3
+        $errorDetail = "Malaz.exe exited 0 but did not produce results.csv"
         throw $errorDetail
     }
 

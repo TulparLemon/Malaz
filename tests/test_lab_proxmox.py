@@ -1641,3 +1641,14 @@ def test_t4_copy_tree_writable_rejects_sevenz_dir_and_uses_nofollow_open(
     monkeypatch.setattr(run_lab_proxmox.os, "open", _eloop_open)
     with pytest.raises(run_lab_proxmox.PreflightError, match="rejected"):
         run_lab_proxmox._copy_tree_writable(src_file_dir, tmp_path / "dst2")
+
+
+def test_sandbox_inner_uses_synchronous_wait_and_checks_results_csv() -> None:
+    """GUI-subsystem Malaz.exe requires Process.WaitForExit() and explicit results.csv check."""
+    src = (Path(__file__).resolve().parents[1] / "scripts" / "sandbox_inner.ps1").read_text(
+        encoding="utf-8"
+    )
+    assert "System.Diagnostics.ProcessStartInfo" in src
+    assert ".WaitForExit()" in src
+    assert "Malaz.exe exited 0 but did not produce results.csv" in src
+    assert "& $malazExe @evalArgs" not in src
