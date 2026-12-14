@@ -1142,3 +1142,223 @@ def test_t4_r2_case_insensitive_sevenz_sig_stale_and_preflight_iso_error(
             )
             is True
         )
+
+
+def test_t4_stage_iso_tree_handles_readonly_sources_and_normalizes_posix_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Neon BLOCKER #1: _stage_iso_tree must copy read-only bundles/corpora with writable
+    modes (0o700 dirs, 0o600 files on POSIX, never copystat 0o550/0o440) and clean up cleanly.
+    """
+    input_ro = tmp_path / "ro_corpus" / "input_ro"
+    (input_ro / "bad_zips").mkdir(parents=True)
+    (input_ro / "benign").mkdir(parents=True)
+    manifest_f = input_ro / "manifest.json"
+    manifest_f.write_text('{"files": []}\n', encoding="utf-8")
+    zip_f = input_ro / "bad_zips" / "0001_test.zip"
+    zip_f.write_bytes(b"PK\x03\x04fake")
+
+    bundle_dir = tmp_path / "ro_bundle"
+    (bundle_dir / "lib").mkdir(parents=True)
+    malaz_f = bundle_dir / "Malaz.exe"
+    malaz_f.write_bytes(b"MZ_RO")
+    dll_f = bundle_dir / "lib" / "runtime.dll"
+    dll_f.write_bytes(b"DLL_RO")
+
+    sevenz_dir = tmp_path / "admin_7z"
+    sevenz_dir.mkdir()
+    (sevenz_dir / "7za.exe").write_bytes(b"7ZA_RO")
+
+    # Mark source files read-only (FILE_ATTRIBUTE_READONLY on Windows, 0o444 on POSIX)
+    ro_files = [manifest_f, zip_f, malaz_f, dll_f]
+    for f in ro_files:
+        os.chmod(f, 0o444)
+
+    chmod_calls: list[tuple[Path, int]] = []
+
+    def _rec_chmod(path: object, mode: int) -> None:
+        chmod_calls.append((Path(str(path)), mode))
+
+    monkeypatch.setattr(run_lab_proxmox, "_is_posix", lambda: True)
+    monkeypatch.setattr(os, "chmod", _rec_chmod)
+    try:
+        with tempfile.TemporaryDirectory(prefix="malaz_stage_ro_") as stage_str:
+            stage_dir = Path(stage_str)
+            run_lab_proxmox._stage_iso_tree(
+                stage_dir,
+                input_ro=input_ro,
+                malaz_bundle_dir=bundle_dir,
+                scripts_dir=ROOT / "scripts",
+                engine_profile="static_only",
+                manifest_sha256="a" * 64,
+                zip_password="infected",
+                run_id="0" * 32,
+                sevenz_dir=sevenz_dir,
+            )
+            assert (stage_dir / "malaz" / "Malaz.exe").read_bytes() == b"MZ_RO"
+            assert (stage_dir / "malaz" / "7za.exe").read_bytes() == b"7ZA_RO"
+            assert (stage_dir / "input_ro" / "sandbox_cfg.json").is_file()
+            assert (stage_dir / "input_ro" / "sandbox_inner.ps1").is_file()
+            assert (stage_dir / "input_ro" / "lab_guard.ps1").is_file()
+            # Ensure staged files are writable (not read-only) so TemporaryDirectory exits cleanly
+            assert os.access(stage_dir / "malaz" / "Malaz.exe", os.W_OK)
+            assert os.access(stage_dir / "input_ro" / "manifest.json", os.W_OK)
+        # Verify POSIX chmod normalization: dirs=0o700, files=0o600, never 0o550/0o440
+        modes_used = {mode for _, mode in chmod_calls}
+        assert 0o700 in modes_used
+        assert 0o600 in modes_used
+        assert 0o550 not in modes_used
+        assert 0o440 not in modes_used
+    finally:
+        monkeypatch.undo()
+        for f in ro_files:
+            os.chmod(f, 0o644)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell scripts target Windows")
+def test_t3_lab_guard_loopback_dns_filter_and_mpcmdrun_version_sort(tmp_path: Path):
+    """Neon BLOCKER #3: Win11 24H2 Loopback Pseudo-Interface 1 fec0:: DNS servers must be
+    filtered out in BOTH Get-ProxmoxGuestLiveState and Get-SandboxGuestLiveState, and
+    Find-MpCmdRunExe must sort platform versions numerically rather than lexicographically.
+    """
+    plat_root = tmp_path / "ProgramData" / "Microsoft" / "Windows Defender" / "Platform"
+    for ver in ("4.18.9999.1-0", "4.18.10000.1-0", "invalid-folder"):
+        d = plat_root / ver
+        d.mkdir(parents=True)
+        (d / "MpCmdRun.exe").write_bytes(b"MZ")
+
+    harness = tmp_path / "ps_harness.ps1"
+    harness.write_text(
+        f"""Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errors = $null
+$guardPath = {str(LAB_GUARD)!r}
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    $guardPath, [ref]$tokens, [ref]$errors
+)
+if ($errors.Count -gt 0) {{ throw "Parse errors in lab_guard.ps1" }}
+$fnNames = @(
+    'Get-PlatformSortVersion',
+    'Find-MpCmdRunExe',
+    'Get-ProxmoxGuestLiveState',
+    'Get-SandboxGuestLiveState'
+)
+$fnType = [System.Management.Automation.Language.FunctionDefinitionAst]
+foreach ($fnName in $fnNames) {{
+    $fnAst = $ast.Find({{ param($n) $n -is $fnType -and $n.Name -eq $fnName }}, $true)
+    if ($null -eq $fnAst) {{ throw "Missing function $fnName" }}
+    Invoke-Expression $fnAst.Extent.Text
+}}
+
+# Mock cmdlets to simulate Win11 24H2 air-gapped guest with Loopback fec0:: DNS
+$loopAddrs = @('fec0:0:0:ffff::1', 'fec0:0:0:ffff::2', 'fec0:0:0:ffff::3')
+$script:MockDns = @(
+    [pscustomobject]@{{
+        InterfaceAlias  = 'Loopback Pseudo-Interface 1'
+        InterfaceIndex  = 1
+        ServerAddresses = $loopAddrs
+    }}
+)
+function Get-NetAdapter {{ @() }}
+function Get-NetRoute {{ @() }}
+function Get-DnsClientServerAddress {{ $script:MockDns }}
+function Get-CimInstance {{ @() }}
+function Get-SmbShare {{ @() }}
+
+$ExpectDefenderRtpOff = $false
+$SkipEicar = $true
+$pveState = Get-ProxmoxGuestLiveState
+$sbxState = Get-SandboxGuestLiveState
+
+# Also prove a real non-loopback DNS server IS still caught
+$script:MockDns += [pscustomobject]@{{
+    InterfaceAlias  = 'Ethernet0'
+    InterfaceIndex  = 5
+    ServerAddresses = @('192.0.2.53')
+}}
+$pveLeak = Get-ProxmoxGuestLiveState
+$sbxLeak = Get-SandboxGuestLiveState
+
+$env:ProgramData = {str(tmp_path / 'ProgramData')!r}
+$mpPath = Find-MpCmdRunExe
+
+[ordered]@{{
+    pve_clean_dns = @($pveState.dns_servers)
+    sbx_clean_dns = @($sbxState.dns_servers)
+    pve_leak_dns  = @($pveLeak.dns_servers)
+    sbx_leak_dns  = @($sbxLeak.dns_servers)
+    mp_path       = $mpPath
+}} | ConvertTo-Json -Depth 4
+""",
+        encoding="utf-8",
+    )
+    res = _run_ps(harness, [])
+    assert res.returncode == 0, res.stderr + res.stdout
+    data = json.loads(res.stdout)
+    assert data["pve_clean_dns"] == []
+    assert data["sbx_clean_dns"] == []
+    assert data["pve_leak_dns"] == ["192.0.2.53"]
+    assert data["sbx_leak_dns"] == ["192.0.2.53"]
+    assert "4.18.10000.1-0" in data["mp_path"]
+
+    # Also confirm sandbox_inner.ps1 uses -ProxmoxGuest in log label and launch.ps1 sets TEMP/TMP
+    inner_text = (ROOT / "scripts" / "sandbox_inner.ps1").read_text(encoding="utf-8-sig")
+    assert "'-ProxmoxGuest'" in inner_text
+    launch_text = (ROOT / "scripts" / "proxmox_guest_launch.ps1").read_text(encoding="utf-8-sig")
+    assert "$env:TEMP = $TmpDir" in launch_text
+    assert "$env:TMP = $TmpDir" in launch_text
+
+
+def test_t4_copy_tree_writable_fails_closed_on_walk_error_and_reparse_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Completeness & symlink/reparse safety: _copy_tree_writable must fail closed on
+    unreadable subdirectories (os.walk onerror), reparse points/junctions, and non-regular files.
+    """
+    src = tmp_path / "src_tree"
+    sub = src / "sub"
+    sub.mkdir(parents=True)
+    f = sub / "sample.bin"
+    f.write_bytes(b"data")
+
+    # 1. os.walk onerror callback must raise PreflightError instead of silently skipping dirs
+    def _walk_with_err(
+        _top: object, *, topdown: bool = True, onerror: object = None, followlinks: bool = False
+    ):
+        assert callable(onerror)
+        onerror(PermissionError("unreadable subdir"))
+        return iter(())
+
+    monkeypatch.setattr(os, "walk", _walk_with_err)
+    with pytest.raises(run_lab_proxmox.PreflightError, match="unreadable directory"):
+        run_lab_proxmox._copy_tree_writable(src, tmp_path / "dst_walk_err")
+    monkeypatch.undo()
+
+    # 2. Reparse point / NTFS junction on inner subdir must raise PreflightError
+    real_reparse = run_lab_proxmox._is_symlink_or_reparse
+    monkeypatch.setattr(
+        run_lab_proxmox,
+        "_is_symlink_or_reparse",
+        lambda p: True if p == sub else real_reparse(p),
+    )
+    with pytest.raises(run_lab_proxmox.PreflightError, match="symlink/reparse"):
+        run_lab_proxmox._copy_tree_writable(src, tmp_path / "dst_reparse")
+    monkeypatch.undo()
+
+    # 3. Non-regular file (e.g. FIFO/special mode) must raise PreflightError
+    import stat as _stat
+
+    real_lstat = os.lstat
+
+    class _FakeFifoStat:
+        st_mode = _stat.S_IFIFO | 0o600
+        st_file_attributes = 0
+
+    monkeypatch.setattr(
+        os,
+        "lstat",
+        lambda p: _FakeFifoStat() if Path(str(p)) == f else real_lstat(p),
+    )
+    with pytest.raises(run_lab_proxmox.PreflightError, match="non-regular file"):
+        run_lab_proxmox._copy_tree_writable(src, tmp_path / "dst_fifo")

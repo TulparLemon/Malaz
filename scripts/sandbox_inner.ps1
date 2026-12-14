@@ -307,14 +307,15 @@ try {
             $guardOk = $false
         }
     }
+    $guardSwitchLabel = if ($guestMode -eq 'proxmox') { '-ProxmoxGuest' } else { '-SandboxGuest' }
     if ($guardRc -ne 0 -or -not $guardOk) {
         $status = 'guard_failed'
         $exitCode = 2
-        $errorDetail = "lab_guard -SandboxGuest failed (rc=$guardRc, ok=$guardOk)"
+        $errorDetail = "lab_guard $guardSwitchLabel failed (rc=$guardRc, ok=$guardOk)"
         Write-LabLog "FAIL: $errorDetail"
         throw $errorDetail
     }
-    Write-LabLog "Step 0 passed: lab_guard -SandboxGuest ok=true"
+    Write-LabLog "Step 0 passed: lab_guard $guardSwitchLabel ok=true"
 
     # Resolve 7-Zip binary in MalazDir (7z.exe+7z.dll or 7za.exe)
     $sevenZipExe = ''

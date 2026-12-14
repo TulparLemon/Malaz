@@ -126,10 +126,25 @@ def _detect_member_type(prefix: bytes, raw_name: str) -> str:
 
 
 def _choose_split(
-    sha256: str, test_ratio: float, prev_splits: dict[str, str]
+    sha256: str,
+    test_ratio: float,
+    prev_splits: dict[str, str],
+    *,
+    family: str = "unknown",
+    label: str = "malicious",
+    split_by_family: bool = False,
+    prev_family_splits: dict[str, str] | None = None,
 ) -> str:
     if sha256 in prev_splits:
         return prev_splits[sha256]
+    if split_by_family and label == "malicious":
+        fam_key = family.strip().lower()
+        if fam_key and fam_key not in ("unknown", "benign"):
+            if prev_family_splits and fam_key in prev_family_splits:
+                return prev_family_splits[fam_key]
+            fam_digest = hashlib.sha256(f"family:{fam_key}".encode()).hexdigest()
+            bucket = int(fam_digest[:8], 16) / float(1 << 32)
+            return "test" if bucket < test_ratio else "dev"
     bucket = int(sha256[:8], 16) / float(1 << 32)
     return "test" if bucket < test_ratio else "dev"
 
@@ -139,6 +154,22 @@ def _load_previous_splits(path: Path | None) -> dict[str, str]:
         return {}
     manifest = load_manifest(path)
     return {entry.sha256: entry.split for entry in manifest.entries}
+
+
+def _load_previous_family_splits(path: Path | None) -> dict[str, str]:
+    """Return unambiguous family -> split mappings from a previous manifest."""
+    if path is None:
+        return {}
+    manifest = load_manifest(path)
+    seen: dict[str, set[str]] = {}
+    for entry in manifest.entries:
+        if entry.label != "malicious":
+            continue
+        fam_key = entry.family.strip().lower()
+        if not fam_key or fam_key in ("unknown", "benign"):
+            continue
+        seen.setdefault(fam_key, set()).add(entry.split)
+    return {fam: next(iter(splits)) for fam, splits in seen.items() if len(splits) == 1}
 
 
 def _load_family_map(path: Path | None) -> dict[str, str]:
@@ -173,6 +204,8 @@ def _inspect_zip_atomic(
     test_ratio: float,
     prev_splits: dict[str, str],
     today: str,
+    split_by_family: bool = False,
+    prev_family_splits: dict[str, str] | None = None,
 ) -> tuple[list[_StagedEntry], int, int, str | None]:
     """Stream and validate one encrypted ZIP atomically.
 
@@ -271,7 +304,15 @@ def _inspect_zip_atomic(
                 fam = _sanitize_family(
                     family_map.get(digest) or family_map.get(zip_stem)
                 )
-                split = _choose_split(digest, test_ratio, prev_splits)
+                split = _choose_split(
+                    digest,
+                    test_ratio,
+                    prev_splits,
+                    family=fam,
+                    label="malicious",
+                    split_by_family=split_by_family,
+                    prev_family_splits=prev_family_splits,
+                )
                 local_entries.append(
                     _StagedEntry(
                         sha256=digest,
@@ -354,6 +395,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--password-file", type=Path, default=None)
     ap.add_argument("--max-members-per-zip", type=int, default=64)
     ap.add_argument("--max-total-mb", type=int, default=1024)
+    ap.add_argument(
+        "--split-by-family",
+        action="store_true",
+        help="Group known malicious families atomically into dev or test split",
+    )
     return ap.parse_args(argv)
 
 
@@ -412,6 +458,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         prev_splits = _load_previous_splits(args.previous_manifest)
+        prev_family_splits = (
+            _load_previous_family_splits(args.previous_manifest)
+            if args.split_by_family
+            else {}
+        )
         family_map = _load_family_map(args.family_map)
     except (OSError, ValueError, ManifestError) as exc:
         print(f"FEHLER: {exc}", file=sys.stderr)
@@ -449,6 +500,8 @@ def main(argv: list[str] | None = None) -> int:
             test_ratio=args.test_ratio,
             prev_splits=prev_splits,
             today=today,
+            split_by_family=bool(args.split_by_family),
+            prev_family_splits=prev_family_splits,
         )
         if rej is not None:
             rejected[rej] += 1
@@ -545,7 +598,7 @@ def main(argv: list[str] | None = None) -> int:
             zsha = sha256_file(zp)
             dest_name = f"{idx:04d}_{zsha[:12]}.zip"
             dest_path = bad_zips_dir / dest_name
-            shutil.copy2(zp, dest_path)
+            shutil.copyfile(zp, dest_path)
             actual_dest_sha = sha256_file(dest_path)
             if actual_dest_sha != zsha:
                 dest_path.unlink(missing_ok=True)
@@ -566,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
     for bent in staged_benign:
         dest = benign_out_dir / bent.name
         try:
-            shutil.copy2(bent.src_path, dest)
+            shutil.copyfile(bent.src_path, dest)
         except OSError:
             dest.unlink(missing_ok=True)
             total_unpacked_bytes = max(0, total_unpacked_bytes - bent.size_bytes)
@@ -624,6 +677,7 @@ def main(argv: list[str] | None = None) -> int:
         "accepted_benign": len(final_benign),
         "total_unpacked_bytes": total_unpacked_bytes,
         "deduplicated": deduplicated,
+        "split_by_family": bool(args.split_by_family),
         "rejected": rejected,
         "rejected_total": sum(rejected.values()),
     }

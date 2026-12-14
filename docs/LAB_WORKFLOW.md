@@ -105,10 +105,11 @@ python scripts/lab_compare.py `
 For headless, automated `static_only` and `with_av` evaluations without an interactive Windows Sandbox desktop session, run two dedicated KVM VMs on Proxmox VE 9 (never Proxmox LXC containers for malware staging or API tokens):
 
 1. **Controller KVM VM (Linux):** Holds staged corpora, builds a read-only UDF + Joliet-long Run-ISO (`xorriso -as mkisofs -iso-level 3 -J -joliet-long -udf -V MALAZLAB`, preserving 68–75 char `<sha256>.<ext>` filenames), and drives the analyzer VM via `scripts/run_lab_proxmox.py`.
-2. **Air-Gapped Analyzer KVM VM (Windows 11, cold snapshot `clean-baseline`, no NIC):** Runs an unprivileged Scheduled Task (`MalazLabRun`) running `scripts/proxmox_guest_launch.ps1` (installed read-only at `C:\malaz_lab\launch.ps1`), which resolves the `MALAZLAB` CD-ROM dynamically and invokes `scripts/sandbox_inner.ps1` (`guest_mode: "proxmox"`).
-   - For `with_av` runs, disable Defender Real-Time Protection persistently via Group Policy registry keys (leaving on-demand `MpCmdRun.exe` enabled) and freeze current Defender/ClamAV signatures into `clean-baseline`.
+2. **Air-Gapped Analyzer KVM VM (Windows 11 24H2, cold snapshot `clean-baseline`, no NIC):** Runs an unprivileged Scheduled Task (`MalazLabRun`, `LogonType=S4U`, `RunLevel=Limited`) running `scripts/proxmox_guest_launch.ps1` (installed read-only at `C:\malaz_lab\launch.ps1`), which sets `TEMP`/`TMP` to `C:\sandbox_tmp`, resolves the `MALAZLAB` CD-ROM dynamically, and invokes `scripts/sandbox_inner.ps1` (`guest_mode: "proxmox"`).
+   - **Windows 11 24H2 `clean-baseline` hardening:** Disable Tamper Protection, Smart App Control, and Spynet / Cloud-delivered protection (MAPS); disable Defender Real-Time Protection persistently via Group Policy registry keys (leaving on-demand `MpCmdRun.exe` enabled); disable Windows Update and Defender signature update tasks; freeze current Defender/ClamAV signatures into `clean-baseline`.
+   - **`C:\lab_out` ACL hardening (`icacls`):** Owner `SYSTEM`; grant `labrunner` `(OI)M` for regular files (allowing atomic `DONE.json.tmp -> DONE.json` replace) and apply `/deny` for `CreateDirectories` (`AD`) and `WriteAttributes` on `C:\lab_out` **without `(OI)` on `/deny`** (so the deny rule applies only to the directory object itself and is never inherited onto output files).
    - `scripts/sandbox_inner.ps1` invokes `Malaz.exe --evaluate <bad> <good> --with-av --no-remediate` with `MALAZ_LAB_MODE=1` so parallel Defender and ClamAV scans do not race quarantine removal.
-   - `scripts/lab_guard.ps1 -ProxmoxGuest -ExpectDefenderRtpOff` empirically verifies that RTP is disabled and on-demand `MpCmdRun.exe -DisableRemediation` detects EICAR without deleting it.
+   - `scripts/lab_guard.ps1 -ProxmoxGuest -ExpectDefenderRtpOff` filters out Windows 11's built-in `Loopback Pseudo-Interface 1` (`InterfaceIndex 1`) `fec0::` DNS entries, sorts Defender platform folders numerically by `[version]`, and empirically verifies that RTP is disabled and on-demand `MpCmdRun.exe -DisableRemediation` detects EICAR without deleting it.
 
 ### Least-Privilege Proxmox VE 9 API Token (`privsep=1`)
 
@@ -129,3 +130,101 @@ python scripts/run_lab_proxmox.py   --staging-dir /var/lib/malaz-lab/staging_see
 
 - `scripts/run_lab_proxmox.py` terminates all unprivileged guest processes before pulling outputs via Proxmox VE 9 `agent/file-read?decode=0` (lossless base64, fail-closed `truncated` check, SHA-256 verification against `DONE.json.output_sha256`, double-read `DONE.json` equality) and guarantees `stop` + `clean-baseline` rollback + Run-ISO deletion in `finally`.
 - `scripts/lab_ai_export.py` converts `report.json` + `lab_meta.json` into a strictly free-text-free `ai_triage_dev.json` (`malaz.ai_triage_dev/1`, `dev` split only, including both `dev_misses` and `dev_false_positives`) so AI optimization loops never ingest attacker-controlled free text or `test`-split holdout samples.
+
+---
+
+## 5. Phase-2 Automated Fetch, Family Split, Blind Holdout Gate & Guarded AI Dispatch
+
+### Step 1: Zero-Unpack MalwareBazaar Fetch (`scripts/lab_fetch.py`)
+
+Fetch password-protected real-world samples from MalwareBazaar API v1 strictly as an explicit opt-in (`MALAZ_LAB_FETCH_CONFIRM=1`) under the dedicated `lab-fetch` Linux user (never from inside the repository tree):
+
+```bash
+MALAZ_LAB_FETCH_CONFIRM=1 python scripts/lab_fetch.py \
+  --out-dir /var/lib/malaz-lab/fetch_2026_12 \
+  --file-types pdf,exe,js,ps1,html \
+  --per-type 10 --max-total 50 \
+  --api-key-file /etc/malaz-lab/mb_api_key \
+  --proxy-url http://127.0.0.1:3128
+```
+
+- **Security Gates (Exit `2`):** Requires `MALAZ_LAB_FETCH_CONFIRM=1`, POSIX key-file permissions `0600`/`0400`, `--out-dir` outside the repository with zero symlinks/reparse points, fixed file-type allowlist (`ALLOWED_FILE_TYPES`), and strict `https://mb-api.abuse.ch/api/v1/` host allowlist.
+- **Network & Streaming Bounds (Exit `3`):** TLS verification enforced, HTTP redirects rejected (`allow_redirects=False` so `Auth-Key` is never forwarded), JSON API responses capped at 16 MiB, ZIP downloads streamed in 64-KiB chunks capped at 64 MiB with local magic check (`PK\x03\x04`; HTTP-200 JSON responses like `file_not_found` are skipped cleanly).
+- **Inner vs. Outer Hash Chain:** MalwareBazaar's `sha256_hash` identifies the **inner** sample payload (verified during zero-unpack streaming decryption by `scripts/lab_ingest.py`), not the outer encrypted ZIP container hash.
+- **Immediate Free-Text Drop:** Discards all attacker-controlled metadata (`file_name`, `tags`, `comment`, `vendor_intel`) and writes only validated `sha256_hash` + sanitized `signature` into `family_map.json` (idempotent merge) alongside free-text-free `fetch_summary.json`.
+
+### Step 2: Family-Grouped Holdout Split (`scripts/lab_ingest.py --split-by-family`)
+
+Pass `--split-by-family` during ingest so all malicious samples of a known family land atomically in either `dev` or `test`, measuring true generalization to unseen families (`benign` and `unknown`-family samples continue to split per sample SHA-256, and `--previous-manifest` pins existing assignments):
+
+```bash
+python scripts/lab_ingest.py \
+  --bad-zips /var/lib/malaz-lab/fetch_2026_12/zips \
+  --benign-dir /var/lib/malaz-lab/benign_frozen \
+  --family-map /var/lib/malaz-lab/fetch_2026_12/family_map.json \
+  --staging-dir /var/lib/malaz-lab/corpora/mb-2026-12-a \
+  --corpus-id mb-2026-12-a \
+  --split-by-family
+```
+
+### Step 3: Blind Holdout Promotion Gate (`scripts/lab_compare.py --blind-gate`)
+
+Run `--blind-gate --split test` exclusively as an admin / pre-merge promotion check (never exposed directly as an oracle to AI optimization loops):
+
+```bash
+python scripts/lab_compare.py \
+  --baseline /var/lib/malaz-lab/runs/baseline_v1 \
+  --current /var/lib/malaz-lab/runs/candidate_v2 \
+  --split test \
+  --blind-gate
+```
+
+- Emits strictly minimal JSON (`passed`, `split`, `engine_profile`, `recall_red_pp`, `fp_red_pp`, `delta_unchecked`, `delta_missing`, `delta_ingest_rejected`, `regression_codes`) with zero `by_family`, `by_type`, sample lists, or free-text reasons.
+- Closed `regression_codes`: `FP_RED_INCREASE`, `RECALL_RED_DROP`, `UNCHECKED_INCREASE`, `MISSING_INCREASE`, `INGEST_REJECTED_INCREASE`.
+- **Completeness Gate:** If `malicious_total == 0` or `benign_total == 0` (i.e. `recall_red_pp` or `fp_red_pp` is undefined) in the selected split, `--blind-gate` fails closed with Exit `2` (never silently emitting `passed: true`).
+- Exit codes: `0` pass, `1` regression detected, `2` invalid input/metadata/profile/corpus mismatch or incomplete split.
+
+### Step 4: Multi-UID Controller Isolation & SSH Forced-Command (`scripts/lab_ai_dispatch.py`)
+
+Separate privileges across four dedicated Linux users on the controller KVM VM with `table inet` (IPv4 + IPv6) UID-scoped `nftables` rules (`meta skuid`; block `lab-ai` from all egress including loopback proxy port `3128`) and OS-level directory isolation so `lab-ai` can **never** read `corpora_dir` (`test` holdout split) or `runs_dir` (`results.csv`, `report.json`, `eval.json`, `sandbox.log`):
+
+| Path | Mode & Ownership | Access Model |
+| :--- | :--- | :--- |
+| `/var/lib/malaz-lab/corpora` (`corpora_dir`) | `2750` `lab-fetch:malaz-lab-data` | Written only by `lab-fetch` (`umask 0027`, `lab_ingest.py` uses `shutil.copyfile`); read by `lab-runner` via `malaz-lab-data`; **inaccessible to `lab-ai`** |
+| `/var/lib/malaz-lab/runs` (`runs_dir`) | `0700` `lab-runner:lab-runner` | Strictly private to `lab-runner`; **inaccessible to `lab-ai` and `lab-fetch`** |
+| `/var/lib/malaz-lab/bundles` (`bundles_dir`) | `2750` `lab-ai:malaz-lab-data` | `lab-ai` stages and atomically renames bundles (`0o750` during `os.rename`, then `0o550` dir / `0o440` files); `lab-runner` reads via `malaz-lab-data` (`run_lab_proxmox.py` copies to writable `0o700`/`0o600` temp ISO staging) |
+| `/var/lib/malaz-lab/state` (`state_dir`) | `2770` `lab-ai:malaz-lab` | Setgid handoff directory for `lab-ai` quota ledger (`0600`), ephemeral `--triage-out` files, and `--result-json` files (wrappers run with `umask 0027` so `0640` files are group-readable by `lab-ai`, unlinked in `finally`) |
+| `/run/malaz-lab` | `/etc/tmpfiles.d/malaz-lab.conf` (`d /run/malaz-lab 0700 lab-runner lab-runner -`) | Persistent across reboots, strictly private to `lab-runner` for `fcntl.flock` VM lock files (inaccessible to `lab-ai`) |
+
+**Group memberships:** `malaz-lab` contains `lab-ai`, `lab-runner`, and `lab-fetch` (used exclusively for `state_dir` handoff and `/etc/malaz-lab` directory traversal; secret files are `0400` owner-only); `malaz-lab-data` contains `lab-fetch` and `lab-runner` only (**never `lab-ai`**).
+
+| Linux UID | Network Egress (`table inet nftables`) | Secrets Accessible (`0400`) | Responsibility |
+| :--- | :--- | :--- | :--- |
+| `lab-proxy` | DNS + `443/tcp` only (enforces strict HTTP/1.0+1.1 `CONNECT ^mb-api\.abuse\.ch:443$` allowlist; denies all other hosts) | **None** | Runs the local loopback allowlist CONNECT proxy (`127.0.0.1:3128`) |
+| `lab-fetch` | Loopback `127.0.0.1:3128` only (zero direct internet/LAN egress) | `/etc/malaz-lab/mb_api_key` (`0400`, `lab-fetch:root`) | Runs `/opt/malaz-lab/bin/fetch-and-ingest` (`scripts/lab_fetch.py` with `--per-type = ceil(limit / N)` + `scripts/lab_ingest.py --split-by-family` + authoritative daily quota ledger & corpus uniqueness check) |
+| `lab-runner` | Proxmox VE API port (`<pve-host>:8006` only; zero internet/DNS) | `/etc/malaz-lab/pve_token` (`0400`, `lab-runner:root`) | Runs `/opt/malaz-lab/bin/run-lab-proxmox` (`scripts/run_lab_proxmox.py` + `scripts/lab_ai_export.py` into private `runs_dir`, then copies only sanitized `ai_triage_dev.json` to `--triage-out`) |
+| `lab-ai` | **Zero internet / zero LAN / zero DNS / zero loopback `:3128` egress** | **None** | SSH Forced-Command entry point running `scripts/lab_ai_dispatch.py` (`/bin/sh` login shell required by OpenSSH Forced-Command with locked password; harden `sshd_config` with `AllowUsers`, `AcceptEnv none`, `MaxSessions 2`, `ClientAliveInterval 30`, `ClientAliveCountMax 3`) |
+
+Configure `~lab-ai/.ssh/authorized_keys` with strict key restrictions:
+
+```text
+restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command="/opt/malaz-lab/venv/bin/python -I -B /opt/malaz-lab/scripts/lab_ai_dispatch.py --config /etc/malaz-lab/ai_dispatch.json" ssh-ed25519 <AI_PUBKEY>
+```
+
+`/etc/malaz-lab/ai_dispatch.json` uses a closed config schema (unknown keys rejected) and intentionally omits `runs_dir` and `corpora_dir`:
+
+```json
+{
+  "bundles_dir": "/var/lib/malaz-lab/bundles",
+  "state_dir": "/var/lib/malaz-lab/state",
+  "runner_cmd": ["sudo", "-u", "lab-runner", "-n", "--", "/opt/malaz-lab/bin/run-lab-proxmox"],
+  "fetch_cmd": ["sudo", "-u", "lab-fetch", "-n", "--", "/opt/malaz-lab/bin/fetch-and-ingest"],
+  "command_timeout_s": 1800
+}
+```
+
+`scripts/lab_ai_dispatch.py` parses `SSH_ORIGINAL_COMMAND` with `shlex.split` (`shell=False`) and allows exactly three commands:
+
+1. `upload-bundle <40-hex-build-sha>`: Streams a ZIP/TAR archive (`<= 250 MiB`) from stdin, rejects symlinks/reparse points/traversal/PowerShell scripts/7-Zip/lab-control files across all path segments, verifies `sha256sums.txt` 1:1 including `Malaz.exe`, hardens inner files (`0o440`) and subdirectories (`0o550`) while keeping the staging root `0o750`, atomically renames to `<bundles_dir>/<build_sha>/`, and then sets `0o550` on the finalized directory.
+2. `run <frozen-corpus-id> <static_only|with_av> <40-hex-build-sha>`: Delegates via narrow `sudoers` to `lab-runner` with `--corpus-id`, `--run-id`, `--malaz-bundle-dir`, `--engine-profile`, `--build-sha`, and ephemeral `--triage-out` in `state_dir`, reads `--triage-out` via `O_NOFOLLOW` (`<= 16 MiB`, unlinked in `finally`), and returns only strictly validated free-text-free `ai_triage_dev.json` (`malaz.ai_triage_dev/1`, `dev` split only).
+3. `fetch <corpus-id> <file-types-csv> <limit>`: Enforces the fixed file-type allowlist (`<= 10` types), per-run cap (`<= 50`), and locked UTC daily quota (`<= 200`, conservative upfront burn with no-refund semantics; enforced authoritatively together with corpus uniqueness by `lab-fetch`), delegates via narrow `sudoers` to `lab-fetch` with `--corpus-id`, `--file-types`, `--limit`, and `--result-json` (`<= 1 MiB` cap, unlinked in `finally`), and returns only sanitized integer counts + valid `manifest_sha256` (`malaz.ai_fetch_result/1`, zero API-key or free-text exposure).
