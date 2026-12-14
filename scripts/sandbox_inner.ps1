@@ -537,7 +537,7 @@ try {
     $quotedEvalArgs = ($evalArgs | ForEach-Object {
         $a = [string]$_
         if ($a -eq '' -or $a -match '[\s"]') {
-            $escaped = ($a -replace '(\\*)\"', '$1$1\"') -replace '(\\+)$', '$1$1'
+            $escaped = ($a -replace '(\\*)\"', '$1$1\"') -replace '(\\+)\z', '$1$1'
             '"' + $escaped + '"'
         } else {
             $a
@@ -567,10 +567,10 @@ try {
         $errorDetail = "Malaz.exe --evaluate exited with code $evalRc"
         throw $errorDetail
     }
-    if (-not (Test-Path -LiteralPath $csvOut -PathType Leaf)) {
+    if ((-not (Test-Path -LiteralPath $csvOut -PathType Leaf)) -or ((Get-Item -LiteralPath $csvOut).Length -le 0)) {
         $status = 'eval_failed'
         $exitCode = 3
-        $errorDetail = "Malaz.exe exited 0 but did not produce results.csv"
+        $errorDetail = "Malaz.exe exited 0 but did not produce non-empty results.csv"
         throw $errorDetail
     }
 
