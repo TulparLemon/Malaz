@@ -350,7 +350,7 @@ public class Program {{
         if (!hasWithAv || !hasNoRem || labMode != "1") return 9;
         var enc = new UTF8Encoding(false);
         string csv = "Gruppe,Datei,Typ,Urteil,Score,Top-Findings,Ungeprueft,Datei_ID\\n"
-            + "bad,{mal_entry['name']},pdf,ROT,85,AV_DEFENDER,,{mal_entry['name']}\\n"
+            + "bad,{mal_entry['name']},pdf,ROT,85,PDF_JS,,{mal_entry['name']}\\n"
             + "good,{benign_entry['name']},txt,GR\\u00dcN,0,,,{benign_entry['name']}\\n";
         File.WriteAllText(csvPath, csv, enc);
         string b64 = "eyJzY2hlbWEiOiAibWFsYXouZXZhbHVhdGlvbi8xIiwgIm1vZGUiOiB7Indp"
@@ -1641,3 +1641,187 @@ def test_t4_copy_tree_writable_rejects_sevenz_dir_and_uses_nofollow_open(
     monkeypatch.setattr(run_lab_proxmox.os, "open", _eloop_open)
     with pytest.raises(run_lab_proxmox.PreflightError, match="rejected"):
         run_lab_proxmox._copy_tree_writable(src_file_dir, tmp_path / "dst2")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell GUI-subsystem test requires Windows")
+def test_t3_sandbox_inner_gui_subsystem_wait_quoting_and_missing_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PE GUI-subsystem stub proves WaitForExit, ExitCode, quoting, and fail-closed CSV check."""
+    staging, manifest_path, manifest_sha = _stage_minimal_corpus(tmp_path)
+    in_dir = staging / "input_ro"
+    manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mal_entry = next(e for e in manifest_obj["files"] if e["label"] == "malicious")
+    benign_entry = next(e for e in manifest_obj["files"] if e["label"] == "benign")
+
+    shutil.copyfile(LAB_GUARD, in_dir / "lab_guard.ps1")
+    run_id = "b" * 32
+    (in_dir / "sandbox_cfg.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "guest_mode": "proxmox",
+                "engine_profile": "static_only",
+                "no_remediate": False,
+                "run_id": run_id,
+                "manifest_sha256": manifest_sha,
+                "zip_password": "infected",
+                "auto_shutdown": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state_p = tmp_path / "guard_state.json"
+    state_p.write_text(
+        json.dumps(
+            {
+                "adapters": [],
+                "default_routes": [],
+                "dns_servers": [],
+                "dns_resolves": False,
+                "shared_folders": [],
+                "usb_storage": [],
+                "is_admin": False,
+                "defender_rtp_disabled": True,
+                "eicar_ondemand_ok": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    bundle_dir = tmp_path / "malaz bundle with spaces"
+    bundle_dir.mkdir()
+    mal_payload_hex = (b"%PDF-1.7\nmalicious_dummy\n%%EOF\n").hex()
+    sevenz_cs = f"""
+using System;
+using System.IO;
+public class Program {{
+    public static int Main(string[] args) {{
+        if (args.Length > 0 && args[0] == "l") {{
+            Console.WriteLine("Path = archive.zip");
+            Console.WriteLine("----------");
+            Console.WriteLine("Path = payload.pdf");
+            Console.WriteLine("Folder = -");
+            Console.WriteLine("Attributes = A");
+            return 0;
+        }}
+        if (args.Length > 0 && args[0] == "e") {{
+            string outDir = "";
+            foreach (var a in args) {{
+                if (a.StartsWith("-o")) outDir = a.Substring(2);
+            }}
+            Directory.CreateDirectory(outDir);
+            string hex = "{mal_payload_hex}";
+            byte[] raw = new byte[hex.Length / 2];
+            for (int i = 0; i < raw.Length; i++)
+                raw[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+            File.WriteAllBytes(Path.Combine(outDir, "payload.pdf"), raw);
+            return 0;
+        }}
+        return 1;
+    }}
+}}
+"""
+    gui_malaz_cs = f"""
+using System;
+using System.IO;
+using System.Text;
+using System.Threading;
+public class Program {{
+    public static int Main(string[] args) {{
+        string csvPath = "";
+        string jsonPath = "";
+        for (int i = 0; i < args.Length; i++) {{
+            if (args[i] == "--csv" && i + 1 < args.Length) csvPath = args[i + 1];
+            if (args[i] == "--json" && i + 1 < args.Length) jsonPath = args[i + 1];
+        }}
+        string mode = Environment.GetEnvironmentVariable("MALAZ_TEST_GUI_MODE") ?? "ok";
+        Thread.Sleep(400);
+        if (mode == "nonzero") return 7;
+        if (mode == "missing_csv") return 0;
+        if (mode == "empty_csv") {{
+            File.WriteAllBytes(csvPath, new byte[0]);
+            return 0;
+        }}
+        var enc = new UTF8Encoding(false);
+        string csv = "Gruppe,Datei,Typ,Urteil,Score,Top-Findings,Ungeprueft,Datei_ID\\n"
+            + "bad,{mal_entry['name']},pdf,ROT,85,PDF_JS,,{mal_entry['name']}\\n"
+            + "good,{benign_entry['name']},txt,GR\\u00dcN,0,,,{benign_entry['name']}\\n";
+        File.WriteAllText(csvPath, csv, enc);
+        string jb64 = "eyJzY2hlbWEiOiJtYWxhei5ldmFsdWF0aW9uLzEiLCJtb2RlIjp7ImF2X2Vu"
+            + "Z2luZXMiOiJkaXNhYmxlZCJ9fQ==";
+        File.WriteAllBytes(jsonPath, Convert.FromBase64String(jb64));
+        return 0;
+    }}
+}}
+"""
+    helper = tmp_path / "compile_gui_stubs.ps1"
+    helper.write_text(
+        f"""
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+{gui_malaz_cs}
+'@ -OutputAssembly '{bundle_dir / "Malaz.exe"}' -OutputType WindowsApplication
+Add-Type -TypeDefinition @'
+{sevenz_cs}
+'@ -OutputAssembly '{bundle_dir / "7za.exe"}' -OutputType ConsoleApplication
+""",
+        encoding="utf-8",
+    )
+    comp = _run_ps(helper, [])
+    helper.unlink(missing_ok=True)
+    assert comp.returncode == 0, f"GUI stub compile failed: {comp.stderr}"
+
+    def _run_case(mode: str, tag: str) -> tuple[subprocess.CompletedProcess[str], Path]:
+        monkeypatch.setenv("MALAZ_TEST_GUI_MODE", mode)
+        out_dir = tmp_path / f"out {tag} with spaces"
+        work_dir = tmp_path / f"work {tag} with spaces"
+        out_dir.mkdir()
+        work_dir.mkdir()
+        res = _run_ps(
+            SANDBOX_INNER,
+            [
+                "-InDir",
+                str(in_dir),
+                "-MalazDir",
+                str(bundle_dir),
+                "-OutDir",
+                str(out_dir),
+                "-WorkDir",
+                str(work_dir),
+                "-TmpDir",
+                str(tmp_path / f"tmp {tag}"),
+                "-GuardStatePath",
+                str(state_p),
+            ],
+        )
+        return res, out_dir
+
+    # 1. GUI-subsystem EXE sleeps 400ms then writes results.csv to spaced OutDir -> must wait & succeed
+    res_ok, out_ok = _run_case("ok", "ok")
+    assert res_ok.returncode == 0, res_ok.stderr + res_ok.stdout
+    done_ok = json.loads((out_ok / "DONE.json").read_text(encoding="utf-8"))
+    assert done_ok["status"] == "ok"
+    csv_bytes = (out_ok / "results.csv").read_bytes()
+    assert done_ok["output_sha256"]["results.csv"] == hashlib.sha256(csv_bytes).hexdigest()
+
+    # 2. GUI-subsystem EXE returns exit code 7 -> must propagate into eval_failed / exit 3
+    res_nz, out_nz = _run_case("nonzero", "nz")
+    assert res_nz.returncode == 3
+    done_nz = json.loads((out_nz / "DONE.json").read_text(encoding="utf-8"))
+    assert done_nz["status"] == "eval_failed"
+    assert "code 7" in str(done_nz.get("error") or "")
+
+    # 3. GUI-subsystem EXE exits 0 without writing results.csv -> fail closed eval_failed / exit 3
+    res_miss, out_miss = _run_case("missing_csv", "miss")
+    assert res_miss.returncode == 3
+    done_miss = json.loads((out_miss / "DONE.json").read_text(encoding="utf-8"))
+    assert done_miss["status"] == "eval_failed"
+    assert "results.csv" in str(done_miss.get("error") or "")
+
+    # 4. GUI-subsystem EXE writes 0-byte results.csv -> fail closed eval_failed / exit 3
+    res_empty, out_empty = _run_case("empty_csv", "empty")
+    assert res_empty.returncode == 3
+    done_empty = json.loads((out_empty / "DONE.json").read_text(encoding="utf-8"))
+    assert done_empty["status"] == "eval_failed"
