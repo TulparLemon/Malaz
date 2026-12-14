@@ -129,3 +129,76 @@ python scripts/run_lab_proxmox.py   --staging-dir /var/lib/malaz-lab/staging_see
 
 - `scripts/run_lab_proxmox.py` terminates all unprivileged guest processes before pulling outputs via Proxmox VE 9 `agent/file-read?decode=0` (lossless base64, fail-closed `truncated` check, SHA-256 verification against `DONE.json.output_sha256`, double-read `DONE.json` equality) and guarantees `stop` + `clean-baseline` rollback + Run-ISO deletion in `finally`.
 - `scripts/lab_ai_export.py` converts `report.json` + `lab_meta.json` into a strictly free-text-free `ai_triage_dev.json` (`malaz.ai_triage_dev/1`, `dev` split only, including both `dev_misses` and `dev_false_positives`) so AI optimization loops never ingest attacker-controlled free text or `test`-split holdout samples.
+---
+
+## 5. Phase-2 Automated Fetch, Family Split, Blind Holdout Gate & Guarded AI Dispatch
+
+### Step 1: Zero-Unpack MalwareBazaar Fetch (`scripts/lab_fetch.py`)
+
+Fetch password-protected real-world samples from MalwareBazaar API v1 strictly as an explicit opt-in (`MALAZ_LAB_FETCH_CONFIRM=1`) under the dedicated `lab-fetch` Linux user (never from inside the repository tree):
+
+```bash
+MALAZ_LAB_FETCH_CONFIRM=1 python scripts/lab_fetch.py \
+  --out-dir /var/lib/malaz-lab/fetch_2026_12 \
+  --file-types pdf,exe,js,ps1,html \
+  --per-type 10 --max-total 50 \
+  --api-key-file /etc/malaz-lab/mb_api_key \
+  --proxy-url http://127.0.0.1:3128
+```
+
+- **Security Gates (Exit `2`):** Requires `MALAZ_LAB_FETCH_CONFIRM=1`, POSIX key-file permissions `0600`/`0400`, `--out-dir` outside the repository with zero symlinks/reparse points, fixed file-type allowlist (`ALLOWED_FILE_TYPES`), and strict `https://mb-api.abuse.ch/api/v1/` host allowlist.
+- **Network & Streaming Bounds (Exit `3`):** TLS verification enforced, HTTP redirects rejected (`allow_redirects=False` so `Auth-Key` is never forwarded), JSON API responses capped at 16 MiB, ZIP downloads streamed in 64-KiB chunks capped at 64 MiB with local magic check (`PK\x03\x04`; HTTP-200 JSON responses like `file_not_found` are skipped cleanly).
+- **Inner vs. Outer Hash Chain:** MalwareBazaar's `sha256_hash` identifies the **inner** sample payload (verified during zero-unpack streaming decryption by `scripts/lab_ingest.py`), not the outer encrypted ZIP container hash.
+- **Immediate Free-Text Drop:** Discards all attacker-controlled metadata (`file_name`, `tags`, `comment`, `vendor_intel`) and writes only validated `sha256_hash` + sanitized `signature` into `family_map.json` (idempotent merge) alongside free-text-free `fetch_summary.json`.
+
+### Step 2: Family-Grouped Holdout Split (`scripts/lab_ingest.py --split-by-family`)
+
+Pass `--split-by-family` during ingest so all malicious samples of a known family land atomically in either `dev` or `test`, measuring true generalization to unseen families (`benign` and `unknown`-family samples continue to split per sample SHA-256, and `--previous-manifest` pins existing assignments):
+
+```bash
+python scripts/lab_ingest.py \
+  --bad-zips /var/lib/malaz-lab/fetch_2026_12/zips \
+  --benign-dir /var/lib/malaz-lab/benign_frozen \
+  --family-map /var/lib/malaz-lab/fetch_2026_12/family_map.json \
+  --staging-dir /var/lib/malaz-lab/corpora/mb-2026-12-a \
+  --corpus-id mb-2026-12-a \
+  --split-by-family
+```
+
+### Step 3: Blind Holdout Promotion Gate (`scripts/lab_compare.py --blind-gate`)
+
+Run `--blind-gate --split test` exclusively as an admin / pre-merge promotion check (never exposed directly as an oracle to AI optimization loops):
+
+```bash
+python scripts/lab_compare.py \
+  --baseline /var/lib/malaz-lab/runs/baseline_v1 \
+  --current /var/lib/malaz-lab/runs/candidate_v2 \
+  --split test \
+  --blind-gate
+```
+
+- Emits strictly minimal JSON (`passed`, `split`, `engine_profile`, `recall_red_pp`, `fp_red_pp`, `delta_unchecked`, `delta_missing`, `delta_ingest_rejected`, `regression_codes`) with zero `by_family`, `by_type`, sample lists, or free-text reasons.
+- Closed `regression_codes`: `FP_RED_INCREASE`, `RECALL_RED_DROP`, `UNCHECKED_INCREASE`, `MISSING_INCREASE`, `INGEST_REJECTED_INCREASE`.
+- Exit codes: `0` pass, `1` regression detected, `2` invalid input/metadata/profile/corpus mismatch.
+
+### Step 4: Three-UID Controller Isolation & SSH Forced-Command (`scripts/lab_ai_dispatch.py`)
+
+Separate privileges across three dedicated Linux users on the controller KVM VM with UID-scoped `nftables` rules (`meta skuid`):
+
+| Linux UID | Network Egress (`nftables`) | Secrets Accessible | Responsibility |
+| :--- | :--- | :--- | :--- |
+| `lab-fetch` | Loopback allowlist CONNECT proxy + allowlist DNS (`mb-api.abuse.ch:443` only) | `/etc/malaz-lab/mb_api_key` (`0600`) | Runs `scripts/lab_fetch.py` + `scripts/lab_ingest.py --split-by-family` into immutable frozen corpus snapshots |
+| `lab-runner` | Proxmox VE API port (`<pve-host>:8006` only; zero internet/DNS) | `/etc/malaz-lab/pve_token` (`0600`) | Runs `scripts/run_lab_proxmox.py` + `scripts/lab_ai_export.py` |
+| `lab-ai` | **Zero internet / zero LAN / zero DNS egress** | **None** | SSH Forced-Command entry point running `scripts/lab_ai_dispatch.py` |
+
+Configure `~lab-ai/.ssh/authorized_keys` with strict key restrictions:
+
+```text
+restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command="/opt/malaz-lab/venv/bin/python /opt/malaz-lab/scripts/lab_ai_dispatch.py --config /etc/malaz-lab/ai_dispatch.json" ssh-ed25519 <AI_PUBKEY>
+```
+
+`scripts/lab_ai_dispatch.py` parses `SSH_ORIGINAL_COMMAND` with `shlex.split` (`shell=False`) and allows exactly three commands:
+
+1. `upload-bundle <40-hex-build-sha>`: Streams a ZIP/TAR archive (`<= 250 MiB`) from stdin, rejects symlinks/reparse points/traversal/PowerShell scripts/7-Zip/lab-control files, verifies `sha256sums.txt` 1:1 including `Malaz.exe`, and commits immutably under `<bundles_dir>/<build_sha>/`.
+2. `run <frozen-corpus-id> <static_only|with_av> <40-hex-build-sha>`: Delegates via narrow `sudoers` to `lab-runner` and returns only validated free-text-free `ai_triage_dev.json` (`malaz.ai_triage_dev/1`, `dev` split only).
+3. `fetch <corpus-id> <file-types-csv> <limit>`: Enforces the fixed file-type allowlist, immutable target `<corpus-id>`, per-run cap (`<= 50`), and locked UTC daily quota (`<= 200`), then delegates via narrow `sudoers` to `lab-fetch` and returns only sanitized integer counts + verified `manifest_sha256` (`malaz.ai_fetch_result/1`, zero API-key or free-text exposure).

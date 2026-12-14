@@ -37,6 +37,16 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _SAFE_ENGINES_RE = re.compile(r"^[A-Za-z0-9_.,-]{1,64}$")
 
+REGRESSION_CODES: frozenset[str] = frozenset(
+    {
+        "FP_RED_INCREASE",
+        "RECALL_RED_DROP",
+        "UNCHECKED_INCREASE",
+        "MISSING_INCREASE",
+        "INGEST_REJECTED_INCREASE",
+    }
+)
+
 
 class CompareInputError(ValueError):
     """Fail-closed input/schema violation (maps to Exit 2)."""
@@ -346,18 +356,24 @@ def compare_runs(
     )
 
     reasons: list[str] = []
+    codes: list[str] = []
     if raw_fp_pp is not None and raw_fp_pp > 1e-12:
         reasons.append(f"fp_red_pp={raw_fp_pp:+.4f} pp (> 0)")
+        codes.append("FP_RED_INCREASE")
     if raw_recall_pp is not None and raw_recall_pp < -(max_recall_drop + 1e-12):
         reasons.append(
             f"recall_red_pp={raw_recall_pp:+.4f} pp (< -{max_recall_drop:.2f} pp)"
         )
+        codes.append("RECALL_RED_DROP")
     if delta_unchecked > 0:
         reasons.append(f"delta_unchecked={delta_unchecked:+d} (> 0)")
+        codes.append("UNCHECKED_INCREASE")
     if delta_missing > 0:
         reasons.append(f"delta_missing={delta_missing:+d} (> 0)")
+        codes.append("MISSING_INCREASE")
     if delta_ingest_rejected > 0:
         reasons.append(f"delta_ingest_rejected={delta_ingest_rejected:+d} (> 0)")
+        codes.append("INGEST_REJECTED_INCREASE")
 
     return {
         "schema_version": 1,
@@ -378,6 +394,24 @@ def compare_runs(
         "by_family": _compare_buckets(base_files, curr_files, "family"),
         "regressed": bool(reasons),
         "regression_reasons": reasons,
+        "regression_codes": codes,
+    }
+
+
+def build_blind_gate_payload(comp: dict[str, Any]) -> dict[str, Any]:
+    """Build strictly minimal blind-gate JSON (zero buckets, sample lists, or free text)."""
+    delta = comp["delta"]
+    codes = [c for c in comp.get("regression_codes", []) if c in REGRESSION_CODES]
+    return {
+        "passed": not bool(comp["regressed"]),
+        "split": str(comp["split"]),
+        "engine_profile": str(comp["engine_profile"]),
+        "recall_red_pp": delta["recall_red_pp"],
+        "fp_red_pp": delta["fp_red_pp"],
+        "delta_unchecked": int(delta["delta_unchecked"]),
+        "delta_missing": int(delta["delta_missing"]),
+        "delta_ingest_rejected": int(delta["delta_ingest_rejected"]),
+        "regression_codes": codes,
     }
 
 
@@ -393,11 +427,22 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--fail-on-regression", action="store_true")
     ap.add_argument("--allow-corpus-change", action="store_true")
     ap.add_argument("--allow-dryrun", action="store_true")
+    ap.add_argument(
+        "--blind-gate",
+        action="store_true",
+        help="Emit minimal holdout-safe JSON verdict (no by_family/by_type/sample lists)",
+    )
     return ap.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    if args.blind_gate and (args.md_out is not None or args.public_out is not None):
+        print(
+            "FEHLER: --blind-gate darf nicht mit --markdown oder --public-summary kombiniert werden.",
+            file=sys.stderr,
+        )
+        return 2
     try:
         comp = compare_runs(
             args.baseline,
@@ -411,6 +456,16 @@ def main(argv: list[str] | None = None) -> int:
     except CompareInputError as exc:
         print(f"FEHLER: {exc}", file=sys.stderr)
         return 2
+
+    if args.blind_gate:
+        blind_payload = build_blind_gate_payload(comp)
+        rendered_blind = json.dumps(blind_payload, ensure_ascii=True, indent=2) + "\n"
+        if args.json_out is not None:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(rendered_blind, encoding="utf-8")
+        else:
+            print(rendered_blind, end="")
+        return 0 if blind_payload["passed"] else 1
 
     if args.public_out is not None:
         try:

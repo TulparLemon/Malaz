@@ -677,3 +677,98 @@ def test_ingest_corrupt_deflate_stream_is_rejected_atomically(tmp_path):
     assert summary["accepted_benign"] == 1
     assert summary["rejected"]["corrupt"] == 1
     assert list((staging / "input_ro/bad_zips").glob("*.zip")) == []
+
+
+def test_ingest_split_by_family_groups_known_families_only_and_preserves_prev(tmp_path):
+    """Spec 018 PR 2: --split-by-family keeps known malicious families atomic across splits."""
+    bad = tmp_path / "bad_zips"
+    ben = tmp_path / "benign"
+    bad.mkdir()
+    ben.mkdir()
+
+    family_map: dict[str, str] = {}
+    # 6 distinct samples each for two known families + 8 unknown-family samples
+    for fam in ("AgentTesla", "QakBot"):
+        for i in range(6):
+            payload = f"%PDF-1.7\n{fam}_{i}\n%%EOF\n".encode()
+            sha = hashlib.sha256(payload).hexdigest()
+            family_map[sha] = fam
+            _make_aes_zip(bad / f"{fam}_{i}.zip", [(f"s_{i}.pdf", payload)])
+
+    for i in range(8):
+        payload = f"%PDF-1.7\nunknown_sample_{i}\n%%EOF\n".encode()
+        _make_aes_zip(bad / f"unk_{i}.zip", [(f"u_{i}.pdf", payload)])
+
+    for i in range(12):
+        (ben / f"ben_{i}.txt").write_text(f"benign doc {i}\n", encoding="utf-8")
+
+    fmap_path = tmp_path / "family_map.json"
+    fmap_path.write_text(json.dumps(family_map), encoding="utf-8")
+
+    staging = tmp_path / "staging_fam"
+    rc = lab_ingest.main(
+        [
+            "--bad-zips",
+            str(bad),
+            "--benign-dir",
+            str(ben),
+            "--family-map",
+            str(fmap_path),
+            "--staging-dir",
+            str(staging),
+            "--corpus-id",
+            "fam-split-v1",
+            "--test-ratio",
+            "0.5",
+            "--split-by-family",
+        ]
+    )
+    assert rc == 0
+
+    summary = json.loads((staging / "input_ro" / "ingest_summary.json").read_text(encoding="utf-8"))
+    assert summary["split_by_family"] is True
+
+    m1 = load_manifest(staging / "input_ro" / "manifest.json")
+    for fam in ("AgentTesla", "QakBot"):
+        fam_splits = {e.split for e in m1.entries if e.family == fam}
+        assert len(fam_splits) == 1, f"family {fam} leaked across splits: {fam_splits}"
+
+    # Benign and unknown-family samples must NOT be forced into one single split
+    ben_splits = {e.split for e in m1.entries if e.label == "benign"}
+    unk_splits = {e.split for e in m1.entries if e.label == "malicious" and e.family == "unknown"}
+    assert ben_splits == {"dev", "test"}
+    assert unk_splits == {"dev", "test"}
+
+    # Incremental expansion with --previous-manifest + --split-by-family:
+    # A new AgentTesla sample MUST inherit AgentTesla's existing split even with flipped test-ratio!
+    agent_prev_split = next(e.split for e in m1.entries if e.family == "AgentTesla")
+    new_payload = b"%PDF-1.7\nAgentTesla_brand_new_sample\n%%EOF\n"
+    new_sha = hashlib.sha256(new_payload).hexdigest()
+    family_map[new_sha] = "AgentTesla"
+    fmap_path.write_text(json.dumps(family_map), encoding="utf-8")
+    _make_aes_zip(bad / "AgentTesla_new.zip", [("new.pdf", new_payload)])
+
+    staging2 = tmp_path / "staging_fam_v2"
+    rc2 = lab_ingest.main(
+        [
+            "--bad-zips",
+            str(bad),
+            "--benign-dir",
+            str(ben),
+            "--family-map",
+            str(fmap_path),
+            "--previous-manifest",
+            str(staging / "input_ro" / "manifest.json"),
+            "--staging-dir",
+            str(staging2),
+            "--corpus-id",
+            "fam-split-v2",
+            "--test-ratio",
+            "0.0" if agent_prev_split == "test" else "1.0",
+            "--split-by-family",
+        ]
+    )
+    assert rc2 == 0
+    m2 = load_manifest(staging2 / "input_ro" / "manifest.json")
+    new_entry = next(e for e in m2.entries if e.sha256 == new_sha)
+    assert new_entry.split == agent_prev_split

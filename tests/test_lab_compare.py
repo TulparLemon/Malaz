@@ -466,3 +466,112 @@ def test_compare_unrounded_regression_catches_sub_001_pp_drift(tmp_path):
     comp = lab_compare.compare_runs(base_dir, curr_dir, split="test")
     assert comp["regressed"] is True
     assert any("fp_red_pp=" in r for r in comp["regression_reasons"])
+
+
+def test_compare_blind_gate_pass_and_regression_codes(tmp_path, capsys):
+    """T7: --blind-gate strips buckets/sample lists and emits closed regression_codes."""
+    msha = "1" * 64
+    base_files = [
+        _row("m1.pdf", "malicious", "detected", "RED", split="test", ftype="pdf", family="Emotet"),
+        _row("m2.exe", "malicious", "detected", "RED", split="test", ftype="pe", family="QakBot"),
+        _row("b1.pdf", "benign", "clean", "GREEN", split="test", ftype="pdf", family="benign"),
+        _row("b2.pdf", "benign", "clean", "GREEN", split="test", ftype="pdf", family="benign"),
+    ]
+    curr_ok_files = list(base_files)
+    curr_reg_files = [
+        _row("m1.pdf", "malicious", "miss", "GREEN", split="test", ftype="pdf", family="Emotet"),
+        _row("m2.exe", "malicious", "missing", None, split="test", ftype="pe", family="QakBot"),
+        _row("b1.pdf", "benign", "flagged", "RED", split="test", ftype="pdf", family="benign"),
+        _row("b2.pdf", "benign", "unchecked", "GREEN", split="test", ftype="pdf", family="benign"),
+    ]
+    base_dir = _write_run(tmp_path / "bg_base", base_files, manifest_sha256=msha, ingest_rejected=0)
+    curr_ok = _write_run(tmp_path / "bg_ok", curr_ok_files, manifest_sha256=msha, ingest_rejected=0)
+    curr_reg = _write_run(tmp_path / "bg_reg", curr_reg_files, manifest_sha256=msha, ingest_rejected=2)
+
+    expected_keys = {
+        "passed",
+        "split",
+        "engine_profile",
+        "recall_red_pp",
+        "fp_red_pp",
+        "delta_unchecked",
+        "delta_missing",
+        "delta_ingest_rejected",
+        "regression_codes",
+    }
+
+    # Passing blind gate -> Exit 0, strictly minimal JSON on stdout
+    rc_ok = lab_compare.main(
+        ["--baseline", str(base_dir), "--current", str(curr_ok), "--split", "test", "--blind-gate"]
+    )
+    assert rc_ok == 0
+    raw_ok = capsys.readouterr().out
+    for leaked in ("Emotet", "QakBot", "m1.pdf", "by_family", "by_type", "regression_reasons"):
+        assert leaked not in raw_ok
+    doc_ok = json.loads(raw_ok)
+    assert set(doc_ok.keys()) == expected_keys
+    assert doc_ok["passed"] is True
+    assert doc_ok["regression_codes"] == []
+
+    # Regressed blind gate -> Exit 1 even without --fail-on-regression, all 5 closed codes present
+    out_json = tmp_path / "blind_reg.json"
+    rc_reg = lab_compare.main(
+        [
+            "--baseline",
+            str(base_dir),
+            "--current",
+            str(curr_reg),
+            "--split",
+            "test",
+            "--blind-gate",
+            "--json",
+            str(out_json),
+        ]
+    )
+    assert rc_reg == 1
+    raw_reg = out_json.read_text(encoding="utf-8")
+    for leaked in ("Emotet", "QakBot", "m1.pdf", "by_family", "by_type", "regression_reasons"):
+        assert leaked not in raw_reg
+    doc_reg = json.loads(raw_reg)
+    assert set(doc_reg.keys()) == expected_keys
+    assert doc_reg["passed"] is False
+    assert set(doc_reg["regression_codes"]) == lab_compare.REGRESSION_CODES
+
+    # Combining --blind-gate with --markdown or --public-summary -> Fail-Closed Exit 2
+    assert (
+        lab_compare.main(
+            [
+                "--baseline",
+                str(base_dir),
+                "--current",
+                str(curr_ok),
+                "--blind-gate",
+                "--markdown",
+                str(tmp_path / "x.md"),
+            ]
+        )
+        == 2
+    )
+    assert (
+        lab_compare.main(
+            [
+                "--baseline",
+                str(base_dir),
+                "--current",
+                str(curr_ok),
+                "--blind-gate",
+                "--public-summary",
+                str(tmp_path / "p.md"),
+            ]
+        )
+        == 2
+    )
+
+    # Dryrun input without --allow-dryrun -> Exit 2
+    dry_dir = _write_run(tmp_path / "bg_dry", base_files, manifest_sha256=msha, dryrun=True)
+    assert (
+        lab_compare.main(
+            ["--baseline", str(base_dir), "--current", str(dry_dir), "--blind-gate"]
+        )
+        == 2
+    )
