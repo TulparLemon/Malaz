@@ -21,8 +21,10 @@ import contextlib
 import html
 import re
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 from ..core import magic, qr_scan
+from ..core.eml_parser import classify_url
 from ..core.js_deobf import deobfuscate_js_detailed, merge_js_array_joins
 from ..core.risky_types import RISKY_SUFFIXES
 from ..core.script_deobf import DeobfBudget
@@ -152,11 +154,81 @@ _ATOB_B64_RE = re.compile(
     re.IGNORECASE,
 )
 _GENERIC_B64_RE = re.compile(r"[A-Za-z0-9+/][A-Za-z0-9+/=\r\n]{127,}")
+_MAX_DEOBF_SNIPPET_PAIRS = 16
+_MAX_DEOBF_SNIPPET_TOTAL_CHARS = 256 * 1024
+_MAX_REPARSE_SNIPPETS = 4
+_MAX_REPARSE_SNIPPET_CHARS = 65_536
+_VISIBLE_TEXT_CAP = 1024
+_REDIRECT_STUB_TEXT_MAX = 200
+
 _JS_EXFIL_RE = re.compile(
     r"""(?:\bfetch|\bsendBeacon)\s*\(\s*['"`](?:https?:)?//|"""
-    r"""\.\s*open\s*\(\s*['"`][A-Za-z]{3,10}['"`]\s*,\s*['"`](?:https?:)?//""",
+    r"""\.\s*open\s*\(\s*['"`][A-Za-z]{3,10}['"`]\s*,\s*['"`](?:https?:)?//|"""
+    r"""(?:\$\s*\.\s*(?:ajax|post)|\baxios\s*\.\s*post)\s*\([^()\r\n]{0,120}(?:https?:)?//|"""
+    r"""api\.telegram\.org/bot""",
     re.IGNORECASE,
 )
+_JS_HTTP_SEND_RE = re.compile(
+    r"(?:\bfetch|\bsendBeacon|\$\s*\.\s*(?:ajax|post)|\baxios\s*\.\s*post)\s*\(|"
+    r"\bXMLHttpRequest\b",
+    re.IGNORECASE,
+)
+_JS_EXT_URL_LIT_RE = re.compile(
+    r"""['"`]https?://(?!localhost(?:[:/?#'"`])|127\.0\.0\.1(?:[:/?#'"`])|\[::1\](?:[:/?#'"`]))[^'"`\r\n]{4,240}['"`]""",
+    re.IGNORECASE,
+)
+_JS_EXT_REDIRECT_RE = re.compile(
+    r"(?<![A-Za-z0-9_$.])"
+    r"(?:(?:window|document|top|self|parent)\s*\.\s*)?"
+    r"location(?:\s*\.\s*(?:href|replace|assign))?"
+    r"\s*(?:=|\()\s*"
+    r"""['"`]https?://(?!localhost(?:[:/?#'"`])|127\.0\.0\.1(?:[:/?#'"`])|\[::1\](?:[:/?#'"`]))[^'"`\r\n]{4,240}['"`]""",
+    re.IGNORECASE,
+)
+_OBF_SINK_RE = re.compile(
+    r"(?<![A-Za-z0-9_$.])"
+    r"(?:eval|new\s+Function|document\s*\.\s*write(?:ln)?|"
+    r"(?:(?:window|document|top|self|parent)\s*\.\s*)?"
+    r"location(?:\s*\.\s*(?:replace|assign|href))?)"
+    r"\s*(?:\(|=)\s*(?:window\s*\.\s*)?"
+    r"""(?:(?:atob|unescape|decodeURIComponent|decodeURI)\s*\(\s*['"`]|"""
+    r"String\s*\.\s*fromCharCode\s*\(\s*\d)",
+    re.IGNORECASE,
+)
+_DEOBF_HIDDEN_SIGNALS = (
+    "<form",
+    "<input",
+    "<script",
+    "<iframe",
+    "<object",
+    "activexobject",
+    "wscript.shell",
+    "powershell",
+    "cmd.exe",
+    "eval(",
+    "document.write",
+    "https://",
+    "http://",
+)
+_DEOBF_HTML_REPARSE_MARKERS = (
+    "<form",
+    "<input",
+    "<iframe",
+    "<script",
+    "<meta",
+    "<object",
+    "<hta:application",
+)
+_HTA_ACTIVE_TEXT_TOKENS = ("activexobject", "createobject", "wscript")
+_LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _is_local_http_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _LOCAL_HOSTNAMES
 _SVG_JS_REDIRECT_RE = re.compile(
     r"(?:\b(?:window|document|top|self|parent)\s*\.\s*location\b|"
     r"\blocation\s*\.\s*(?:href|replace|assign)\b|"
@@ -244,6 +316,8 @@ class _WebTagCollector(HTMLParser):
         self.xml_mode = xml_mode
         self._js_budget = js_budget if js_budget is not None else DeobfBudget()
         self.deobf_js_chunks: list[str] = []
+        self.deobf_script_pairs: list[tuple[str, str]] = []
+        self._deobf_pair_chars = 0
         self.tag_count = 0
         self.tag_limit_exceeded = False
         self.parse_limit_reason = ""
@@ -267,7 +341,14 @@ class _WebTagCollector(HTMLParser):
         self.js_uris: list[str] = []
         self.svg_data_html_uris: list[str] = []
         self.has_js_exfil = False
+        self.has_js_chunk_exfil_with_url = False
+        self.has_js_external_redirect = False
+        self.has_obf_sink = False
         self.has_svg_js_redirect = False
+        self.has_hta_application = False
+        self.has_iframe_or_object = False
+        self.template_depth = 0
+        self.visible_text_len = 0
 
         self.foreign_active_hits: list[str] = []
 
@@ -278,6 +359,7 @@ class _WebTagCollector(HTMLParser):
 
         self.has_meta_refresh = False
         self.suspicious_meta_refresh_targets: list[str] = []
+        self.external_meta_refresh_urls: list[str] = []
         self.has_any_dl = False
         self.has_risky_dl = False
         self.has_non_benign_dl = False
@@ -336,9 +418,40 @@ class _WebTagCollector(HTMLParser):
             self._pop_ns_top()
         self.foreign_script_depth = 0
 
+    def _add_visible_text(self, chunk: str) -> None:
+        """Count non-whitespace visible characters outside script/rawtext/template."""
+        if (
+            self.visible_text_len >= _VISIBLE_TEXT_CAP
+            or not chunk
+            or self.script_depth > 0
+            or self.foreign_script_depth > 0
+            or self.rawtext_tag is not None
+            or self.template_depth > 0
+        ):
+            return
+        rem = _VISIBLE_TEXT_CAP - self.visible_text_len
+        added = 0
+        for ch in chunk:
+            if not ch.isspace():
+                added += 1
+                if added >= rem:
+                    break
+        self.visible_text_len += added
+
+    @staticmethod
+    def _strip_js_line_comments(code: str) -> str:
+        """Drop full-line // comments so commented-out URLs do not trigger redirects."""
+        if "//" not in code:
+            return code
+        return "\n".join(
+            line for line in code.splitlines() if not line.lstrip().startswith("//")
+        )
+
     def _inspect_js_chunk(self, chunk: str) -> None:
         if not chunk:
             return
+        if not self.has_obf_sink and _OBF_SINK_RE.search(chunk):
+            self.has_obf_sink = True
         if (
             self._js_budget.used_input_chars >= self._js_budget.max_input_chars
             or self._js_budget.used_extra_chars >= self._js_budget.max_total_chars
@@ -358,11 +471,32 @@ class _WebTagCollector(HTMLParser):
                 )
         pre = _CONCAT_RE.sub("", res.text)
         if res.changed:
-            self.deobf_js_chunks.append(pre)
+            if (
+                len(self.deobf_script_pairs) >= _MAX_DEOBF_SNIPPET_PAIRS
+                or self._deobf_pair_chars + len(pre) > _MAX_DEOBF_SNIPPET_TOTAL_CHARS
+            ):
+                self.tag_limit_exceeded = True
+                if not self.parse_limit_reason:
+                    self.parse_limit_reason = "Deobf-Snippet-Limit erreicht"
+            else:
+                self.deobf_js_chunks.append(pre)
+                self.deobf_script_pairs.append((chunk, pre))
+                self._deobf_pair_chars += len(pre)
+        if not self.has_obf_sink and _OBF_SINK_RE.search(pre):
+            self.has_obf_sink = True
         if not self.has_js_exfil and _JS_EXFIL_RE.search(pre):
             self.has_js_exfil = True
         if not self.has_svg_js_redirect and _SVG_JS_REDIRECT_RE.search(pre):
             self.has_svg_js_redirect = True
+        active_code = self._strip_js_line_comments(pre)
+        if not self.has_js_external_redirect and _JS_EXT_REDIRECT_RE.search(active_code):
+            self.has_js_external_redirect = True
+        if (
+            not self.has_js_chunk_exfil_with_url
+            and _JS_HTTP_SEND_RE.search(active_code)
+            and _JS_EXT_URL_LIT_RE.search(active_code)
+        ):
+            self.has_js_chunk_exfil_with_url = True
 
     def _record_download_name(self, name: str) -> None:
         low = name.strip().lower()
@@ -384,7 +518,14 @@ class _WebTagCollector(HTMLParser):
             self.parse_limit_reason = f"mehr als {_MAX_TAGS} Tags"
             return
 
+        raw_tag_lower = tag.lower()
+        if raw_tag_lower == "hta:application":
+            self.has_hta_application = True
         local = self._local_name(tag)
+        if local in ("iframe", "object"):
+            self.has_iframe_or_object = True
+        elif local == "template":
+            self.template_depth += 1
         attr_map: dict[str, str] = {}
         for raw_k, raw_v in attrs:
             if not raw_k:
@@ -523,8 +664,15 @@ class _WebTagCollector(HTMLParser):
                     cleaned_url = _clean_uri_scheme(raw_url)
                     if cleaned_url.startswith(
                         ("javascript:", "vbscript:", "data:", "file:", "\\\\")
-                    ) and len(self.suspicious_meta_refresh_targets) < 8:
-                        self.suspicious_meta_refresh_targets.append(cleaned_url[:64])
+                    ):
+                        if len(self.suspicious_meta_refresh_targets) < 8:
+                            self.suspicious_meta_refresh_targets.append(cleaned_url[:64])
+                    elif (
+                        cleaned_url.startswith(("http://", "https://"))
+                        and not _is_local_http_url(cleaned_url)
+                        and len(self.external_meta_refresh_urls) < 16
+                    ):
+                        self.external_meta_refresh_urls.append(cleaned_url[:160])
 
         if local in ("a", "area") and "download" in attr_map:
             self._record_download_name(attr_map.get("download", ""))
@@ -564,6 +712,8 @@ class _WebTagCollector(HTMLParser):
             self.rawtext_tag = None
         elif local == "object":
             self._pop_object()
+        elif local == "template" and self.template_depth > 0:
+            self.template_depth -= 1
         if self._last_pushed_ns and self._ns_stack:
             self._pop_ns_top()
         elif self.xml_mode and local == "foreignobject" and self.foreign_depth > 0:
@@ -587,6 +737,8 @@ class _WebTagCollector(HTMLParser):
             self.rawtext_tag = None
         elif local == "object":
             self._pop_object()
+        elif local == "template" and self.template_depth > 0:
+            self.template_depth -= 1
         if self.xml_mode:
             if local == "foreignobject" and self.foreign_depth > 0:
                 self.foreign_depth -= 1
@@ -832,10 +984,12 @@ def _feed_bounded_tags(
             continue
 
         lt = text.find("<", pos)
-        if collector.foreign_script_depth > 0:
-            chunk = text[pos:] if lt == -1 else text[pos:lt]
-            if chunk:
-                collector._inspect_js_chunk(chunk)
+        between = text[pos:] if lt == -1 else text[pos:lt]
+        if between:
+            if collector.foreign_script_depth > 0:
+                collector._inspect_js_chunk(between)
+            else:
+                collector._add_visible_text(between)
         if lt == -1 or lt + 1 >= n:
             break
 
@@ -1002,6 +1156,7 @@ class WebContentPipeline(Pipeline):
             text,
             is_svg=is_svg,
             is_html=is_html,
+            is_hta_file=(suffix == ".hta"),
             depth=0,
             qr_budget=qr_budget,
             qr_outcome=qr_outcome,
@@ -1017,6 +1172,7 @@ class WebContentPipeline(Pipeline):
         *,
         is_svg: bool,
         is_html: bool,
+        is_hta_file: bool = False,
         depth: int,
         qr_budget: qr_scan.DataUriBudget | None = None,
         qr_outcome: qr_scan.QrScanOutcome | None = None,
@@ -1097,9 +1253,21 @@ class WebContentPipeline(Pipeline):
             _add(cred_ind)
 
         if is_html:
+            hta_ind = self._check_hta_executable(
+                work, collector, is_hta_file=is_hta_file, depth=depth
+            )
+            if hta_ind is not None:
+                _add(hta_ind)
+            obf_ind = self._check_obfuscated_script(collector)
+            if obf_ind is not None:
+                _add(obf_ind)
             meta_ind = self._check_meta_refresh(collector)
             if meta_ind is not None:
                 _add(meta_ind)
+            if depth == 0:
+                redir_ind = self._check_external_redirect(collector)
+                if redir_ind is not None:
+                    _add(redir_ind)
             chm_ind = self._check_chm_activex(work, collector)
             if chm_ind is not None:
                 _add(chm_ind)
@@ -1116,17 +1284,58 @@ class WebContentPipeline(Pipeline):
             )
             qr_outcome.merge(qr_sub)
 
-        if depth == 0 and decoded_snippets:
-            for snippet_text, snippet_is_svg, snippet_is_html in decoded_snippets:
+        if depth == 0:
+            reparse_list: list[tuple[str, bool, bool, bool]] = [
+                (st, s_svg, s_html, len(st) >= _STAGE2_DECODE_CAP)
+                for st, s_svg, s_html in decoded_snippets
+            ]
+            deobf_reparse_added = 0
+            deobf_reparse_capped = False
+            for _raw_chunk, deobf_chunk in collector.deobf_script_pairs:
+                low_dc = deobf_chunk.lower()
+                if any(m in low_dc for m in _DEOBF_HTML_REPARSE_MARKERS):
+                    if deobf_reparse_added >= _MAX_REPARSE_SNIPPETS:
+                        deobf_reparse_capped = True
+                        break
+                    chunk_trunc = len(deobf_chunk) > _MAX_REPARSE_SNIPPET_CHARS
+                    if chunk_trunc:
+                        deobf_reparse_capped = True
+                    reparse_list.append(
+                        (
+                            deobf_chunk[:_MAX_REPARSE_SNIPPET_CHARS],
+                            False,
+                            True,
+                            chunk_trunc,
+                        )
+                    )
+                    deobf_reparse_added += 1
+            if deobf_reparse_capped and "WEB_PARSE_LIMIT" not in found:
+                _add(
+                    self._indicator(
+                        "WEB_PARSE_LIMIT",
+                        "HTML/SVG-Tag-Limit überschritten",
+                        detail=(
+                            "Die statische Nachprüfung deobfuskierter HTML-Snippets "
+                            "wurde am Sicherheitslimit gestoppt. Der Rest wurde "
+                            "strukturell NICHT geprüft — das Ergebnis ist unvollständig "
+                            "und nicht als 'sauber' zu werten."
+                        ),
+                        severity=Severity.MEDIUM,
+                        category=CAT_CONTENT,
+                        weight=20,
+                    )
+                )
+            for snippet_text, snippet_is_svg, snippet_is_html, sn_trunc in reparse_list:
                 sub_inds = self._analyze_text(
                     snippet_text,
                     is_svg=snippet_is_svg,
                     is_html=snippet_is_html,
+                    is_hta_file=False,
                     depth=1,
                     qr_budget=qr_budget,
                     qr_outcome=qr_outcome,
                     js_budget=active_js_budget,
-                    input_truncated=(len(snippet_text) >= _STAGE2_DECODE_CAP),
+                    input_truncated=sn_trunc,
                 )
                 for ind in sub_inds:
                     _add(ind)
@@ -1350,8 +1559,10 @@ class WebContentPipeline(Pipeline):
         exfil_sources: list[str] = []
         if actions:
             exfil_sources.append(f"form[action]={actions[0]}")
-        elif collector.has_js_exfil or (
-            is_html and not collector.has_script_tag and _JS_EXFIL_RE.search(work)
+        elif (
+            collector.has_js_exfil
+            or collector.has_js_chunk_exfil_with_url
+            or (is_html and not collector.has_script_tag and _JS_EXFIL_RE.search(work))
         ):
             exfil_sources.append("JS-Abfluss (fetch/XHR/sendBeacon)")
 
@@ -1368,6 +1579,127 @@ class WebContentPipeline(Pipeline):
             severity=Severity.MEDIUM,
             category=CAT_CONTENT,
             weight=25,
+        )
+
+    def _check_hta_executable(
+        self,
+        work: str,
+        collector: _WebTagCollector,
+        *,
+        is_hta_file: bool,
+        depth: int,
+    ) -> Indicator | None:
+        if collector.has_hta_application:
+            reason = "<hta:application>-Deklaration"
+        elif is_hta_file and depth == 0:
+            low_work = work.lower()
+            has_active = bool(
+                collector.has_script_tag
+                or collector.event_handlers
+                or collector.js_uris
+                or collector.has_iframe_or_object
+                or collector.has_meta_refresh
+                or any(tok in low_work for tok in _HTA_ACTIVE_TEXT_TOKENS)
+            )
+            if not has_active:
+                return None
+            reason = "aktiver HTML-/Skript-Inhalt in .hta-Datei"
+        else:
+            return None
+        return self._indicator(
+            "HTML_HTA_EXECUTABLE",
+            "Ausführbare HTML-Anwendung (.hta)",
+            detail=(
+                f"Datei nutzt Windows-HTA-Ausführung ({reason}) — .hta-Dateien "
+                "werden über mshta.exe mit vollen lokalen Skript-Rechten ausgeführt."
+            ),
+            severity=Severity.HIGH,
+            category=CAT_SCRIPT,
+            weight=35,
+        )
+
+    def _check_obfuscated_script(
+        self, collector: _WebTagCollector
+    ) -> Indicator | None:
+        reasons: list[str] = []
+        if collector.has_obf_sink:
+            reasons.append("gekoppelter Obfuskations-Sink (eval/document.write/location)")
+        hidden_hits: list[str] = []
+        for raw_chunk, deobf_chunk in collector.deobf_script_pairs:
+            raw_low = raw_chunk.lower()
+            deobf_low = deobf_chunk.lower()
+            for sig in _DEOBF_HIDDEN_SIGNALS:
+                if sig in deobf_low and sig not in raw_low and sig not in hidden_hits:
+                    hidden_hits.append(sig)
+                    if len(hidden_hits) >= 4:
+                        break
+            if len(hidden_hits) >= 4:
+                break
+        if hidden_hits:
+            reasons.append("freigelegte Signale: " + ", ".join(hidden_hits))
+        if not reasons:
+            return None
+        return self._indicator(
+            "HTML_OBFUSCATED_SCRIPT",
+            "Verschleiertes Skript mit dynamischer Ausführung im HTML",
+            detail=(
+                "HTML/HTA enthält verschleiertes JavaScript mit dynamischer "
+                "Ausführung oder verstecktem Inhalt ("
+                + "; ".join(reasons)
+                + ")."
+            ),
+            severity=Severity.MEDIUM,
+            category=CAT_SCRIPT,
+            weight=25,
+        )
+
+    @staticmethod
+    def _is_suspicious_redirect_url(url: str) -> bool:
+        lf = classify_url(url, canonicalize=True)
+        return bool(
+            lf is not None
+            and (
+                lf.is_ip_literal
+                or lf.is_shortener
+                or lf.is_punycode
+                or lf.risky_tld
+                or lf.has_credentials
+            )
+        )
+
+    def _check_external_redirect(
+        self, collector: _WebTagCollector
+    ) -> Indicator | None:
+        if collector.visible_text_len >= _REDIRECT_STUB_TEXT_MAX:
+            return None
+        reasons: list[str] = []
+        if collector.external_meta_refresh_urls:
+            suspicious_meta = [
+                u for u in collector.external_meta_refresh_urls
+                if self._is_suspicious_redirect_url(u)
+            ]
+            if suspicious_meta:
+                reasons.append("meta-refresh (verdächtige URL) -> " + suspicious_meta[0][:100])
+            elif collector.has_script_tag or collector.has_iframe_or_object:
+                reasons.append(
+                    "meta-refresh + aktives Tag -> "
+                    + collector.external_meta_refresh_urls[0][:100]
+                )
+        if collector.has_js_external_redirect:
+            reasons.append("JS-Weiterleitung (location -> http(s)://)")
+        if not reasons:
+            return None
+        return self._indicator(
+            "HTML_EXTERNAL_REDIRECT",
+            "HTML-Weiterleitungs-Stub auf externe URL",
+            detail=(
+                "Minimales HTML-Dokument ohne nennenswerten sichtbaren Inhalt "
+                f"({collector.visible_text_len} Zeichen) leitet automatisch auf "
+                "eine externe Adresse weiter (" + "; ".join(reasons) + ")."
+            ),
+            severity=Severity.MEDIUM,
+            category=CAT_IOC,
+            weight=20,
         )
 
     def _check_meta_refresh(self, collector: _WebTagCollector) -> Indicator | None:

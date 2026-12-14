@@ -40,7 +40,10 @@ from ..analysis.capa import CapaResult, CapaScanner, _capa_disabled_hint
 from ..analysis.die import DieScanner, finding_risk
 from ..core.entropy import shannon_entropy
 from ..core.strings_extract import SectionSpan, StringsResult, extract_strings
-from ..core.suspicious_tokens import SUSPICIOUS_COMMAND_TOKENS
+from ..core.suspicious_tokens import (
+    PE_HIGH_SIGNAL_TOKENS,
+    SUSPICIOUS_COMMAND_TOKENS,
+)
 from ..core.toolpath import which_absolute
 from ..models import (
     CAT_CONTENT,
@@ -1442,6 +1445,30 @@ class PePipeline(Pipeline):
 
         tokens, examples = _suspicious_string_hits(result)
         if tokens:
+            # Spec 019 (Paket E): empirically calibrated 3-state Authenticode trust
+            # semantics (strict status == "Valid", NEVER signature_matches_file(),
+            # so self-signed NotTrusted malware cannot bypass to weight 0).
+            auth_status = authenticode_status(ctx)
+            high_or_many = len(tokens) >= 3 or any(
+                t in PE_HIGH_SIGNAL_TOKENS for t in tokens
+            )
+            if auth_status == "Valid":
+                sev = Severity.INFO
+                weight = 0
+            elif auth_status is None:
+                if high_or_many:
+                    sev = Severity.MEDIUM
+                    weight = 20
+                else:
+                    sev = Severity.INFO
+                    weight = 0
+            else:
+                if high_or_many:
+                    sev = Severity.MEDIUM
+                    weight = 15
+                else:
+                    sev = Severity.LOW
+                    weight = 5
             out.append(
                 self._indicator(
                     "PE_STRINGS_SUSPICIOUS",
@@ -1458,11 +1485,9 @@ class PePipeline(Pipeline):
                         + " · ".join(examples)
                         + ". Die Strings wurden nur gelesen, nie ausgeführt."
                     ),
-                    # Gewicht 0: die Extraktion ist die Grundlage, die
-                    # Bewertung braucht erst Fixture + harmlose Gegenprobe.
-                    severity=Severity.INFO,
+                    severity=sev,
                     category=CAT_CONTENT,
-                    weight=0,
+                    weight=weight,
                 )
             )
         return out

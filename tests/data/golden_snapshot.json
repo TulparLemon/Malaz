@@ -406,7 +406,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 75,
+    "score": 85,
     "type": "batch"
   },
   "malicious/download_cradle.ps1": {
@@ -444,6 +444,7 @@
     "rules": [
       "GEN_PS_CRADLE",
       "GEN_SUSPICIOUS_STRINGS",
+      "HTML_HTA_EXECUTABLE",
       "YARA_Suspicious_PowerShell_Encoded",
       "YARA_Suspicious_VBA_Shell"
     ],
@@ -641,11 +642,12 @@
     "notes": [
       "LNK_STRINGS"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "GEN_SUSPICIOUS_STRINGS",
       "LNK_ARGUMENTS"
     ],
-    "score": 30,
+    "score": 60,
     "type": "lnk"
   },
   "malicious/macro_autoopen.doc": {
@@ -2952,110 +2954,136 @@
     "notes": [
       "LNK_STRINGS"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "GEN_SUSPICIOUS_STRINGS",
       "LNK_ARGUMENTS"
     ],
-    "score": 30,
+    "score": 60,
     "type": "lnk"
   },
   "v2/lnk_0_1.lnk": {
     "notes": [
       "LNK_STRINGS"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "GEN_SUSPICIOUS_STRINGS",
       "LNK_ARGUMENTS"
     ],
-    "score": 30,
+    "score": 60,
     "type": "lnk"
   },
   "v2/lnk_1_0.lnk": {
     "notes": [
+      "GEN_IOC",
       "LNK_STRINGS"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "GEN_LOLBIN_ABUSE",
+      "GEN_SUSPICIOUS_STRINGS",
       "LNK_ARGUMENTS"
     ],
-    "score": 30,
+    "score": 90,
     "type": "lnk"
   },
   "v2/lnk_1_1.lnk": {
     "notes": [
+      "GEN_IOC",
       "LNK_STRINGS"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "GEN_LOLBIN_ABUSE",
+      "GEN_SUSPICIOUS_STRINGS",
       "LNK_ARGUMENTS"
     ],
-    "score": 30,
+    "score": 90,
     "type": "lnk"
   },
   "v2/lnk_2_0.lnk": {
     "notes": [
+      "GEN_IOC",
       "LNK_STRINGS"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "GEN_LOLBIN_ABUSE",
+      "GEN_SUSPICIOUS_STRINGS",
       "LNK_ARGUMENTS"
     ],
-    "score": 30,
+    "score": 90,
     "type": "lnk"
   },
   "v2/lnk_2_1.lnk": {
     "notes": [
+      "GEN_IOC",
       "LNK_STRINGS"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "GEN_LOLBIN_ABUSE",
+      "GEN_SUSPICIOUS_STRINGS",
       "LNK_ARGUMENTS"
     ],
-    "score": 30,
+    "score": 90,
     "type": "lnk"
   },
   "v2/lnk_3_0.lnk": {
     "notes": [
+      "GEN_IOC",
       "LNK_STRINGS"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "GEN_LOLBIN_ABUSE",
+      "GEN_SUSPICIOUS_STRINGS",
       "LNK_ARGUMENTS"
     ],
-    "score": 30,
+    "score": 90,
     "type": "lnk"
   },
   "v2/lnk_3_1.lnk": {
     "notes": [
+      "GEN_IOC",
       "LNK_STRINGS"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "GEN_LOLBIN_ABUSE",
+      "GEN_SUSPICIOUS_STRINGS",
       "LNK_ARGUMENTS"
     ],
-    "score": 30,
+    "score": 90,
     "type": "lnk"
   },
   "v2/lnk_4_0.lnk": {
     "notes": [
+      "GEN_IOC",
       "LNK_STRINGS"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "GEN_PS_CRADLE",
+      "GEN_SUSPICIOUS_STRINGS",
       "LNK_ARGUMENTS"
     ],
-    "score": 30,
+    "score": 90,
     "type": "lnk"
   },
   "v2/lnk_4_1.lnk": {
     "notes": [
+      "GEN_IOC",
       "LNK_STRINGS"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "GEN_PS_CRADLE",
+      "GEN_SUSPICIOUS_STRINGS",
       "LNK_ARGUMENTS"
     ],
-    "score": 30,
+    "score": 90,
     "type": "lnk"
   },
   "v2/mail_attach_0.eml": {
@@ -5215,7 +5243,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 75,
+    "score": 85,
     "type": "batch"
   },
   "v2/script_bitsadmin_5_cmd.cmd": {
@@ -5229,7 +5257,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 75,
+    "score": 85,
     "type": "batch"
   },
   "v2/script_bitsadmin_5_js.js": {
@@ -5243,7 +5271,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 75,
+    "score": 85,
     "type": "js"
   },
   "v2/script_bitsadmin_5_ps1.ps1": {
@@ -5257,7 +5285,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 75,
+    "score": 85,
     "type": "ps1"
   },
   "v2/script_bitsadmin_5_vbs.vbs": {
@@ -5271,7 +5299,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 75,
+    "score": 85,
     "type": "vbs"
   },
   "v2/script_certutil_2_bat.bat": {
@@ -5285,7 +5313,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Certutil_Decode_Abuse"
     ],
-    "score": 75,
+    "score": 85,
     "type": "batch"
   },
   "v2/script_certutil_2_cmd.cmd": {
@@ -5299,7 +5327,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Certutil_Decode_Abuse"
     ],
-    "score": 75,
+    "score": 85,
     "type": "batch"
   },
   "v2/script_certutil_2_js.js": {
@@ -5313,7 +5341,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Certutil_Decode_Abuse"
     ],
-    "score": 75,
+    "score": 85,
     "type": "js"
   },
   "v2/script_certutil_2_ps1.ps1": {
@@ -5327,7 +5355,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Certutil_Decode_Abuse"
     ],
-    "score": 75,
+    "score": 85,
     "type": "ps1"
   },
   "v2/script_certutil_2_vbs.vbs": {
@@ -5341,7 +5369,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Certutil_Decode_Abuse"
     ],
-    "score": 75,
+    "score": 85,
     "type": "vbs"
   },
   "v2/script_mshta_3_bat.bat": {
@@ -5355,7 +5383,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 75,
+    "score": 85,
     "type": "batch"
   },
   "v2/script_mshta_3_cmd.cmd": {
@@ -5369,7 +5397,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 75,
+    "score": 85,
     "type": "batch"
   },
   "v2/script_mshta_3_js.js": {
@@ -5383,7 +5411,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 75,
+    "score": 85,
     "type": "js"
   },
   "v2/script_mshta_3_ps1.ps1": {
@@ -5397,7 +5425,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 75,
+    "score": 85,
     "type": "ps1"
   },
   "v2/script_mshta_3_vbs.vbs": {
@@ -5411,7 +5439,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 75,
+    "score": 85,
     "type": "vbs"
   },
   "v2/script_ps_cradle_1_bat.bat": {
@@ -5425,7 +5453,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 75,
+    "score": 90,
     "type": "batch"
   },
   "v2/script_ps_cradle_1_cmd.cmd": {
@@ -5439,7 +5467,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 75,
+    "score": 90,
     "type": "batch"
   },
   "v2/script_ps_cradle_1_js.js": {
@@ -5453,7 +5481,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 75,
+    "score": 90,
     "type": "js"
   },
   "v2/script_ps_cradle_1_ps1.ps1": {
@@ -5467,7 +5495,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 75,
+    "score": 90,
     "type": "ps1"
   },
   "v2/script_ps_cradle_1_vbs.vbs": {
@@ -5481,7 +5509,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 75,
+    "score": 90,
     "type": "vbs"
   },
   "v2/script_ps_encoded_0_bat.bat": {
@@ -5555,7 +5583,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Regsvr32_SCT_Bypass"
     ],
-    "score": 75,
+    "score": 85,
     "type": "batch"
   },
   "v2/script_regsvr32_4_cmd.cmd": {
@@ -5569,7 +5597,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Regsvr32_SCT_Bypass"
     ],
-    "score": 75,
+    "score": 85,
     "type": "batch"
   },
   "v2/script_regsvr32_4_js.js": {
@@ -5583,7 +5611,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Regsvr32_SCT_Bypass"
     ],
-    "score": 75,
+    "score": 85,
     "type": "js"
   },
   "v2/script_regsvr32_4_ps1.ps1": {
@@ -5597,7 +5625,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Regsvr32_SCT_Bypass"
     ],
-    "score": 75,
+    "score": 85,
     "type": "ps1"
   },
   "v2/script_regsvr32_4_vbs.vbs": {
@@ -5611,7 +5639,7 @@
       "GEN_SUSPICIOUS_STRINGS",
       "YARA_Regsvr32_SCT_Bypass"
     ],
-    "score": 75,
+    "score": 85,
     "type": "vbs"
   },
   "v2/script_run_key_7_bat.bat": {

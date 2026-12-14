@@ -1640,8 +1640,10 @@ class Dispatcher:
             pipelines.append(self.elf)
         elif ftype == "macho":
             pipelines.append(self.macho)
-        elif ftype in ("html", "xml") or (
-            ftype in ("text", "unknown") and suffix in _WEB_TEXT_SUFFIXES
+        elif (
+            ftype in ("html", "xml")
+            or suffix == ".hta"
+            or (ftype in ("text", "unknown") and suffix in _WEB_TEXT_SUFFIXES)
         ):
             pipelines.append(self.web)
         # 'unknown', etc. -> generic only (entropy + YARA).

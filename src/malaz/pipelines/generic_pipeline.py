@@ -18,7 +18,7 @@ import ipaddress
 import os
 import re
 import struct
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import ClassVar
 from urllib.parse import urlsplit
 
@@ -56,7 +56,15 @@ from ..core.script_deobf import (
     deobfuscate_powershell,
     extract_vba_strings,
 )
-from ..core.suspicious_tokens import SUSPICIOUS_COMMAND_TOKENS as _SUSPICIOUS_TOKENS
+from ..core.suspicious_tokens import (
+    SCRIPT_HIGH_SIGNAL_TOKENS as _SCRIPT_HIGH_SIGNAL_TOKENS,
+)
+from ..core.suspicious_tokens import (
+    SCRIPT_MALWARE_TOKENS as _SCRIPT_MALWARE_TOKENS,
+)
+from ..core.suspicious_tokens import (
+    SUSPICIOUS_COMMAND_TOKENS as _SUSPICIOUS_TOKENS,
+)
 from ..core.url_view import defang_url
 from ..core.yara_engine import YaraEngine
 from ..models import (
@@ -149,6 +157,58 @@ _TEXT_CONTENT_TYPES = frozenset(
         "batch", "ps1", "vbs", "js",
     }
 )
+
+_SCRIPT_CONTEXT_TYPES = frozenset({"batch", "ps1", "vbs", "js"})
+_SCRIPT_CONTEXT_SUFFIXES = frozenset(
+    {
+        ".bat", ".cmd", ".ps1", ".psm1", ".psd1",
+        ".vbs", ".vbe", ".js", ".jse", ".mjs", ".cjs",
+        ".hta", ".wsf",
+    }
+)
+
+_LNK_SHELL_EXES = frozenset(
+    {
+        "cmd", "cmd.exe", "%comspec%", "comspec",
+        "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+        "wscript", "wscript.exe", "cscript", "cscript.exe",
+        "mshta", "mshta.exe", "rundll32", "rundll32.exe",
+        "regsvr32", "regsvr32.exe", "certutil", "certutil.exe",
+        "bitsadmin", "bitsadmin.exe", "msiexec", "msiexec.exe",
+        "forfiles", "forfiles.exe", "conhost", "conhost.exe",
+        "wmic", "wmic.exe", "schtasks", "schtasks.exe",
+        "curl", "curl.exe", "findstr", "findstr.exe",
+        "pcalua", "pcalua.exe",
+    }
+)
+_LNK_BENIGN_VIEWER_EXES = frozenset(
+    {
+        "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+        "winword.exe", "excel.exe", "powerpnt.exe",
+        "acrord32.exe", "acrobat.exe", "explorer.exe",
+    }
+)
+_LNK_RISKY_ARG_SUFFIX_RE = re.compile(
+    r"\.(?:exe|dll|hta|vbs|vbe|js|jse|ps1|bat|cmd|msi|sct|scr|lnk)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+# Strictly linear O(N) patterns (no nested quantifiers).
+_LNK_ARG_SHELL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])"
+    r"(?:cmd(?:\.exe)?|comspec|powershell(?:\.exe)?|pwsh(?:\.exe)?|"
+    r"wscript(?:\.exe)?|cscript(?:\.exe)?|mshta(?:\.exe)?|"
+    r"rundll32(?:\.exe)?|regsvr32(?:\.exe)?|certutil(?:\.exe)?|"
+    r"bitsadmin(?:\.exe)?|msiexec(?:\.exe)?|forfiles(?:\.exe)?|"
+    r"conhost(?:\.exe)?|wmic(?:\.exe)?|schtasks(?:\.exe)?|"
+    r"curl(?:\.exe)?|findstr(?:\.exe)?|pcalua(?:\.exe)?)"
+    r"(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_LNK_REMOTE_URL_RE = re.compile(r"""(?:https?|ftp)://[^\s"'<>]{4,240}""", re.IGNORECASE)
+_LNK_UNC_RE = re.compile(
+    r"""(?:^|[\s"'])\\\\[A-Za-z0-9._-]{1,128}\\[^\s"'<>]{1,200}"""
+)
+_LNK_PADDING_WS_RE = re.compile(r"[ \t\u00a0\u2000-\u200b\u3000]{32,}")
 
 # Addresses found in raw bytes: severity/weight and title per rule, kept in
 # tables so a new rule cannot silently fall back to a default (the same trap
@@ -825,8 +885,12 @@ class GenericPipeline(Pipeline):
                             + b"\n"
                             + extra_text.encode("utf-8", errors="ignore")
                         )
+                        is_script = (
+                            ctx.detected_type in _SCRIPT_CONTEXT_TYPES
+                            or Path(ctx.path).suffix.lower() in _SCRIPT_CONTEXT_SUFFIXES
+                        )
                         uncovered = self._deobf_uncovered_hidden(
-                            text, sample, eval_text, eval_bytes
+                            text, sample, eval_text, eval_bytes, is_script=is_script
                         )
                         if deobf.techniques and uncovered:
                             out.append(
@@ -866,14 +930,19 @@ class GenericPipeline(Pipeline):
                                 detail=(
                                     f"Die statische Skript-Deobfuskation wurde am "
                                     f"Sicherheitslimit gestoppt ({deobf.limit_reason}). "
-                                    "Verbleibender verschleierter Inhalt wurde nicht geprüft."
+                                    "Verbleibender verschleierter Inhalt wurde nicht geprüft — "
+                                    "das Ergebnis ist unvollständig und nicht als 'sauber' zu werten."
                                 ),
-                                severity=Severity.INFO,
+                                severity=Severity.MEDIUM,
                                 category=CAT_SCRIPT,
-                                weight=0,
+                                weight=20,
                             )
                         )
-                out.extend(self._suspicious_strings(eval_text))
+                is_script_ctx = (
+                    ctx.detected_type in _SCRIPT_CONTEXT_TYPES
+                    or Path(ctx.path).suffix.lower() in _SCRIPT_CONTEXT_SUFFIXES
+                )
+                out.extend(self._suspicious_strings(eval_text, is_script=is_script_ctx))
                 out.extend(self._powershell_analysis(eval_text))
                 out.extend(self._iocs(ctx, eval_bytes))
                 # The tail pass covers an appended payload (the classic append
@@ -1098,10 +1167,15 @@ class GenericPipeline(Pipeline):
 
     @staticmethod
     def _scan_signal_sets(
-        text: str, raw: bytes
+        text: str, raw: bytes, *, is_script: bool = False
     ) -> tuple[set[str], bool, set[str], set[str], set[bytes]]:
         lowered = text.lower()
-        tokens = {tok for tok in _SUSPICIOUS_TOKENS if tok in lowered}
+        vocab = (
+            _SUSPICIOUS_TOKENS + _SCRIPT_MALWARE_TOKENS
+            if is_script
+            else _SUSPICIOUS_TOKENS
+        )
+        tokens = {tok for tok in vocab if tok in lowered}
         cradle = any(k in lowered for k in _PS_CRADLE_DOWNLOAD) and any(
             k in lowered for k in _PS_CRADLE_EXEC
         )
@@ -1144,13 +1218,19 @@ class GenericPipeline(Pipeline):
 
     @classmethod
     def _deobf_uncovered_hidden(
-        cls, raw_text: str, raw_bytes: bytes, comb_text: str, comb_bytes: bytes
+        cls,
+        raw_text: str,
+        raw_bytes: bytes,
+        comb_text: str,
+        comb_bytes: bytes,
+        *,
+        is_script: bool = False,
     ) -> bool:
         r_tok, r_cradle, r_lol, r_enc, r_ioc = cls._scan_signal_sets(
-            raw_text, raw_bytes
+            raw_text, raw_bytes, is_script=is_script
         )
         c_tok, c_cradle, c_lol, c_enc, c_ioc = cls._scan_signal_sets(
-            comb_text, comb_bytes
+            comb_text, comb_bytes, is_script=is_script
         )
         return bool(
             (c_tok - r_tok)
@@ -1160,14 +1240,29 @@ class GenericPipeline(Pipeline):
             or (c_ioc - r_ioc)
         )
 
-    def _suspicious_strings(self, text: str) -> list[Indicator]:
+    def _suspicious_strings(
+        self, text: str, *, is_script: bool = False
+    ) -> list[Indicator]:
         lowered = text.lower()
-        hits = sorted({tok for tok in _SUSPICIOUS_TOKENS if tok in lowered})
+        vocab = (
+            _SUSPICIOUS_TOKENS + _SCRIPT_MALWARE_TOKENS
+            if is_script
+            else _SUSPICIOUS_TOKENS
+        )
+        hits = sorted({tok for tok in vocab if tok in lowered})
         if not hits:
             return []
-        # Severity scales with the number of distinct suspicious tokens.
-        severity = Severity.HIGH if len(hits) >= 2 else Severity.MEDIUM
-        weight = 30 if len(hits) >= 2 else 15
+        # Severity scales with token count; an unambiguous high-signal abuse/evasion
+        # token inside an executable script already warrants YELLOW (25, AV-immune).
+        if len(hits) >= 2:
+            severity = Severity.HIGH
+            weight = 30
+        elif is_script and hits[0] in _SCRIPT_HIGH_SIGNAL_TOKENS:
+            severity = Severity.MEDIUM
+            weight = 25
+        else:
+            severity = Severity.MEDIUM
+            weight = 15
         return [
             self._indicator(
                 "GEN_SUSPICIOUS_STRINGS",
@@ -1354,12 +1449,23 @@ class GenericPipeline(Pipeline):
             )
         return out
 
+    @staticmethod
+    def _has_lnk_padding_evasion(raw_args: str) -> bool:
+        """True if arguments use newlines or >=32 whitespace chars to hide payload."""
+        return (
+            "\n" in raw_args
+            or "\r" in raw_args
+            or _LNK_PADDING_WS_RE.search(raw_args) is not None
+        )
+
     def _lnk(self, ctx: AnalysisContext) -> list[Indicator]:
         info = parse_lnk(ctx.data)
         if not info.valid:
             return []
         out: list[Indicator] = []
         strings = info.interesting_strings()
+        if info.extra_data_capped:
+            strings.append("ExtraData-Block-Limit erreicht")
         if strings:
             out.append(
                 self._indicator(
@@ -1371,28 +1477,134 @@ class GenericPipeline(Pipeline):
                     weight=0,
                 )
             )
+
+        target_paths = info.target_paths()
+        target_basenames = {
+            bn for p in target_paths if p and (bn := PureWindowsPath(p).name.lower())
+        }
+        shell_target = bool(target_basenames & _LNK_SHELL_EXES) or any(
+            "%comspec%" in p.lower() for p in target_paths
+        )
+        is_benign_viewer = bool(target_basenames) and target_basenames.issubset(
+            _LNK_BENIGN_VIEWER_EXES
+        )
+
         # The dangerous pattern: a shortcut carrying command-line arguments,
-        # especially invoking a shell/LOLBin.
+        # especially invoking a shell/LOLBin, padded/obfuscated, or fetching remote code.
         if info.has_arguments:
-            arg_lower = info.arguments.lower()
-            target_lower = (info.relative_path or "").lower()
-            shell = any(
-                t in arg_lower or t in target_lower
-                for t in ("cmd", "powershell", "wscript", "cscript", "mshta", "rundll32")
+            raw_args = info.arguments[: config.MAX_CONTENT_SCAN_SIZE]
+            raw_args_bytes = raw_args.encode("utf-8", errors="ignore")
+            budget = DeobfBudget()
+            r1 = deobfuscate_batch(raw_args, explicit_script=True, budget=budget)
+            r2 = deobfuscate_powershell(
+                r1.text,
+                explicit_script=True,
+                budget=budget,
+                charge_input=False,
+                line_reset_single_quotes=True,
             )
+            deobf = self._merge_deobf_results(r1, r2)
+            eval_args = raw_args
+            eval_args_bytes = raw_args_bytes
+            if deobf.changed or deobf.decoded_blobs:
+                extra = deobf.text + (
+                    "\n" + "\n".join(deobf.decoded_blobs)
+                    if deobf.decoded_blobs
+                    else ""
+                )
+                eval_args = raw_args + "\n" + extra
+                eval_args_bytes = (
+                    raw_args_bytes + b"\n" + extra.encode("utf-8", errors="ignore")
+                )
+                uncovered = self._deobf_uncovered_hidden(
+                    raw_args, raw_args_bytes, eval_args, eval_args_bytes, is_script=True
+                )
+                if deobf.techniques and uncovered:
+                    out.append(
+                        self._indicator(
+                            "GEN_SCRIPT_DEOBFUSCATED",
+                            "Verschleiertes Skript statisch deobfuskiert",
+                            detail=(
+                                "Statische Deobfuskation der LNK-Argumente "
+                                "(ohne Code-Ausführung) hat verborgene Befehle/IOCs "
+                                "freigelegt. Techniken: "
+                                + ", ".join(deobf.techniques[:8])
+                            ),
+                            severity=Severity.HIGH,
+                            category=CAT_SCRIPT,
+                            weight=30,
+                        )
+                    )
+                elif deobf.high_confidence_techniques:
+                    out.append(
+                        self._indicator(
+                            "GEN_SCRIPT_DEOBFUSCATED",
+                            "Verschleiertes Skript statisch deobfuskiert",
+                            detail=(
+                                "Deutliche Verschleierung in LNK-Argumenten statisch "
+                                "aufgelöst (ohne Code-Ausführung). Techniken: "
+                                + ", ".join(deobf.high_confidence_techniques[:8])
+                            ),
+                            severity=Severity.MEDIUM,
+                            category=CAT_SCRIPT,
+                            weight=15,
+                        )
+                    )
+            if deobf.limit_hit:
+                out.append(
+                    self._indicator(
+                        "GEN_DEOBF_LIMIT",
+                        "Skript-Deobfuskation am Limit gestoppt",
+                        detail=(
+                            f"Die statische Deobfuskation der LNK-Argumente wurde am "
+                            f"Sicherheitslimit gestoppt ({deobf.limit_reason}). "
+                            "Verbleibender verschleierter Inhalt wurde nicht geprüft — "
+                            "das Ergebnis ist unvollständig und nicht als 'sauber' zu werten."
+                        ),
+                        severity=Severity.MEDIUM,
+                        category=CAT_SCRIPT,
+                        weight=20,
+                    )
+                )
+
+            shell_arg = _LNK_ARG_SHELL_RE.search(eval_args) is not None
+            padding_evasion = self._has_lnk_padding_evasion(raw_args)
+            has_remote_arg = (
+                _LNK_REMOTE_URL_RE.search(eval_args) is not None
+                or _LNK_UNC_RE.search(eval_args) is not None
+            )
+            has_risky_suffix = _LNK_RISKY_ARG_SUFFIX_RE.search(eval_args) is not None
+            remote_high_risk = has_remote_arg and (
+                not is_benign_viewer or has_risky_suffix
+            )
+            high_risk = (
+                shell_target
+                or shell_arg
+                or padding_evasion
+                or remote_high_risk
+                or info.extra_data_capped
+            )
+
+            primary_target = target_paths[0] if target_paths else ""
             out.append(
                 self._indicator(
                     "LNK_ARGUMENTS",
                     "Shell-Link mit Kommandozeilen-Argumenten",
                     detail=(
-                        f"Argumente: {info.arguments}"
-                        + (" | Ziel: " + info.relative_path if info.relative_path else "")
+                        f"Argumente: {raw_args[:512]}"
+                        + (" | Ziel: " + primary_target if primary_target else "")
+                        + (" | Whitespace-Padding-Evasion" if padding_evasion else "")
+                        + (" | ExtraData-Block-Limit erreicht" if info.extra_data_capped else "")
                     ),
-                    severity=Severity.HIGH if shell else Severity.MEDIUM,
+                    severity=Severity.HIGH if high_risk else Severity.MEDIUM,
                     category=CAT_CONTENT,
-                    weight=30 if shell else 15,
+                    weight=30 if high_risk else 15,
                 )
             )
+            if high_risk or not is_benign_viewer:
+                out.extend(self._suspicious_strings(eval_args, is_script=True))
+                out.extend(self._powershell_analysis(eval_args))
+            out.extend(self._iocs(ctx, eval_args_bytes))
         return out
 
 
