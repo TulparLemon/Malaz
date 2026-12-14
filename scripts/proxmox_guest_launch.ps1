@@ -80,6 +80,12 @@ try {
         throw "sandbox_inner.ps1 not found on ISO: $inner"
     }
 
+    if (-not (Test-Path -LiteralPath $TmpDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
+    }
+    $env:TEMP = $TmpDir
+    $env:TMP = $TmpDir
+
     & $inner `
         -InDir $inDir `
         -MalazDir $malazDir `

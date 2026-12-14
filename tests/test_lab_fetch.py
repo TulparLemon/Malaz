@@ -9,6 +9,7 @@ import io
 import ipaddress
 import json
 import os
+import socket
 import ssl
 import stat
 import sys
@@ -213,7 +214,7 @@ def test_allowlist_url_repo_lock_and_file_type_gates(tmp_path, monkeypatch):
 
     # 5. Non-loopback proxy rejected
     with pytest.raises(lab_fetch.FetchConfigError):
-        lab_fetch.validate_proxy_url("http://10.0.0.1:3128")
+        lab_fetch.validate_proxy_url("http://198.51.100.1:3128")
     assert lab_fetch.validate_proxy_url("http://127.0.0.1:3128") == ("127.0.0.1", 3128)
 
 
@@ -563,3 +564,75 @@ def test_incomplete_read_cleans_part_file_and_json_read_error_maps_to_network_er
 
     with pytest.raises(lab_fetch.FetchNetworkError, match="IncompleteRead"):
         lab_fetch._read_json_capped(_IncompleteJsonResp(), max_bytes=4096)  # type: ignore[arg-type]
+
+
+def test_load_api_key_rejects_invalid_utf8(tmp_path):
+    """Goldfish Nit #1: non-UTF-8 API key file maps to FetchConfigError (Exit 2)."""
+    bad_key = tmp_path / "bad_utf8.key"
+    bad_key.write_bytes(b"\xff\xfe\x00not-utf8")
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_api_key(bad_key)
+
+
+def test_proxy_connect_request_and_403_fail_closed(tmp_path, monkeypatch):
+    """Neon test strengthening: real local socket HTTP CONNECT proxy sees exact
+    'CONNECT mb-api.abuse.ch:443 HTTP/1.0' and 403 fails closed with zero leftover files.
+    """
+    received_lines: list[str] = []
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    proxy_port = srv.getsockname()[1]
+    srv.listen(4)
+    srv.settimeout(5.0)
+
+    def _serve_one() -> None:
+        try:
+            conn, _addr = srv.accept()
+            with conn:
+                conn.settimeout(5.0)
+                buf = b""
+                while b"\r\n\r\n" not in buf and len(buf) < 4096:
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        break
+                    buf += chunk
+                first_line = buf.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                received_lines.append(first_line)
+                conn.sendall(b"HTTP/1.0 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+        except OSError:
+            pass
+        finally:
+            srv.close()
+
+    t = threading.Thread(target=_serve_one, daemon=True)
+    t.start()
+
+    monkeypatch.setenv("MALAZ_LAB_FETCH_CONFIRM", "1")
+    key_file = _write_key(tmp_path)
+    out_dir = tmp_path / "proxy_out"
+    rc = lab_fetch.main(
+        [
+            "--out-dir",
+            str(out_dir),
+            "--file-types",
+            "pdf",
+            "--per-type",
+            "2",
+            "--max-total",
+            "2",
+            "--api-key-file",
+            str(key_file),
+            "--proxy-url",
+            f"http://127.0.0.1:{proxy_port}",
+        ]
+    )
+    t.join(timeout=5.0)
+    assert rc == 3
+    assert len(received_lines) == 1
+    assert received_lines[0] in (
+        "CONNECT mb-api.abuse.ch:443 HTTP/1.0",
+        "CONNECT mb-api.abuse.ch:443 HTTP/1.1",
+    )
+    assert list(out_dir.rglob("*.zip")) == []
+    assert list(out_dir.rglob("*.part")) == []

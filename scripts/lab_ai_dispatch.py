@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -93,10 +94,25 @@ HARD_MAX_FETCH_PER_RUN = 50
 HARD_MAX_FETCH_PER_DAY = 200
 HARD_MAX_FILE_TYPES_PER_CALL = 10
 HARD_MAX_TRIAGE_JSON_BYTES = 16 * 1024 * 1024
+HARD_MAX_FETCH_RESULT_BYTES = 1 * 1024 * 1024
+HARD_MAX_TRIAGE_IDS_PER_ENTRY = 64
 HARD_MAX_COMMAND_CHARS = 512
 STREAM_CHUNK_BYTES = 64 * 1024
-DEFAULT_RUN_TIMEOUT = 2400
-DEFAULT_FETCH_TIMEOUT = 900
+DEFAULT_COMMAND_TIMEOUT_S = 1800
+HARD_MAX_COMMAND_TIMEOUT_S = 7200
+
+_ALLOWED_CONFIG_KEYS = frozenset(
+    {
+        "bundles_dir",
+        "state_dir",
+        "runner_cmd",
+        "fetch_cmd",
+        "max_bundle_bytes",
+        "max_fetch_per_run",
+        "max_fetch_per_day",
+        "command_timeout_s",
+    }
+)
 
 _BUILD_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -137,17 +153,13 @@ class DispatchError(ValueError):
 @dataclass(frozen=True)
 class DispatchConfig:
     bundles_dir: Path
-    corpora_dir: Path
-    runs_dir: Path
     state_dir: Path
-    benign_dir: Path
     runner_cmd: tuple[str, ...]
     fetch_cmd: tuple[str, ...]
     max_bundle_bytes: int = HARD_MAX_BUNDLE_BYTES
     max_fetch_per_run: int = HARD_MAX_FETCH_PER_RUN
     max_fetch_per_day: int = HARD_MAX_FETCH_PER_DAY
-    run_timeout: int = DEFAULT_RUN_TIMEOUT
-    fetch_timeout: int = DEFAULT_FETCH_TIMEOUT
+    command_timeout_s: int = DEFAULT_COMMAND_TIMEOUT_S
 
 
 def _is_reparse_or_symlink(path: Path) -> bool:
@@ -208,6 +220,9 @@ def load_config(config_path: Path) -> DispatchConfig:
         raise DispatchError("CONFIG_INVALID", f"invalid config JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise DispatchError("CONFIG_INVALID", "config root must be a JSON object")
+    unknown_keys = set(data.keys()) - _ALLOWED_CONFIG_KEYS
+    if unknown_keys:
+        raise DispatchError("CONFIG_INVALID", "unexpected keys in ai_dispatch.json")
 
     def _req_dir(key: str) -> Path:
         raw = data.get(key)
@@ -217,10 +232,7 @@ def load_config(config_path: Path) -> DispatchConfig:
 
     return DispatchConfig(
         bundles_dir=_req_dir("bundles_dir"),
-        corpora_dir=_req_dir("corpora_dir"),
-        runs_dir=_req_dir("runs_dir"),
         state_dir=_req_dir("state_dir"),
-        benign_dir=_req_dir("benign_dir"),
         runner_cmd=_parse_cmd_list(data.get("runner_cmd"), "runner_cmd"),
         fetch_cmd=_parse_cmd_list(data.get("fetch_cmd"), "fetch_cmd"),
         max_bundle_bytes=_clamp_positive_int(
@@ -241,16 +253,10 @@ def load_config(config_path: Path) -> DispatchConfig:
             hard_max=HARD_MAX_FETCH_PER_DAY,
             minimum=1,
         ),
-        run_timeout=_clamp_positive_int(
-            data.get("run_timeout"),
-            default=DEFAULT_RUN_TIMEOUT,
-            hard_max=7200,
-            minimum=5,
-        ),
-        fetch_timeout=_clamp_positive_int(
-            data.get("fetch_timeout"),
-            default=DEFAULT_FETCH_TIMEOUT,
-            hard_max=3600,
+        command_timeout_s=_clamp_positive_int(
+            data.get("command_timeout_s"),
+            default=DEFAULT_COMMAND_TIMEOUT_S,
+            hard_max=HARD_MAX_COMMAND_TIMEOUT_S,
             minimum=5,
         ),
     )
@@ -260,9 +266,12 @@ def _confine_child(base_dir: Path, child_name: str) -> Path:
     """Resolve ``base_dir / child_name`` and prove strict realpath confinement."""
     if not child_name or "/" in child_name or "\\" in child_name or child_name in {".", ".."}:
         raise DispatchError("INVALID_ARGS", f"unsafe child identifier: {child_name!r}")
-    base_real = Path(os.path.realpath(base_dir))
-    candidate = base_dir / child_name
-    cand_real = Path(os.path.realpath(candidate))
+    try:
+        base_real = Path(os.path.realpath(base_dir))
+        candidate = base_dir / child_name
+        cand_real = Path(os.path.realpath(candidate))
+    except OSError as exc:
+        raise DispatchError("INTERNAL_ERROR", "path resolution failed", exit_code=3) from exc
     if cand_real == base_real:
         raise DispatchError("INVALID_ARGS", "child resolves to base directory")
     try:
@@ -296,14 +305,14 @@ def _normalize_archive_relpath(raw_name: str) -> str:
             )
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in seg):
             raise DispatchError("BUNDLE_INVALID", "control character in bundle path")
-    basename = parts[-1].lower()
-    norm_base = basename.rstrip(". ")
-    if (
-        basename in _FORBIDDEN_BUNDLE_BASENAMES
-        or norm_base in _FORBIDDEN_BUNDLE_BASENAMES
-        or norm_base.endswith(".ps1")
-    ):
-        raise DispatchError("BUNDLE_INVALID", f"forbidden file in bundle: {basename}")
+        seg_low = seg.lower()
+        norm_seg = seg_low.rstrip(". ")
+        if (
+            seg_low in _FORBIDDEN_BUNDLE_BASENAMES
+            or norm_seg in _FORBIDDEN_BUNDLE_BASENAMES
+            or norm_seg.endswith(".ps1")
+        ):
+            raise DispatchError("BUNDLE_INVALID", f"forbidden path segment in bundle: {seg_low}")
     return "/".join(parts)
 
 
@@ -330,7 +339,8 @@ def _extract_stream_hashed(
                 hasher.update(chunk)
                 out_fh.write(chunk)
     except Exception:
-        dest_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            dest_path.unlink(missing_ok=True)
         raise
     return hasher.hexdigest(), written
 
@@ -439,8 +449,11 @@ def _extract_tar_bundle(
 
 
 def _assert_confined_under(root: Path, target: Path) -> None:
-    root_real = Path(os.path.realpath(root))
-    target_real = Path(os.path.realpath(target))
+    try:
+        root_real = Path(os.path.realpath(root))
+        target_real = Path(os.path.realpath(target))
+    except OSError as exc:
+        raise DispatchError("INTERNAL_ERROR", "path confinement check failed", exit_code=3) from exc
     try:
         target_real.relative_to(root_real)
     except ValueError as exc:
@@ -484,14 +497,28 @@ def _is_posix() -> bool:
     return os.name == "posix"
 
 
-def _harden_readonly_posix(directory: Path) -> None:
+def _harden_readonly_posix(directory: Path, *, include_root: bool = False) -> None:
+    """Harden bundle files (0o440) and inner subdirectories (0o550).
+
+    When ``include_root`` is False (default before ``os.rename`` across parent
+    directories on Linux), ``directory`` itself is kept at ``0o750`` so
+    ``rename(2)`` can update ``..`` without failing with ``EACCES``.
+    """
     if not _is_posix():
         return
-    for root_str, _dirs, files in os.walk(directory, topdown=False, followlinks=False):
-        root_p = Path(root_str)
-        for fname in files:
-            os.chmod(root_p / fname, 0o440)
-        os.chmod(root_p, 0o550)  # noqa: S103 - read+traverse only (no write/world)
+    try:
+        for root_str, _dirs, files in os.walk(directory, topdown=False, followlinks=False):
+            root_p = Path(root_str)
+            for fname in files:
+                os.chmod(root_p / fname, 0o440)
+            if root_p == directory and not include_root:
+                os.chmod(root_p, 0o750)  # noqa: S103 - owner write kept until rename completes
+            else:
+                os.chmod(root_p, 0o550)  # noqa: S103 - read+traverse only (no write/world)
+    except OSError as exc:
+        raise DispatchError(
+            "INTERNAL_ERROR", "failed hardening bundle permissions", exit_code=3
+        ) from exc
 
 
 def handle_upload_bundle(
@@ -507,7 +534,7 @@ def handle_upload_bundle(
     try:
         cfg.bundles_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise DispatchError("INTERNAL_ERROR", f"cannot prepare bundles_dir: {exc}", exit_code=3) from exc
+        raise DispatchError("INTERNAL_ERROR", "cannot prepare bundles_dir", exit_code=3) from exc
     if _is_reparse_or_symlink(cfg.bundles_dir):
         raise DispatchError("CONFIG_INVALID", "bundles_dir must not be a symlink/reparse point")
 
@@ -520,27 +547,35 @@ def handle_upload_bundle(
             tempfile.mkdtemp(prefix=f".stage_{build_sha[:12]}_", dir=str(cfg.bundles_dir))
         )
     except OSError as exc:
-        raise DispatchError("INTERNAL_ERROR", f"cannot create staging dir: {exc}", exit_code=3) from exc
+        raise DispatchError("INTERNAL_ERROR", "cannot create staging dir", exit_code=3) from exc
     try:
         archive_path = stage_parent / "bundle.archive"
         total_in = 0
         first_magic = b""
-        with archive_path.open("wb") as out_fh:
-            while True:
-                chunk = stdin_stream.read(STREAM_CHUNK_BYTES)
-                if not chunk:
-                    break
-                if len(first_magic) < 4:
-                    first_magic += chunk[: 4 - len(first_magic)]
-                total_in += len(chunk)
-                if total_in > cfg.max_bundle_bytes:
-                    raise DispatchError("BUNDLE_OVERSIZE", "uploaded bundle exceeds byte limit")
-                out_fh.write(chunk)
+        try:
+            with archive_path.open("wb") as out_fh:
+                while True:
+                    chunk = stdin_stream.read(STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    if len(first_magic) < 4:
+                        first_magic += chunk[: 4 - len(first_magic)]
+                    total_in += len(chunk)
+                    if total_in > cfg.max_bundle_bytes:
+                        raise DispatchError("BUNDLE_OVERSIZE", "uploaded bundle exceeds byte limit")
+                    out_fh.write(chunk)
+        except DispatchError:
+            raise
+        except OSError as exc:
+            raise DispatchError("INTERNAL_ERROR", "failed staging uploaded bundle", exit_code=3) from exc
         if total_in == 0:
             raise DispatchError("BUNDLE_INVALID", "empty bundle upload")
 
         extract_root = stage_parent / "extracted"
-        extract_root.mkdir(mode=0o700)
+        try:
+            extract_root.mkdir(mode=0o750)
+        except OSError as exc:
+            raise DispatchError("INTERNAL_ERROR", "cannot create extract dir", exit_code=3) from exc
         max_unpacked = cfg.max_bundle_bytes * 2
         if first_magic == b"PK\x03\x04":
             extracted_hashes = _extract_zip_bundle(
@@ -567,11 +602,22 @@ def handle_upload_bundle(
             if actual_files[rel] != want_sha:
                 raise DispatchError("BUNDLE_INVALID", f"checksum mismatch for {rel}")
 
-        _harden_readonly_posix(extract_root)
+        _harden_readonly_posix(extract_root, include_root=False)
         try:
             os.rename(extract_root, target_dir)
         except OSError as exc:
-            raise DispatchError("BUNDLE_EXISTS", f"bundle target already exists: {build_sha}") from exc
+            if isinstance(exc, FileExistsError) or exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                raise DispatchError(
+                    "BUNDLE_EXISTS", f"bundle target already exists: {build_sha}"
+                ) from exc
+            raise DispatchError("INTERNAL_ERROR", "cannot finalize bundle", exit_code=3) from exc
+        if _is_posix():
+            try:
+                os.chmod(target_dir, 0o550)  # noqa: S103 - read+traverse only (no write/world)
+            except OSError as exc:
+                raise DispatchError(
+                    "INTERNAL_ERROR", "cannot harden finalized bundle", exit_code=3
+                ) from exc
         return {
             "schema": SCHEMA_DISPATCH_OK,
             "status": "ok",
@@ -581,14 +627,15 @@ def handle_upload_bundle(
             "malaz_exe_sha256": actual_files["Malaz.exe"],
         }
     finally:
-        if os.name == "posix" and stage_parent.exists():
-            for root_str, _dirs, files in os.walk(stage_parent, topdown=True, followlinks=False):
-                root_p = Path(root_str)
-                with contextlib.suppress(OSError):
-                    os.chmod(root_p, 0o700)
-                for fname in files:
+        with contextlib.suppress(OSError):
+            if os.name == "posix" and stage_parent.exists():
+                for root_str, _dirs, files in os.walk(stage_parent, topdown=True, followlinks=False):
+                    root_p = Path(root_str)
                     with contextlib.suppress(OSError):
-                        os.chmod(root_p / fname, 0o600)
+                        os.chmod(root_p, 0o700)
+                    for fname in files:
+                        with contextlib.suppress(OSError):
+                            os.chmod(root_p / fname, 0o600)
         shutil.rmtree(stage_parent, ignore_errors=True)
 
 
@@ -673,11 +720,15 @@ def _validate_triage_entry(entry: object) -> None:
         raise DispatchError("TRIAGE_INVALID", "invalid score in ai_triage_dev.json", exit_code=3)
     for list_key in ("rule_ids", "unchecked_ids"):
         items = entry[list_key]
-        if not isinstance(items, list):
+        if not isinstance(items, list) or len(items) > HARD_MAX_TRIAGE_IDS_PER_ENTRY:
             raise DispatchError("TRIAGE_INVALID", f"invalid {list_key} in ai_triage_dev.json", exit_code=3)
         for tok in items:
             if not isinstance(tok, str) or not lab_ai_export._RULE_ID_RE.fullmatch(tok):
                 raise DispatchError("TRIAGE_INVALID", f"invalid token in {list_key}", exit_code=3)
+    if entry["status"] == "unchecked" and len(entry["unchecked_ids"]) == 0:
+        raise DispatchError(
+            "TRIAGE_INVALID", "unchecked entry must have non-empty unchecked_ids", exit_code=3
+        )
     if entry["error_code"] not in lab_ai_export._VALID_ERROR_CODES:
         raise DispatchError("TRIAGE_INVALID", "invalid error_code in ai_triage_dev.json", exit_code=3)
 
@@ -686,7 +737,7 @@ def _validate_triage_doc(
     triage_doc: object,
     *,
     expected_engine_profile: str,
-    expected_manifest_sha: str,
+    expected_manifest_sha: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(triage_doc, dict) or set(triage_doc.keys()) != _TRIAGE_TOP_KEYS:
         raise DispatchError(
@@ -700,10 +751,13 @@ def _validate_triage_doc(
         raise DispatchError("TRIAGE_INVALID", "invalid av_engines in ai_triage_dev.json", exit_code=3)
     if not isinstance(triage_doc["av_signatures_stale"], bool):
         raise DispatchError("TRIAGE_INVALID", "invalid av_signatures_stale flag", exit_code=3)
-    if str(triage_doc["manifest_sha256"]).lower() != expected_manifest_sha:
+    msha_raw = triage_doc["manifest_sha256"]
+    if not isinstance(msha_raw, str) or not _SHA256_RE.fullmatch(msha_raw):
+        raise DispatchError("TRIAGE_INVALID", "invalid manifest_sha256 in ai_triage_dev.json", exit_code=3)
+    if expected_manifest_sha is not None and msha_raw != expected_manifest_sha:
         raise DispatchError("TRIAGE_INVALID", "manifest_sha256 mismatch in ai_triage_dev.json", exit_code=3)
     totals = triage_doc["totals_dev"]
-    if not isinstance(totals, dict) or not set(totals.keys()).issubset(_TRIAGE_TOTALS_KEYS):
+    if not isinstance(totals, dict) or set(totals.keys()) != _TRIAGE_TOTALS_KEYS:
         raise DispatchError("TRIAGE_INVALID", "invalid totals_dev in ai_triage_dev.json", exit_code=3)
     for k, v in totals.items():
         if isinstance(v, bool) or not isinstance(v, int) or v < 0:
@@ -715,6 +769,54 @@ def _validate_triage_doc(
         for entry in entries:
             _validate_triage_entry(entry)
     return triage_doc
+
+
+def _read_regular_file_bounded(
+    path: Path,
+    *,
+    max_bytes: int,
+    missing_code: str,
+    invalid_code: str,
+) -> bytes:
+    """Safely read a regular non-symlink file with O_NOFOLLOW and hard size cap."""
+    if not os.path.lexists(str(path)):
+        raise DispatchError(missing_code, "expected output file missing", exit_code=3)
+    if _is_reparse_or_symlink(path):
+        raise DispatchError(invalid_code, "output file must not be a symlink/reparse point", exit_code=3)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError as exc:
+        raise DispatchError(missing_code, "expected output file missing", exit_code=3) from exc
+    except OSError as exc:
+        raise DispatchError(invalid_code, "cannot open output file", exit_code=3) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DispatchError(invalid_code, "output path is not a regular file", exit_code=3)
+        if st.st_size > max_bytes:
+            raise DispatchError(invalid_code, "output file exceeds size limit", exit_code=3)
+        chunks: list[bytes] = []
+        total = 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            while True:
+                chunk = fh.read(STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise DispatchError(invalid_code, "output file exceeds size limit", exit_code=3)
+                chunks.append(chunk)
+        return b"".join(chunks)
+    except DispatchError:
+        raise
+    except OSError as exc:
+        raise DispatchError(invalid_code, "cannot read output file", exit_code=3) from exc
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def handle_run(
@@ -731,164 +833,126 @@ def handle_run(
     if not _BUILD_SHA_RE.fullmatch(build_sha):
         raise DispatchError("INVALID_ARGS", "build_sha must be 40 lowercase hex chars")
 
-    corpus_dir = _confine_child(cfg.corpora_dir, corpus_id)
-    manifest_file = corpus_dir / "input_ro" / "manifest.json"
-    if (
-        _is_reparse_or_symlink(corpus_dir)
-        or _is_reparse_or_symlink(manifest_file)
-        or not manifest_file.is_file()
-    ):
-        raise DispatchError("CORPUS_NOT_FOUND", f"frozen corpus not found: {corpus_id}")
-    manifest_sha_file = corpus_dir / "input_ro" / "manifest.sha256"
-    if (
-        not os.path.lexists(str(manifest_sha_file))
-        or _is_reparse_or_symlink(manifest_sha_file)
-        or not manifest_sha_file.is_file()
-    ):
-        raise DispatchError("CORPUS_INVALID", "missing or invalid manifest.sha256 sidecar")
-    try:
-        first_ln = manifest_sha_file.read_text(encoding="utf-8").splitlines()
-        manifest_bytes = manifest_file.read_bytes()
-    except (OSError, UnicodeDecodeError) as exc:
-        raise DispatchError("CORPUS_INVALID", f"cannot read corpus manifest: {exc}") from exc
-    parts = first_ln[0].strip().split() if first_ln else []
-    if (
-        len(parts) < 2
-        or not _SHA256_RE.fullmatch(parts[0].lower())
-        or parts[1].lstrip("*") != "manifest.json"
-    ):
-        raise DispatchError("CORPUS_INVALID", "malformed manifest.sha256 sidecar")
-    actual_msha = hashlib.sha256(manifest_bytes).hexdigest()
-    if actual_msha != parts[0].lower():
-        raise DispatchError("CORPUS_INVALID", "corpus manifest.json failed sha256 verification")
-
     bundle_dir = _confine_child(cfg.bundles_dir, build_sha)
-    if _is_reparse_or_symlink(bundle_dir) or not (bundle_dir / "Malaz.exe").is_file():
+    try:
+        has_malaz = (bundle_dir / "Malaz.exe").is_file()
+    except OSError as exc:
+        raise DispatchError("INTERNAL_ERROR", "cannot inspect bundle_dir", exit_code=3) from exc
+    if _is_reparse_or_symlink(bundle_dir) or not has_malaz:
         raise DispatchError("BUNDLE_NOT_FOUND", f"bundle not found: {build_sha}")
 
     try:
-        cfg.runs_dir.mkdir(parents=True, exist_ok=True)
+        cfg.state_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise DispatchError("INTERNAL_ERROR", f"cannot prepare runs_dir: {exc}", exit_code=3) from exc
-    if _is_reparse_or_symlink(cfg.runs_dir):
-        raise DispatchError("CONFIG_INVALID", "runs_dir must not be a symlink/reparse point")
+        raise DispatchError("INTERNAL_ERROR", "cannot prepare state_dir", exit_code=3) from exc
+    if _is_reparse_or_symlink(cfg.state_dir):
+        raise DispatchError("CONFIG_INVALID", "state_dir must not be a symlink/reparse point")
 
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_slug = f"{ts}_{corpus_id}_{build_sha[:12]}_{uuid.uuid4().hex[:8]}"
-    run_out_dir = _confine_child(cfg.runs_dir, run_slug)
-    try:
-        run_out_dir.mkdir(exist_ok=False)
-        # Ensure shared malaz-lab group write access for lab-runner regardless of SSH umask.
-        if _is_posix():
-            os.chmod(run_out_dir, 0o2770)  # noqa: S103 - malaz-lab group write, zero world perms
-    except OSError as exc:
-        raise DispatchError("INTERNAL_ERROR", f"cannot create run output dir: {exc}", exit_code=3) from exc
+    triage_out_path = _confine_child(cfg.state_dir, f"triage_{run_slug}.json")
 
     cmd = [
         *cfg.runner_cmd,
-        "--staging-dir",
-        str(corpus_dir),
+        "--corpus-id",
+        corpus_id,
+        "--run-id",
+        run_slug,
         "--malaz-bundle-dir",
         str(bundle_dir),
-        "--output-dir",
-        str(run_out_dir),
         "--engine-profile",
         engine_profile,
         "--build-sha",
         build_sha,
+        "--triage-out",
+        str(triage_out_path),
     ]
     try:
-        res = subprocess.run(
-            cmd,
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=cfg.run_timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise DispatchError("RUN_TIMEOUT", "lab runner timed out", exit_code=3) from exc
-    except OSError as exc:
-        raise DispatchError(
-            "RUN_FAILED", f"failed to invoke runner: {type(exc).__name__}", exit_code=3
-        ) from exc
-
-    if res.returncode != 0:
-        raise DispatchError("RUN_FAILED", f"lab runner exited with {res.returncode}", exit_code=3)
-
-    triage_path = run_out_dir / "ai_triage_dev.json"
-    if (
-        not os.path.lexists(str(triage_path))
-        or _is_reparse_or_symlink(triage_path)
-        or not triage_path.is_file()
-    ):
-        raise DispatchError(
-            "TRIAGE_MISSING", "runner did not produce ai_triage_dev.json", exit_code=3
-        )
-
-    try:
-        if triage_path.stat().st_size > HARD_MAX_TRIAGE_JSON_BYTES:
-            raise DispatchError(
-                "TRIAGE_INVALID", "ai_triage_dev.json exceeds size limit", exit_code=3
+        try:
+            res = subprocess.run(
+                cmd,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=cfg.command_timeout_s,
+                check=False,
             )
-        raw_bytes = triage_path.read_bytes()
-    except DispatchError:
-        raise
-    except OSError as exc:
-        raise DispatchError(
-            "TRIAGE_INVALID", f"cannot read ai_triage_dev.json: {exc}", exit_code=3
-        ) from exc
-    if len(raw_bytes) > HARD_MAX_TRIAGE_JSON_BYTES or b"\x00" in raw_bytes:
-        raise DispatchError(
-            "TRIAGE_INVALID", "ai_triage_dev.json exceeds size or contains NUL", exit_code=3
-        )
-    try:
-        triage_doc = json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise DispatchError(
-            "TRIAGE_INVALID", f"malformed ai_triage_dev.json: {exc}", exit_code=3
-        ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise DispatchError("RUN_TIMEOUT", "lab runner timed out", exit_code=3) from exc
+        except OSError as exc:
+            raise DispatchError(
+                "RUN_FAILED", f"failed to invoke runner: {type(exc).__name__}", exit_code=3
+            ) from exc
 
-    return _validate_triage_doc(
-        triage_doc,
-        expected_engine_profile=engine_profile,
-        expected_manifest_sha=actual_msha,
-    )
+        if res.returncode != 0:
+            raise DispatchError("RUN_FAILED", f"lab runner exited with {res.returncode}", exit_code=3)
+
+        raw_bytes = _read_regular_file_bounded(
+            triage_out_path,
+            max_bytes=HARD_MAX_TRIAGE_JSON_BYTES,
+            missing_code="TRIAGE_MISSING",
+            invalid_code="TRIAGE_INVALID",
+        )
+        if b"\x00" in raw_bytes:
+            raise DispatchError(
+                "TRIAGE_INVALID", "ai_triage_dev.json contains NUL byte", exit_code=3
+            )
+        try:
+            triage_doc = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise DispatchError(
+                "TRIAGE_INVALID", f"malformed ai_triage_dev.json: {type(exc).__name__}", exit_code=3
+            ) from exc
+
+        return _validate_triage_doc(
+            triage_doc,
+            expected_engine_profile=engine_profile,
+        )
+    finally:
+        with contextlib.suppress(OSError):
+            triage_out_path.unlink(missing_ok=True)
 
 
 @contextlib.contextmanager
 def _quota_lock(lock_path: Path) -> Iterator[None]:
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(str(lock_path), flags, 0o600)
     except OSError as exc:
-        raise DispatchError("INTERNAL_ERROR", f"cannot open quota lock: {exc}", exit_code=3) from exc
-    fh = os.fdopen(fd, "a+b")
+        raise DispatchError("INTERNAL_ERROR", "cannot open quota lock", exit_code=3) from exc
     try:
-        if fcntl is not None:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        elif msvcrt is not None:
-            fh.seek(0, os.SEEK_END)
-            if fh.tell() == 0:
-                fh.write(b"0")
-                fh.flush()
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        fh = os.fdopen(fd, "a+b")
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise DispatchError("INTERNAL_ERROR", "cannot wrap quota lock", exit_code=3) from exc
+    try:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            elif msvcrt is not None:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() == 0:
+                    fh.write(b"0")
+                    fh.flush()
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        except OSError as exc:
+            raise DispatchError("INTERNAL_ERROR", "cannot lock quota file", exit_code=3) from exc
         yield
     finally:
-        try:
+        with contextlib.suppress(OSError):
             if fcntl is not None:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             elif msvcrt is not None:
                 fh.seek(0)
                 msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        except OSError:
-            pass
-        fh.close()
+        with contextlib.suppress(OSError):
+            fh.close()
 
 
 def _reserve_daily_fetch_quota(
@@ -952,17 +1016,21 @@ def _reserve_daily_fetch_quota(
         tmp_path = state_dir / f".tmp_quota_{os.getpid()}.json"
         flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
         rendered = json.dumps(ledger, indent=2, ensure_ascii=True, sort_keys=True) + "\n"
-        fd = os.open(str(tmp_path), flags, 0o600)
+        fd = -1
         try:
+            fd = os.open(str(tmp_path), flags, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = -1
                 fh.write(rendered)
                 fh.flush()
             os.replace(tmp_path, ledger_path)
         except OSError as exc:
-            tmp_path.unlink(missing_ok=True)
-            raise DispatchError(
-                "INTERNAL_ERROR", f"failed saving quota ledger: {exc}", exit_code=3
-            ) from exc
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+            raise DispatchError("INTERNAL_ERROR", "failed saving quota ledger", exit_code=3) from exc
 
     return new_used, max_per_day - new_used
 
@@ -995,20 +1063,11 @@ def handle_fetch(
         )
 
     try:
-        cfg.corpora_dir.mkdir(parents=True, exist_ok=True)
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        raise DispatchError(
-            "INTERNAL_ERROR", f"cannot prepare corpora/state dir: {exc}", exit_code=3
-        ) from exc
-    if _is_reparse_or_symlink(cfg.corpora_dir) or _is_reparse_or_symlink(cfg.state_dir):
-        raise DispatchError("CONFIG_INVALID", "corpora_dir/state_dir must not be symlinks")
-    if _is_reparse_or_symlink(cfg.benign_dir) or not cfg.benign_dir.is_dir():
-        raise DispatchError("CONFIG_INVALID", "frozen benign_dir missing or invalid")
-
-    target_corpus_dir = _confine_child(cfg.corpora_dir, corpus_id)
-    if os.path.lexists(str(target_corpus_dir)):
-        raise DispatchError("CORPUS_EXISTS", f"immutable corpus already exists: {corpus_id}")
+        raise DispatchError("INTERNAL_ERROR", "cannot prepare state_dir", exit_code=3) from exc
+    if _is_reparse_or_symlink(cfg.state_dir):
+        raise DispatchError("CONFIG_INVALID", "state_dir must not be a symlink/reparse point")
 
     used_today, remaining_today = _reserve_daily_fetch_quota(
         cfg.state_dir,
@@ -1017,7 +1076,9 @@ def handle_fetch(
         max_per_day=cfg.max_fetch_per_day,
     )
 
-    result_json_path = cfg.state_dir / f".fetch_result_{corpus_id}_{uuid.uuid4().hex[:8]}.json"
+    result_json_path = _confine_child(
+        cfg.state_dir, f"fetch_result_{corpus_id}_{uuid.uuid4().hex[:8]}.json"
+    )
     cmd = [
         *cfg.fetch_cmd,
         "--corpus-id",
@@ -1026,10 +1087,6 @@ def handle_fetch(
         ",".join(file_types),
         "--limit",
         str(limit),
-        "--target-dir",
-        str(target_corpus_dir),
-        "--benign-dir",
-        str(cfg.benign_dir),
         "--result-json",
         str(result_json_path),
     ]
@@ -1043,7 +1100,7 @@ def handle_fetch(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=cfg.fetch_timeout,
+                timeout=cfg.command_timeout_s,
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
@@ -1056,18 +1113,19 @@ def handle_fetch(
         if res.returncode != 0:
             raise DispatchError("FETCH_FAILED", f"lab-fetch exited with {res.returncode}", exit_code=3)
 
-        if (
-            not os.path.lexists(str(result_json_path))
-            or _is_reparse_or_symlink(result_json_path)
-            or not result_json_path.is_file()
-        ):
-            raise DispatchError("FETCH_FAILED", "lab-fetch did not write result JSON", exit_code=3)
-
+        raw_bytes = _read_regular_file_bounded(
+            result_json_path,
+            max_bytes=HARD_MAX_FETCH_RESULT_BYTES,
+            missing_code="FETCH_FAILED",
+            invalid_code="FETCH_FAILED",
+        )
+        if b"\x00" in raw_bytes:
+            raise DispatchError("FETCH_FAILED", "lab-fetch result contains NUL byte", exit_code=3)
         try:
-            raw_res = json.loads(result_json_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            raw_res = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
             raise DispatchError(
-                "FETCH_FAILED", f"invalid lab-fetch result JSON: {exc}", exit_code=3
+                "FETCH_FAILED", f"invalid lab-fetch result JSON: {type(exc).__name__}", exit_code=3
             ) from exc
         if not isinstance(raw_res, dict):
             raise DispatchError("FETCH_FAILED", "lab-fetch result must be a JSON object", exit_code=3)
@@ -1093,22 +1151,6 @@ def handle_fetch(
         if not _SHA256_RE.fullmatch(manifest_sha):
             raise DispatchError("FETCH_FAILED", "invalid manifest_sha256 in fetch result", exit_code=3)
 
-        manifest_path = target_corpus_dir / "input_ro" / "manifest.json"
-        if _is_reparse_or_symlink(manifest_path) or not manifest_path.is_file():
-            raise DispatchError(
-                "FETCH_FAILED", "fetched corpus missing input_ro/manifest.json", exit_code=3
-            )
-        try:
-            actual_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-        except OSError as exc:
-            raise DispatchError(
-                "FETCH_FAILED", f"cannot read fetched manifest.json: {exc}", exit_code=3
-            ) from exc
-        if actual_sha != manifest_sha:
-            raise DispatchError(
-                "FETCH_FAILED", "manifest_sha256 mismatch on fetched corpus", exit_code=3
-            )
-
         return {
             "schema": SCHEMA_FETCH_OK,
             "status": "ok",
@@ -1130,7 +1172,8 @@ def handle_fetch(
             "daily_quota_remaining": remaining_today,
         }
     finally:
-        result_json_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            result_json_path.unlink(missing_ok=True)
 
 
 def dispatch_command(
@@ -1219,6 +1262,15 @@ def main(
         }
         print(json.dumps(err_payload, ensure_ascii=True, indent=2))
         return exc.exit_code
+    except Exception:
+        err_payload = {
+            "schema": SCHEMA_DISPATCH_ERR,
+            "status": "error",
+            "error_code": "INTERNAL_ERROR",
+            "detail": "internal dispatch failure",
+        }
+        print(json.dumps(err_payload, ensure_ascii=True, indent=2))
+        return 3
 
     print(json.dumps(result, ensure_ascii=True, indent=2))
     return 0

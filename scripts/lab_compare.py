@@ -401,6 +401,20 @@ def compare_runs(
 def build_blind_gate_payload(comp: dict[str, Any]) -> dict[str, Any]:
     """Build strictly minimal blind-gate JSON (zero buckets, sample lists, or free text)."""
     delta = comp["delta"]
+    base_m = comp.get("baseline", {})
+    curr_m = comp.get("current", {})
+    if (
+        delta.get("recall_red_pp") is None
+        or delta.get("fp_red_pp") is None
+        or int(base_m.get("malicious_total", 0)) == 0
+        or int(curr_m.get("malicious_total", 0)) == 0
+        or int(base_m.get("benign_total", 0)) == 0
+        or int(curr_m.get("benign_total", 0)) == 0
+    ):
+        split_name = comp.get("split")
+        raise CompareInputError(
+            f"--blind-gate erfordert mindestens 1 Malicious- und 1 Benign-Sample im Split '{split_name}'."
+        )
     codes = [c for c in comp.get("regression_codes", []) if c in REGRESSION_CODES]
     return {
         "passed": not bool(comp["regressed"]),
@@ -458,7 +472,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.blind_gate:
-        blind_payload = build_blind_gate_payload(comp)
+        try:
+            blind_payload = build_blind_gate_payload(comp)
+        except CompareInputError as exc:
+            print(f"FEHLER: {exc}", file=sys.stderr)
+            return 2
         rendered_blind = json.dumps(blind_payload, ensure_ascii=True, indent=2) + "\n"
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)

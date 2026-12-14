@@ -598,7 +598,7 @@ def main(argv: list[str] | None = None) -> int:
             zsha = sha256_file(zp)
             dest_name = f"{idx:04d}_{zsha[:12]}.zip"
             dest_path = bad_zips_dir / dest_name
-            shutil.copy2(zp, dest_path)
+            shutil.copyfile(zp, dest_path)
             actual_dest_sha = sha256_file(dest_path)
             if actual_dest_sha != zsha:
                 dest_path.unlink(missing_ok=True)
@@ -619,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
     for bent in staged_benign:
         dest = benign_out_dir / bent.name
         try:
-            shutil.copy2(bent.src_path, dest)
+            shutil.copyfile(bent.src_path, dest)
         except OSError:
             dest.unlink(missing_ok=True)
             total_unpacked_bytes = max(0, total_unpacked_bytes - bent.size_bytes)

@@ -412,6 +412,42 @@ def _validate_preflight(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _is_posix() -> bool:
+    return os.name == "posix"
+
+
+def _copy_tree_writable(src: Path, dst: Path) -> None:
+    """Copy a directory tree with owner-writable modes (never copystat 0o550/0o440 or follow symlinks)."""
+    if src.is_symlink():
+        raise PreflightError(f"symlink rejected while staging ISO tree: {src}")
+    os.makedirs(dst, exist_ok=True)
+    if _is_posix():
+        os.chmod(dst, 0o700)
+    for root_str, dirs, files in os.walk(src, topdown=True, followlinks=False):
+        root_p = Path(root_str)
+        rel = root_p.relative_to(src)
+        target_root = dst / rel
+        os.makedirs(target_root, exist_ok=True)
+        if _is_posix():
+            os.chmod(target_root, 0o700)
+        for dname in dirs:
+            src_d = root_p / dname
+            if src_d.is_symlink():
+                raise PreflightError(f"symlink rejected while staging ISO tree: {src_d}")
+            dst_d = target_root / dname
+            os.makedirs(dst_d, exist_ok=True)
+            if _is_posix():
+                os.chmod(dst_d, 0o700)
+        for fname in files:
+            src_f = root_p / fname
+            if src_f.is_symlink():
+                raise PreflightError(f"symlink rejected while staging ISO tree: {src_f}")
+            dst_f = target_root / fname
+            shutil.copyfile(src_f, dst_f, follow_symlinks=False)
+            if _is_posix():
+                os.chmod(dst_f, 0o600)
+
+
 def _stage_iso_tree(
     stage_dir: Path,
     *,
@@ -426,16 +462,22 @@ def _stage_iso_tree(
 ) -> None:
     dst_in = stage_dir / "input_ro"
     dst_malaz = stage_dir / "malaz"
-    shutil.copytree(input_ro, dst_in, symlinks=False)
-    shutil.copytree(malaz_bundle_dir, dst_malaz, symlinks=False)
+    _copy_tree_writable(input_ro, dst_in)
+    _copy_tree_writable(malaz_bundle_dir, dst_malaz)
     if sevenz_dir is not None:
         for name in ("7z.exe", "7z.dll", "7za.exe"):
             src_file = sevenz_dir / name
             if src_file.is_file():
-                shutil.copyfile(src_file, dst_malaz / name)
+                dst_7z = dst_malaz / name
+                shutil.copyfile(src_file, dst_7z)
+                if _is_posix():
+                    os.chmod(dst_7z, 0o600)
 
     for script_name in ("sandbox_inner.ps1", "lab_guard.ps1"):
-        shutil.copyfile(scripts_dir / script_name, dst_in / script_name)
+        dst_script = dst_in / script_name
+        shutil.copyfile(scripts_dir / script_name, dst_script)
+        if _is_posix():
+            os.chmod(dst_script, 0o600)
 
     cfg = {
         "schema_version": 1,
@@ -447,9 +489,10 @@ def _stage_iso_tree(
         "zip_password": zip_password,
         "auto_shutdown": False,
     }
-    (dst_in / "sandbox_cfg.json").write_text(
-        json.dumps(cfg, indent=2) + "\n", encoding="utf-8"
-    )
+    cfg_path = dst_in / "sandbox_cfg.json"
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    if _is_posix():
+        os.chmod(cfg_path, 0o600)
 
 
 class ProxmoxClient:

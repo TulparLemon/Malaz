@@ -258,6 +258,7 @@ function Get-SandboxGuestLiveState {
 
     try {
         $dns = @(Get-DnsClientServerAddress -ErrorAction Stop |
+            Where-Object { $_.InterfaceAlias -notmatch 'Loopback' -and $_.InterfaceIndex -ne 1 } |
             ForEach-Object { $_.ServerAddresses } |
             Where-Object { $_ })
         $state.dns_servers = $dns
@@ -292,9 +293,24 @@ function Get-SandboxGuestLiveState {
 }
 
 
+function Get-PlatformSortVersion {
+    param([System.IO.FileInfo]$File)
+    $dirName = if ($null -ne $File.Directory) { $File.Directory.Name } else { '' }
+    $baseVer = ($dirName -split '-', 2)[0]
+    $parsed = $null
+    if ([version]::TryParse($baseVer, [ref]$parsed)) {
+        return $parsed
+    }
+    return [version]'0.0.0.0'
+}
+
+
 function Find-MpCmdRunExe {
     $platformMatches = @(Get-ChildItem -Path "$env:ProgramData\Microsoft\Windows Defender\Platform\*\MpCmdRun.exe" -File -ErrorAction SilentlyContinue |
-        Sort-Object FullName -Descending)
+        Sort-Object -Property @(
+            @{ Expression = { Get-PlatformSortVersion $_ }; Descending = $true },
+            @{ Expression = { $_.FullName }; Descending = $true }
+        ))
     if ($platformMatches.Count -gt 0) {
         return $platformMatches[0].FullName
     }
@@ -332,6 +348,7 @@ function Get-ProxmoxGuestLiveState {
 
     try {
         $dns = @(Get-DnsClientServerAddress -ErrorAction Stop |
+            Where-Object { $_.InterfaceAlias -notmatch 'Loopback' -and $_.InterfaceIndex -ne 1 } |
             ForEach-Object { $_.ServerAddresses } |
             Where-Object { $_ })
         $state.dns_servers = $dns

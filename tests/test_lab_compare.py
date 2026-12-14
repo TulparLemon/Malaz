@@ -575,3 +575,41 @@ def test_compare_blind_gate_pass_and_regression_codes(tmp_path, capsys):
         )
         == 2
     )
+
+
+def test_compare_blind_gate_fails_closed_on_empty_or_incomplete_split(tmp_path, capsys):
+    """Completeness Invariant: --blind-gate must NEVER emit passed=true / Exit 0 when
+    malicious_total == 0 or benign_total == 0 in the selected split.
+    """
+    msha = "2" * 64
+    dev_only = [
+        _row("m1.pdf", "malicious", "detected", "RED", split="dev", ftype="pdf", family="Emotet"),
+        _row("b1.pdf", "benign", "clean", "GREEN", split="dev", ftype="pdf", family="benign"),
+    ]
+    benign_only_test = [
+        _row("b1.pdf", "benign", "clean", "GREEN", split="test", ftype="pdf", family="benign"),
+    ]
+    malicious_only_test = [
+        _row("m1.pdf", "malicious", "detected", "RED", split="test", ftype="pdf", family="Emotet"),
+    ]
+    for idx, rows in enumerate((dev_only, benign_only_test, malicious_only_test), 1):
+        b_dir = _write_run(tmp_path / f"empty_b_{idx}", rows, manifest_sha256=msha)
+        c_dir = _write_run(tmp_path / f"empty_c_{idx}", rows, manifest_sha256=msha)
+        out_json = tmp_path / f"should_not_exist_{idx}.json"
+        rc = lab_compare.main(
+            [
+                "--baseline",
+                str(b_dir),
+                "--current",
+                str(c_dir),
+                "--split",
+                "test",
+                "--blind-gate",
+                "--json",
+                str(out_json),
+            ]
+        )
+        assert rc == 2
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert not out_json.exists()

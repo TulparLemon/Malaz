@@ -218,8 +218,8 @@ def load_api_key(key_file: Path) -> str:
             )
     try:
         raw = key_file.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise FetchConfigError(f"cannot read API key file: {exc}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise FetchConfigError(f"cannot read API key file: {type(exc).__name__}") from exc
     lines = [ln for ln in raw.splitlines() if ln.strip()]
     if len(lines) != 1:
         raise FetchConfigError("API key file must contain exactly one non-empty line")

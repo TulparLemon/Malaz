@@ -772,3 +772,54 @@ def test_ingest_split_by_family_groups_known_families_only_and_preserves_prev(tm
     m2 = load_manifest(staging2 / "input_ro" / "manifest.json")
     new_entry = next(e for e in m2.entries if e.sha256 == new_sha)
     assert new_entry.split == agent_prev_split
+
+
+def test_ingest_case_insensitive_family_split_and_uses_copyfile_not_copy2(tmp_path, monkeypatch):
+    """Neon BLOCKER #2: case-variant family names ('Heodo'/'heodo'/'HEODO') must never
+    split across dev/test, and ingest must use shutil.copyfile (not copy2) so umask 0027 applies.
+    """
+    import shutil
+
+    def _forbid_copy2(*_a: object, **_kw: object) -> None:
+        raise AssertionError("lab_ingest must use shutil.copyfile, not shutil.copy2")
+
+    monkeypatch.setattr(shutil, "copy2", _forbid_copy2)
+
+    bad = tmp_path / "bad_case"
+    ben = tmp_path / "ben_case"
+    bad.mkdir()
+    ben.mkdir()
+    (ben / "clean.txt").write_text("benign file\n", encoding="utf-8")
+
+    family_map: dict[str, str] = {}
+    for idx, fam_variant in enumerate(("Heodo", "heodo", "HEODO", "HeOdO")):
+        payload = f"%PDF-1.7\nHeodo variant {idx}\n%%EOF\n".encode()
+        digest = hashlib.sha256(payload).hexdigest()
+        family_map[digest] = fam_variant
+        _make_aes_zip(bad / f"heodo_{idx}.zip", [(f"s{idx}.pdf", payload)])
+
+    fmap_path = tmp_path / "family_map_case.json"
+    fmap_path.write_text(json.dumps(family_map), encoding="utf-8")
+    staging = tmp_path / "staging_case"
+
+    rc = lab_ingest.main(
+        [
+            "--bad-zips",
+            str(bad),
+            "--benign-dir",
+            str(ben),
+            "--family-map",
+            str(fmap_path),
+            "--staging-dir",
+            str(staging),
+            "--corpus-id",
+            "case-fam-v1",
+            "--test-ratio",
+            "0.5",
+            "--split-by-family",
+        ]
+    )
+    assert rc == 0
+    manifest = load_manifest(staging / "input_ro" / "manifest.json")
+    mal_splits = {e.split for e in manifest.entries if e.label == "malicious"}
+    assert len(mal_splits) == 1
