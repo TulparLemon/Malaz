@@ -23,6 +23,8 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_ID = "malaz.ai_triage_dev/1"
+# Must stay <= lab_ai_dispatch.HARD_MAX_TRIAGE_IDS_PER_ENTRY (64).
+MAX_IDS_PER_ENTRY = 64
 
 _SAMPLE_ID_RE = re.compile(r"^[0-9a-f]{64}\.[a-z0-9]{1,10}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -95,7 +97,6 @@ def sanitize_family_id(raw: object, *, opaque: bool = False) -> str:
 def sanitize_rule_list(raw: object) -> list[str]:
     if not isinstance(raw, list):
         return []
-    out: list[str] = []
     seen: set[str] = set()
     for item in raw:
         token = str(item or "").strip()
@@ -103,10 +104,9 @@ def sanitize_rule_list(raw: object) -> list[str]:
         # rule prefix itself is a clean single identifier without whitespace.
         if "(" in token:
             token = token.split("(", 1)[0].strip()
-        if _RULE_ID_RE.fullmatch(token) and token not in seen:
+        if _RULE_ID_RE.fullmatch(token):
             seen.add(token)
-            out.append(token)
-    return out
+    return sorted(seen)[:MAX_IDS_PER_ENTRY]
 
 
 def map_error_code(raw_error: object, status: str) -> str:

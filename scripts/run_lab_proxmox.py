@@ -68,7 +68,7 @@ SIG_STALE_DAYS = 14
 _VALID_AV_ENGINES = frozenset(
     {"disabled", "defender", "clamav", "defender+clamav", "none", "unknown"}
 )
-_SEVENZ_NAMES = frozenset({"7z.exe", "7z.dll", "7za.exe"})
+_SEVENZ_NAMES = frozenset({"7z.exe", "7z.dll", "7za.exe", "7zr.exe"})
 XORRISO_TIMEOUT = 600
 POSTPROCESS_TIMEOUT = 120
 
@@ -435,7 +435,73 @@ def _is_symlink_or_reparse(path: Path) -> bool:
     return False
 
 
-def _copy_tree_writable(src: Path, dst: Path) -> None:
+def _copy_regular_file_nofollow(src_f: Path, dst_f: Path) -> None:
+    """Copy a single regular file without following symlinks (closes CWE-367 copyfile+chmod TOCTOU)."""
+    if _is_symlink_or_reparse(src_f):
+        raise PreflightError(
+            f"symlink/reparse point rejected while staging ISO tree: {src_f}"
+        )
+    st_l = os.lstat(src_f)
+    if not stat.S_ISREG(st_l.st_mode):
+        raise PreflightError(
+            f"non-regular file rejected while staging ISO tree: {src_f}"
+        )
+    sflags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        sfd = os.open(str(src_f), sflags)
+    except OSError as exc:
+        raise PreflightError(
+            f"symlink/unreadable file rejected while staging ISO tree: {src_f}: {exc}"
+        ) from exc
+    dfd = -1
+    try:
+        st_f = os.fstat(sfd)
+        if not stat.S_ISREG(st_f.st_mode):
+            raise PreflightError(
+                f"non-regular file rejected while staging ISO tree: {src_f}"
+            )
+        dflags = (
+            os.O_CREAT
+            | os.O_EXCL
+            | os.O_WRONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        try:
+            dfd = os.open(str(dst_f), dflags, 0o600)
+        except OSError as exc:
+            raise PreflightError(
+                f"cannot safely create staged file {dst_f}: {exc}"
+            ) from exc
+        with os.fdopen(sfd, "rb") as sfh:
+            sfd = -1
+            with os.fdopen(dfd, "wb") as dfh:
+                dfd = -1
+                shutil.copyfileobj(sfh, dfh, length=65536)
+                if _is_posix():
+                    fchmod = getattr(os, "fchmod", None)
+                    if fchmod is not None:
+                        fchmod(dfh.fileno(), 0o600)
+                    else:
+                        os.chmod(dst_f, 0o600)
+    finally:
+        if dfd >= 0:
+            os.close(dfd)
+        if sfd >= 0:
+            os.close(sfd)
+
+
+def _copy_tree_writable(
+    src: Path,
+    dst: Path,
+    *,
+    reject_names: frozenset[str] = frozenset(),
+) -> None:
     """Copy a directory tree with owner-writable modes (never copystat 0o550/0o440 or follow symlinks)."""
     if _is_symlink_or_reparse(src):
         raise PreflightError(f"symlink/reparse point rejected while staging ISO tree: {src}")
@@ -459,6 +525,10 @@ def _copy_tree_writable(src: Path, dst: Path) -> None:
             os.chmod(target_root, 0o700)
         for dname in dirs:
             src_d = root_p / dname
+            if reject_names and dname.lower() in reject_names:
+                raise PreflightError(
+                    f"untrusted {dname} rejected while staging ISO tree: {src_d}"
+                )
             if _is_symlink_or_reparse(src_d):
                 raise PreflightError(
                     f"symlink/reparse point rejected while staging ISO tree: {src_d}"
@@ -469,19 +539,11 @@ def _copy_tree_writable(src: Path, dst: Path) -> None:
                 os.chmod(dst_d, 0o700)
         for fname in files:
             src_f = root_p / fname
-            if _is_symlink_or_reparse(src_f):
+            if reject_names and fname.lower() in reject_names:
                 raise PreflightError(
-                    f"symlink/reparse point rejected while staging ISO tree: {src_f}"
+                    f"untrusted {fname} rejected while staging ISO tree: {src_f}"
                 )
-            st_f = os.lstat(src_f)
-            if not stat.S_ISREG(st_f.st_mode):
-                raise PreflightError(
-                    f"non-regular file rejected while staging ISO tree: {src_f}"
-                )
-            dst_f = target_root / fname
-            shutil.copyfile(src_f, dst_f, follow_symlinks=False)
-            if _is_posix():
-                os.chmod(dst_f, 0o600)
+            _copy_regular_file_nofollow(src_f, target_root / fname)
 
 
 def _stage_iso_tree(
@@ -499,7 +561,11 @@ def _stage_iso_tree(
     dst_in = stage_dir / "input_ro"
     dst_malaz = stage_dir / "malaz"
     _copy_tree_writable(input_ro, dst_in)
-    _copy_tree_writable(malaz_bundle_dir, dst_malaz)
+    _copy_tree_writable(
+        malaz_bundle_dir,
+        dst_malaz,
+        reject_names=_SEVENZ_NAMES if sevenz_dir is not None else frozenset(),
+    )
     if sevenz_dir is not None:
         for name in ("7z.exe", "7z.dll", "7za.exe"):
             src_file = sevenz_dir / name
@@ -507,19 +573,13 @@ def _stage_iso_tree(
                 if _is_symlink_or_reparse(src_file):
                     raise PreflightError(f"symlink/reparse point rejected in sevenz_dir: {src_file}")
                 if src_file.is_file():
-                    dst_7z = dst_malaz / name
-                    shutil.copyfile(src_file, dst_7z, follow_symlinks=False)
-                    if _is_posix():
-                        os.chmod(dst_7z, 0o600)
+                    _copy_regular_file_nofollow(src_file, dst_malaz / name)
 
     for script_name in ("sandbox_inner.ps1", "lab_guard.ps1"):
         src_script = scripts_dir / script_name
         if _is_symlink_or_reparse(src_script):
             raise PreflightError(f"symlink/reparse point rejected in scripts_dir: {src_script}")
-        dst_script = dst_in / script_name
-        shutil.copyfile(src_script, dst_script, follow_symlinks=False)
-        if _is_posix():
-            os.chmod(dst_script, 0o600)
+        _copy_regular_file_nofollow(src_script, dst_in / script_name)
 
     cfg = {
         "schema_version": 1,
@@ -996,10 +1056,15 @@ def _fetch_and_validate_outputs(
     """Staged QGA output fetch & integrity validation (Spec 018 §3.4)."""
     # Terminate all unprivileged labrunner processes BEFORE reading outputs
     # to eliminate live-process TOCTOU races on C:\lab_out.
-    with contextlib.suppress(ProxmoxApiError):
+    try:
         client.agent_exec_wait(
             vmid,
             ["taskkill.exe", "/F", "/FI", "USERNAME eq labrunner"],
+        )
+    except ProxmoxApiError as exc:
+        print(
+            f"run_lab_proxmox [warn]: taskkill labrunner failed before output fetch: {exc}",
+            file=sys.stderr,
         )
 
     done_raw = client.agent_file_read_bytes(vmid, f"{guest_out_dir}\\DONE.json")
@@ -1101,6 +1166,8 @@ def _run_postprocessing(
         r1 = subprocess.run(
             [
                 python_exe,
+                "-I",
+                "-B",
                 str(scripts_dir / "realworld_report.py"),
                 str(manifest_path),
                 str(output_dir / "results.csv"),
@@ -1127,6 +1194,8 @@ def _run_postprocessing(
         r2 = subprocess.run(
             [
                 python_exe,
+                "-I",
+                "-B",
                 str(scripts_dir / "lab_ai_export.py"),
                 "--report",
                 str(report_json),
@@ -1244,9 +1313,9 @@ def run_proxmox_lab(args: argparse.Namespace) -> int:
             build_run_iso(stage_dir, iso_path)
 
             try:
-                client.cleanup_orphan_isos(args.iso_storage)
                 client.vm_stop(args.vmid)
                 client.vm_rollback(args.vmid, args.snapshot)
+                client.cleanup_orphan_isos(args.iso_storage)
                 client.upload_iso_streamed(args.iso_storage, iso_path, iso_filename)
                 iso_uploaded = True
                 client.vm_set_cdrom(
