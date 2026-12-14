@@ -1362,3 +1362,48 @@ def test_t4_copy_tree_writable_fails_closed_on_walk_error_and_reparse_point(
     )
     with pytest.raises(run_lab_proxmox.PreflightError, match="non-regular file"):
         run_lab_proxmox._copy_tree_writable(src, tmp_path / "dst_fifo")
+
+
+def test_build_run_iso_xorriso_cli_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """build_run_iso must invoke xorriso 1.5.x compatible mkisofs flags (no -udf or --)."""
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / ("a" * 64 + ".abcdefghij")).write_text("benign", encoding="utf-8")
+    iso_path = tmp_path / "run.iso"
+
+    captured: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        captured.append(list(cmd))
+        iso_path.write_bytes(b"ISO_OK")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(
+        run_lab_proxmox.shutil,
+        "which",
+        lambda name: "/usr/bin/xorriso" if name == "xorriso" else None,
+    )
+    monkeypatch.setattr(run_lab_proxmox.subprocess, "run", _fake_run)
+
+    run_lab_proxmox.build_run_iso(stage, iso_path)
+
+    assert len(captured) == 1
+    cmd = captured[0]
+    assert "-udf" not in cmd
+    assert "--" not in cmd
+    assert cmd[:10] == [
+        "/usr/bin/xorriso",
+        "-as",
+        "mkisofs",
+        "-iso-level",
+        "3",
+        "-J",
+        "-joliet-long",
+        "-V",
+        "MALAZLAB",
+        "-o",
+    ]
+    assert cmd[10] == str(iso_path)
+    assert cmd[11] == str(stage.resolve())
