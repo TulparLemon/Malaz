@@ -561,8 +561,24 @@ def handle_run(
         raise DispatchError("INVALID_ARGS", "build_sha must be 40 lowercase hex chars")
 
     corpus_dir = _confine_child(cfg.corpora_dir, corpus_id)
-    if _is_reparse_or_symlink(corpus_dir) or not (corpus_dir / "input_ro" / "manifest.json").is_file():
+    manifest_file = corpus_dir / "input_ro" / "manifest.json"
+    if (
+        _is_reparse_or_symlink(corpus_dir)
+        or _is_reparse_or_symlink(manifest_file)
+        or not manifest_file.is_file()
+    ):
         raise DispatchError("CORPUS_NOT_FOUND", f"frozen corpus not found: {corpus_id}")
+    manifest_sha_file = corpus_dir / "input_ro" / "manifest.sha256"
+    if os.path.lexists(str(manifest_sha_file)):
+        if _is_reparse_or_symlink(manifest_sha_file) or not manifest_sha_file.is_file():
+            raise DispatchError("CORPUS_INVALID", "invalid manifest.sha256 sidecar")
+        first_ln = manifest_sha_file.read_text(encoding="utf-8").splitlines()
+        parts = first_ln[0].strip().split() if first_ln else []
+        if len(parts) < 2 or not _SHA256_RE.fullmatch(parts[0].lower()):
+            raise DispatchError("CORPUS_INVALID", "malformed manifest.sha256 sidecar")
+        actual_msha = hashlib.sha256(manifest_file.read_bytes()).hexdigest()
+        if actual_msha != parts[0].lower():
+            raise DispatchError("CORPUS_INVALID", "corpus manifest.json failed sha256 verification")
 
     bundle_dir = _confine_child(cfg.bundles_dir, build_sha)
     if _is_reparse_or_symlink(bundle_dir) or not (bundle_dir / "Malaz.exe").is_file():
@@ -638,9 +654,26 @@ def handle_run(
             "TRIAGE_INVALID", f"malformed ai_triage_dev.json: {exc}", exit_code=3
         ) from exc
 
-    if not isinstance(triage_doc, dict) or triage_doc.get("schema") != SCHEMA_TRIAGE_DEV:
+    allowed_triage_keys = frozenset(
+        {
+            "schema",
+            "engine_profile",
+            "av_engines",
+            "av_signatures_stale",
+            "manifest_sha256",
+            "totals_dev",
+            "dev_misses",
+            "dev_yellow_malicious",
+            "dev_false_positives",
+        }
+    )
+    if (
+        not isinstance(triage_doc, dict)
+        or triage_doc.get("schema") != SCHEMA_TRIAGE_DEV
+        or not set(triage_doc.keys()).issubset(allowed_triage_keys)
+    ):
         raise DispatchError(
-            "TRIAGE_INVALID", "unexpected schema in ai_triage_dev.json", exit_code=3
+            "TRIAGE_INVALID", "unexpected schema or keys in ai_triage_dev.json", exit_code=3
         )
     return triage_doc
 
@@ -862,6 +895,13 @@ def handle_fetch(
                     "FETCH_FAILED", f"invalid counter '{key}' in fetch result", exit_code=3
                 )
             counters[key] = val
+        for opt_key in ("skipped_not_zip", "skipped_oversize", "skipped_truncated"):
+            opt_val = raw_res.get(opt_key, 0)
+            if isinstance(opt_val, bool) or not isinstance(opt_val, int) or opt_val < 0:
+                raise DispatchError(
+                    "FETCH_FAILED", f"invalid counter '{opt_key}' in fetch result", exit_code=3
+                )
+            counters[opt_key] = opt_val
 
         manifest_sha = str(raw_res.get("manifest_sha256") or "").strip().lower()
         if not _SHA256_RE.fullmatch(manifest_sha):
@@ -886,6 +926,10 @@ def handle_fetch(
             "file_types": file_types,
             "requested_limit": limit,
             "downloaded": counters["downloaded"],
+            "partial": counters["downloaded"] < limit,
+            "skipped_not_zip": counters["skipped_not_zip"],
+            "skipped_oversize": counters["skipped_oversize"],
+            "skipped_truncated": counters["skipped_truncated"],
             "accepted_malicious": counters["accepted_malicious"],
             "accepted_benign": counters["accepted_benign"],
             "rejected_total": counters["rejected_total"],

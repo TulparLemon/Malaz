@@ -181,20 +181,21 @@ python scripts/lab_compare.py \
 - Closed `regression_codes`: `FP_RED_INCREASE`, `RECALL_RED_DROP`, `UNCHECKED_INCREASE`, `MISSING_INCREASE`, `INGEST_REJECTED_INCREASE`.
 - Exit codes: `0` pass, `1` regression detected, `2` invalid input/metadata/profile/corpus mismatch.
 
-### Step 4: Three-UID Controller Isolation & SSH Forced-Command (`scripts/lab_ai_dispatch.py`)
+### Step 4: Multi-UID Controller Isolation & SSH Forced-Command (`scripts/lab_ai_dispatch.py`)
 
-Separate privileges across three dedicated Linux users on the controller KVM VM with UID-scoped `nftables` rules (`meta skuid`):
+Separate privileges across four dedicated Linux users on the controller KVM VM with `table inet` (IPv4 + IPv6) UID-scoped `nftables` rules (`meta skuid`; block `lab-ai` from loopback proxy port `3128` as well) and a shared `malaz-lab` group with setgid directories (`chmod 2770` on `bundles_dir`/`runs_dir`, `2750` on `corpora_dir`, so `lab-runner` can read bundles uploaded by `lab-ai` with `0440`/`0550` and corpora frozen by `lab-fetch`):
 
 | Linux UID | Network Egress (`nftables`) | Secrets Accessible | Responsibility |
 | :--- | :--- | :--- | :--- |
-| `lab-fetch` | Loopback allowlist CONNECT proxy + allowlist DNS (`mb-api.abuse.ch:443` only) | `/etc/malaz-lab/mb_api_key` (`0600`) | Runs `scripts/lab_fetch.py` + `scripts/lab_ingest.py --split-by-family` into immutable frozen corpus snapshots |
-| `lab-runner` | Proxmox VE API port (`<pve-host>:8006` only; zero internet/DNS) | `/etc/malaz-lab/pve_token` (`0600`) | Runs `scripts/run_lab_proxmox.py` + `scripts/lab_ai_export.py` |
-| `lab-ai` | **Zero internet / zero LAN / zero DNS egress** | **None** | SSH Forced-Command entry point running `scripts/lab_ai_dispatch.py` |
+| `lab-proxy` | DNS + `443/tcp` only (enforces strict `CONNECT ^mb-api\.abuse\.ch:443$` allowlist; denies all other hosts) | **None** | Runs the local loopback allowlist CONNECT proxy (`127.0.0.1:3128`) |
+| `lab-fetch` | Loopback `127.0.0.1:3128` only (zero direct internet/LAN egress) | `/etc/malaz-lab/mb_api_key` (`0400`, `lab-fetch:root`) | Runs `/opt/malaz-lab/bin/fetch-and-ingest` (`scripts/lab_fetch.py` + `scripts/lab_ingest.py --split-by-family` + authoritative daily quota check) into immutable frozen corpus snapshots |
+| `lab-runner` | Proxmox VE API port (`<pve-host>:8006` only; zero internet/DNS) | `/etc/malaz-lab/pve_token` (`0400`, `lab-runner:root`) | Runs `scripts/run_lab_proxmox.py` + `scripts/lab_ai_export.py` |
+| `lab-ai` | **Zero internet / zero LAN / zero DNS egress** | **None** | SSH Forced-Command entry point running `scripts/lab_ai_dispatch.py` (`/bin/sh` login shell required by OpenSSH Forced-Command with locked password; harden `sshd_config` with `AllowUsers`, `AcceptEnv none`, `MaxSessions 2`, `ClientAliveInterval 30`, `ClientAliveCountMax 3`) |
 
 Configure `~lab-ai/.ssh/authorized_keys` with strict key restrictions:
 
 ```text
-restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command="/opt/malaz-lab/venv/bin/python /opt/malaz-lab/scripts/lab_ai_dispatch.py --config /etc/malaz-lab/ai_dispatch.json" ssh-ed25519 <AI_PUBKEY>
+restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command="/opt/malaz-lab/venv/bin/python -I -B /opt/malaz-lab/scripts/lab_ai_dispatch.py --config /etc/malaz-lab/ai_dispatch.json" ssh-ed25519 <AI_PUBKEY>
 ```
 
 `scripts/lab_ai_dispatch.py` parses `SSH_ORIGINAL_COMMAND` with `shlex.split` (`shell=False`) and allows exactly three commands:

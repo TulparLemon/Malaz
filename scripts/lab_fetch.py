@@ -37,6 +37,7 @@ import re
 import ssl
 import stat
 import sys
+import time
 import urllib.parse
 from datetime import UTC, datetime
 from pathlib import Path
@@ -92,7 +93,10 @@ MAX_ZIP_BYTES = 64 * 1024 * 1024
 STREAM_CHUNK_BYTES = 64 * 1024
 MAX_PER_TYPE = 100
 MAX_TOTAL_HARD_CAP = 500
+MAX_RATE_LIMIT_RETRIES = 2
+MAX_RETRY_AFTER_SECONDS = 5.0
 ZIP_LOCAL_HEADER_MAGIC = b"PK\x03\x04"
+_SLEEP_FN = time.sleep
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _FAMILY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
@@ -157,7 +161,7 @@ def validate_api_url(url: str) -> tuple[str, int, str]:
     if parsed.query or parsed.fragment:
         raise FetchConfigError("API URL must not contain query parameters or fragments")
     host = (parsed.hostname or "").lower()
-    if not host or host not in ALLOWED_API_HOSTS:
+    if not host or host.endswith(".") or host not in ALLOWED_API_HOSTS:
         raise FetchConfigError(f"API host {host!r} is not in ALLOWED_API_HOSTS")
     path = parsed.path or "/"
     if path not in ("/api/v1/", "/api/v1"):
@@ -308,26 +312,40 @@ def _post_form_open(
         "Accept": "application/json, application/zip",
         "Connection": "close",
     }
-    conn = _open_https(host, port, ssl_ctx=ssl_ctx, timeout=timeout, proxy=proxy)
-    try:
-        conn.request("POST", path, body=body, headers=headers)
-        resp = conn.getresponse()
-    except (TimeoutError, OSError, http.client.HTTPException, ssl.SSLError) as exc:
-        conn.close()
-        raise FetchNetworkError(f"HTTPS request failed: {type(exc).__name__}") from exc
+    for attempt in range(MAX_RATE_LIMIT_RETRIES + 1):
+        conn = _open_https(host, port, ssl_ctx=ssl_ctx, timeout=timeout, proxy=proxy)
+        try:
+            conn.request("POST", path, body=body, headers=headers)
+            resp = conn.getresponse()
+        except (TimeoutError, OSError, http.client.HTTPException, ssl.SSLError) as exc:
+            conn.close()
+            raise FetchNetworkError(f"HTTPS request failed: {type(exc).__name__}") from exc
 
-    # Fail closed on ANY redirect (allow_redirects=False) so Auth-Key is never forwarded.
-    if 300 <= resp.status < 400:
-        status = resp.status
-        resp.close()
-        conn.close()
-        raise FetchNetworkError(f"HTTP redirect rejected (status {status})")
-    if resp.status != 200:
-        status = resp.status
-        resp.close()
-        conn.close()
-        raise FetchNetworkError(f"API returned HTTP {status}")
-    return conn, resp
+        # Fail closed on ANY redirect (allow_redirects=False) so Auth-Key is never forwarded.
+        if 300 <= resp.status < 400:
+            status = resp.status
+            resp.close()
+            conn.close()
+            raise FetchNetworkError(f"HTTP redirect rejected (status {status})")
+
+        if resp.status in (429, 503) and attempt < MAX_RATE_LIMIT_RETRIES:
+            retry_hdr = (resp.getheader("Retry-After") or "").strip()
+            delay = min(float(attempt + 1), MAX_RETRY_AFTER_SECONDS)
+            if retry_hdr.isdigit():
+                delay = min(float(int(retry_hdr)), MAX_RETRY_AFTER_SECONDS)
+            resp.close()
+            conn.close()
+            _SLEEP_FN(delay)
+            continue
+
+        if resp.status != 200:
+            status = resp.status
+            resp.close()
+            conn.close()
+            raise FetchNetworkError(f"API returned HTTP {status}")
+        return conn, resp
+
+    raise FetchNetworkError("API request failed after rate-limit retries")
 
 
 def _read_json_capped(
@@ -358,10 +376,18 @@ def _stream_zip_to_file(
     *,
     max_bytes: int = MAX_ZIP_BYTES,
 ) -> str:
-    """Stream encrypted ZIP in 64-KiB chunks with magic and size verification.
+    """Stream encrypted ZIP in 64-KiB chunks with magic, size, and Content-Length verification.
 
-    Returns ``"downloaded"``, ``"not_zip"``, or ``"oversize"``.
+    Returns ``"downloaded"``, ``"not_zip"``, ``"oversize"``, or ``"truncated"``.
     """
+    expected_len: int | None = None
+    raw_cl = (resp.getheader("Content-Length") or "").strip() if hasattr(resp, "getheader") else ""
+    if raw_cl:
+        if not raw_cl.isdigit():
+            return "truncated"
+        expected_len = int(raw_cl)
+        if expected_len > max_bytes:
+            return "oversize"
     head = bytearray()
     while len(head) < 4:
         part = resp.read(STREAM_CHUNK_BYTES)
@@ -392,6 +418,9 @@ def _stream_zip_to_file(
                     return "oversize"
                 fh.write(chunk)
             fh.flush()
+        if expected_len is not None and total != expected_len:
+            tmp_path.unlink(missing_ok=True)
+            return "truncated"
         os.replace(tmp_path, dest_path)
     except OSError as exc:
         tmp_path.unlink(missing_ok=True)
@@ -539,6 +568,7 @@ def fetch_samples(
     skipped_existing = 0
     skipped_not_zip = 0
     skipped_oversize = 0
+    skipped_truncated = 0
 
     for sample_sha, fam in candidates:
         dest_zip = zips_dir / f"{sample_sha}.zip"
@@ -572,6 +602,9 @@ def fetch_samples(
         if outcome == "oversize":
             skipped_oversize += 1
             continue
+        if outcome == "truncated":
+            skipped_truncated += 1
+            continue
 
         downloaded_sha256.append(sample_sha)
         if sample_sha not in family_map or (
@@ -592,6 +625,7 @@ def fetch_samples(
         "skipped_existing": skipped_existing,
         "skipped_not_zip": skipped_not_zip,
         "skipped_oversize": skipped_oversize,
+        "skipped_truncated": skipped_truncated,
         "skipped_invalid_hash": skipped_invalid_hash,
         "downloaded_sha256": downloaded_sha256,
         "family_map_sha256": hashlib.sha256(family_map_path.read_bytes()).hexdigest(),
@@ -619,7 +653,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     ap.add_argument("--per-type", type=int, default=10, help="Max query limit per file type (1..100)")
     ap.add_argument("--max-total", type=int, default=50, help="Max total samples per run (1..500)")
-    ap.add_argument("--timeout", type=float, default=30.0, help="Per-request timeout in seconds")
+    ap.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="Per-socket connect/read timeout in seconds (not total download cap)",
+    )
     ap.add_argument("--api-url", type=str, default=DEFAULT_API_URL, help="Allowlisted API endpoint")
     ap.add_argument("--ca-cert", type=Path, default=None, help="Optional CA cert PEM bundle")
     ap.add_argument(

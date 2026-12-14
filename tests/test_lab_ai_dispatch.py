@@ -365,3 +365,82 @@ Path(args.result_json).write_text(json.dumps({{
         "mb-batch-3",
         "mb-batch-4",
     ]
+
+
+def test_upload_bundle_rejects_pax_header_traversal(tmp_path, capsys):
+    cfg_path = _make_config(tmp_path)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        info = tarfile.TarInfo(name="safe_placeholder.dll")
+        info.pax_headers = {"path": "../pax_escape.dll"}
+        data = b"evil"
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+
+    rc = lab_ai_dispatch.main(
+        ["--config", str(cfg_path), "--command", f"upload-bundle {_BUILD_SHA}"],
+        stdin_stream=io.BytesIO(buf.getvalue()),
+    )
+    assert rc == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "BUNDLE_INVALID"
+    assert not (tmp_path / "bundles" / _BUILD_SHA).exists()
+
+
+def test_guarded_fetch_surfaces_partial_and_skip_counters(tmp_path, capsys):
+    fetch_stub = tmp_path / "fetch_partial_stub.py"
+    fetch_stub.write_text(
+        """import argparse, hashlib, json
+from pathlib import Path
+ap = argparse.ArgumentParser()
+ap.add_argument('--corpus-id', required=True)
+ap.add_argument('--file-types', required=True)
+ap.add_argument('--limit', type=int, required=True)
+ap.add_argument('--target-dir', required=True)
+ap.add_argument('--benign-dir', required=True)
+ap.add_argument('--result-json', required=True)
+args = ap.parse_args()
+input_ro = Path(args.target_dir) / 'input_ro'
+input_ro.mkdir(parents=True, exist_ok=False)
+manifest = input_ro / 'manifest.json'
+manifest.write_text(json.dumps({'corpus_id': args.corpus_id}), encoding='utf-8')
+msha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+Path(args.result_json).write_text(json.dumps({
+    'downloaded': 3,
+    'skipped_not_zip': 2,
+    'skipped_oversize': 0,
+    'skipped_truncated': 0,
+    'accepted_malicious': 3,
+    'accepted_benign': 5,
+    'rejected_total': 0,
+    'manifest_sha256': msha,
+}), encoding='utf-8')
+""",
+        encoding="utf-8",
+    )
+    cfg_path = _make_config(tmp_path, fetch_cmd=[sys.executable, str(fetch_stub)])
+    rc = lab_ai_dispatch.main(
+        ["--config", str(cfg_path), "--command", "fetch mb-partial-01 pdf 5"]
+    )
+    assert rc == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["partial"] is True
+    assert doc["downloaded"] == 3
+    assert doc["skipped_not_zip"] == 2
+    assert doc["requested_limit"] == 5
+
+
+def test_run_rejects_tampered_corpus_manifest_sha256(tmp_path, capsys):
+    cfg_path = _make_config(tmp_path)
+    corpus_in = tmp_path / "corpora" / "tampered-v1" / "input_ro"
+    corpus_in.mkdir(parents=True)
+    (corpus_in / "manifest.json").write_text('{"tampered": true}', encoding="utf-8")
+    (corpus_in / "manifest.sha256").write_text(f"{'0' * 64}  manifest.json\n", encoding="utf-8")
+    bundle_dir = tmp_path / "bundles" / _BUILD_SHA
+    bundle_dir.mkdir(parents=True)
+    (bundle_dir / "Malaz.exe").write_bytes(b"MZ")
+
+    rc = lab_ai_dispatch.main(
+        ["--config", str(cfg_path), "--command", f"run tampered-v1 static_only {_BUILD_SHA}"]
+    )
+    assert rc == 2
+    assert json.loads(capsys.readouterr().out)["error_code"] == "CORPUS_INVALID"

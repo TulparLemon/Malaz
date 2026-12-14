@@ -478,3 +478,55 @@ def test_stream_zip_handles_short_chunked_first_read(tmp_path):
     outcome = lab_fetch._stream_zip_to_file(resp, dest, max_bytes=1024)  # type: ignore[arg-type]
     assert outcome == "downloaded"
     assert dest.read_bytes() == b"PK\x03\x04payload_bytes"
+
+
+def test_trailing_dot_host_rejected():
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.validate_api_url("https://mb-api.abuse.ch./api/v1/")
+
+
+def test_rate_limit_429_retry_and_truncated_zip_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(lab_fetch, "ALLOWED_API_HOSTS", frozenset({"127.0.0.1"}))
+    monkeypatch.setattr(lab_fetch, "_SLEEP_FN", lambda _s: None)
+    sha1 = "e" * 64
+    calls = {"query": 0}
+
+    def _handler(_path: str, _hdrs: Any, form: dict[str, str]):
+        if form.get("query") == "get_file_type":
+            calls["query"] += 1
+            if calls["query"] == 1:
+                return 429, {"Retry-After": "1"}, b"rate limited"
+            body = json.dumps(
+                {"query_status": "ok", "data": [{"sha256_hash": sha1, "signature": "TestFam"}]}
+            ).encode()
+            return 200, {"Content-Type": "application/json"}, body
+        return 200, {"Content-Type": "application/zip"}, _make_aes_zip_bytes("a.pdf", b"%PDF-1.7\n")
+
+    with _MockMBServer(tmp_path, _handler) as srv:
+        summary = lab_fetch.fetch_samples(
+            out_dir=tmp_path / "out_429",
+            file_types=["pdf"],
+            api_key="valid_test_key_0001",
+            api_url=srv.url,
+            ca_cert=srv.cert_path,
+        )
+        assert calls["query"] == 2
+        assert summary["downloaded"] == 1
+
+    # Truncated ZIP: Content-Length declares 500 bytes, stream ends after 14 bytes -> truncated!
+    class _TruncResp:
+        def __init__(self) -> None:
+            self._sent = False
+
+        def getheader(self, name: str) -> str | None:
+            return "500" if name.lower() == "content-length" else None
+
+        def read(self, _n: int = 65536) -> bytes:
+            if not self._sent:
+                self._sent = True
+                return b"PK\x03\x04truncated"
+            return b""
+
+    dest = tmp_path / "trunc.zip"
+    assert lab_fetch._stream_zip_to_file(_TruncResp(), dest, max_bytes=4096) == "truncated"  # type: ignore[arg-type]
+    assert not dest.exists()
