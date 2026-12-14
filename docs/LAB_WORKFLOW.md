@@ -129,6 +129,7 @@ python scripts/run_lab_proxmox.py   --staging-dir /var/lib/malaz-lab/staging_see
 
 - `scripts/run_lab_proxmox.py` terminates all unprivileged guest processes before pulling outputs via Proxmox VE 9 `agent/file-read?decode=0` (lossless base64, fail-closed `truncated` check, SHA-256 verification against `DONE.json.output_sha256`, double-read `DONE.json` equality) and guarantees `stop` + `clean-baseline` rollback + Run-ISO deletion in `finally`.
 - `scripts/lab_ai_export.py` converts `report.json` + `lab_meta.json` into a strictly free-text-free `ai_triage_dev.json` (`malaz.ai_triage_dev/1`, `dev` split only, including both `dev_misses` and `dev_false_positives`) so AI optimization loops never ingest attacker-controlled free text or `test`-split holdout samples.
+
 ---
 
 ## 5. Phase-2 Automated Fetch, Family Split, Blind Holdout Gate & Guarded AI Dispatch
@@ -183,7 +184,7 @@ python scripts/lab_compare.py \
 
 ### Step 4: Multi-UID Controller Isolation & SSH Forced-Command (`scripts/lab_ai_dispatch.py`)
 
-Separate privileges across four dedicated Linux users on the controller KVM VM with `table inet` (IPv4 + IPv6) UID-scoped `nftables` rules (`meta skuid`; block `lab-ai` from loopback proxy port `3128` as well) and a shared `malaz-lab` group with setgid directories (`chmod 2770` on `bundles_dir`/`runs_dir`, `2750` on `corpora_dir`, so `lab-runner` can read bundles uploaded by `lab-ai` with `0440`/`0550` and corpora frozen by `lab-fetch`):
+Separate privileges across four dedicated Linux users on the controller KVM VM with `table inet` (IPv4 + IPv6) UID-scoped `nftables` rules (`meta skuid`; block `lab-ai` from loopback proxy port `3128` as well) and a shared `malaz-lab` group with setgid directories (`chmod 2770` on `bundles_dir`/`runs_dir`/`state_dir`, `2750` on `corpora_dir`, and `umask 0027` in `fetch-and-ingest`/`run-lab-proxmox`, so `lab-runner` can read uploaded bundles (`0440`/`0550`) and frozen corpora while writing into `02770` per-run directories, and `lab-fetch` can write group-readable `--result-json` files into `state_dir`):
 
 | Linux UID | Network Egress (`nftables`) | Secrets Accessible | Responsibility |
 | :--- | :--- | :--- | :--- |

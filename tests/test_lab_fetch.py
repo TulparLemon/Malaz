@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import http.client
 import http.server
 import io
 import ipaddress
@@ -530,3 +531,35 @@ def test_rate_limit_429_retry_and_truncated_zip_rejected(tmp_path, monkeypatch):
     dest = tmp_path / "trunc.zip"
     assert lab_fetch._stream_zip_to_file(_TruncResp(), dest, max_bytes=4096) == "truncated"  # type: ignore[arg-type]
     assert not dest.exists()
+
+
+def test_incomplete_read_cleans_part_file_and_json_read_error_maps_to_network_error(tmp_path):
+    """Mid-stream IncompleteRead must clean up .part files and never crash with Exit 1."""
+
+    class _IncompleteZipResp:
+        def __init__(self) -> None:
+            self._calls = 0
+
+        def getheader(self, _name: str) -> str | None:
+            return None
+
+        def read(self, _n: int = 65536) -> bytes:
+            self._calls += 1
+            if self._calls == 1:
+                return b"PK\x03\x04partial"
+            raise http.client.IncompleteRead(b"partial", 100)
+
+    dest = tmp_path / "aborted.zip"
+    outcome = lab_fetch._stream_zip_to_file(_IncompleteZipResp(), dest, max_bytes=4096)  # type: ignore[arg-type]
+    assert outcome == "truncated"
+    assert list(tmp_path.iterdir()) == []
+
+    class _IncompleteJsonResp:
+        def getheader(self, _name: str) -> str | None:
+            return None
+
+        def read(self, _n: int = 65536) -> bytes:
+            raise http.client.IncompleteRead(b"{", 50)
+
+    with pytest.raises(lab_fetch.FetchNetworkError, match="IncompleteRead"):
+        lab_fetch._read_json_capped(_IncompleteJsonResp(), max_bytes=4096)  # type: ignore[arg-type]

@@ -261,16 +261,17 @@ def validate_out_dir(out_dir: Path) -> Path:
 
 
 def _build_ssl_context(ca_cert: Path | None) -> ssl.SSLContext:
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = True
-    ctx.verify_mode = ssl.CERT_REQUIRED
     if ca_cert is not None:
         if _is_reparse_or_symlink(ca_cert) or not ca_cert.is_file():
             raise FetchConfigError(f"CA cert file missing or symlink: {ca_cert}")
         try:
-            ctx.load_verify_locations(cafile=str(ca_cert))
+            ctx = ssl.create_default_context(cafile=str(ca_cert))
         except (OSError, ssl.SSLError) as exc:
             raise FetchConfigError(f"failed to load --ca-cert: {exc}") from exc
+    else:
+        ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
     return ctx
 
 
@@ -351,16 +352,30 @@ def _post_form_open(
 def _read_json_capped(
     resp: http.client.HTTPResponse, *, max_bytes: int = MAX_JSON_BYTES
 ) -> dict[str, Any]:
+    raw_cl = (
+        (resp.getheader("Content-Length") or "").strip()
+        if hasattr(resp, "getheader")
+        else ""
+    )
+    if raw_cl.isdigit() and int(raw_cl) > max_bytes:
+        raise FetchNetworkError(f"API JSON response exceeded {max_bytes}-byte cap")
     buf = bytearray()
-    while True:
-        chunk = resp.read(STREAM_CHUNK_BYTES)
-        if not chunk:
-            break
-        if len(buf) + len(chunk) > max_bytes:
-            raise FetchNetworkError(
-                f"API JSON response exceeded {max_bytes}-byte cap"
-            )
-        buf.extend(chunk)
+    try:
+        while True:
+            chunk = resp.read(STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            if len(buf) + len(chunk) > max_bytes:
+                raise FetchNetworkError(
+                    f"API JSON response exceeded {max_bytes}-byte cap"
+                )
+            buf.extend(chunk)
+    except FetchNetworkError:
+        raise
+    except (TimeoutError, OSError, http.client.HTTPException, ssl.SSLError) as exc:
+        raise FetchNetworkError(
+            f"failed reading API JSON: {type(exc).__name__}"
+        ) from exc
     try:
         parsed = json.loads(buf.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -388,14 +403,25 @@ def _stream_zip_to_file(
         expected_len = int(raw_cl)
         if expected_len > max_bytes:
             return "oversize"
+    if os.path.lexists(str(dest_path)) and _is_reparse_or_symlink(dest_path):
+        raise FetchNetworkError(
+            f"refusing to overwrite symlink/reparse target: {dest_path.name}"
+        )
     head = bytearray()
-    while len(head) < 4:
-        part = resp.read(STREAM_CHUNK_BYTES)
-        if not part:
-            break
-        head.extend(part)
-        if len(head) > max_bytes:
-            return "oversize"
+    try:
+        while len(head) < 4:
+            part = resp.read(STREAM_CHUNK_BYTES)
+            if not part:
+                break
+            head.extend(part)
+            if len(head) > max_bytes:
+                return "oversize"
+    except http.client.IncompleteRead:
+        return "truncated"
+    except (TimeoutError, OSError, http.client.HTTPException, ssl.SSLError) as exc:
+        raise FetchNetworkError(
+            f"failed reading ZIP header {dest_path.name}: {type(exc).__name__}"
+        ) from exc
     first = bytes(head)
     if len(first) < 4 or first[:4] != ZIP_LOCAL_HEADER_MAGIC:
         return "not_zip"
@@ -403,6 +429,7 @@ def _stream_zip_to_file(
     tmp_path = dest_path.parent / f".tmp_{dest_path.stem}_{os.getpid()}.part"
     flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
     total = len(first)
+    committed = False
     try:
         fd = os.open(str(tmp_path), flags, 0o600)
         with os.fdopen(fd, "wb") as fh:
@@ -413,18 +440,22 @@ def _stream_zip_to_file(
                     break
                 total += len(chunk)
                 if total > max_bytes:
-                    fh.close()
-                    tmp_path.unlink(missing_ok=True)
                     return "oversize"
                 fh.write(chunk)
             fh.flush()
         if expected_len is not None and total != expected_len:
-            tmp_path.unlink(missing_ok=True)
             return "truncated"
         os.replace(tmp_path, dest_path)
-    except OSError as exc:
-        tmp_path.unlink(missing_ok=True)
-        raise FetchNetworkError(f"failed writing ZIP {dest_path.name}: {exc}") from exc
+        committed = True
+    except http.client.IncompleteRead:
+        return "truncated"
+    except (TimeoutError, OSError, http.client.HTTPException, ssl.SSLError) as exc:
+        raise FetchNetworkError(
+            f"failed streaming ZIP {dest_path.name}: {type(exc).__name__}"
+        ) from exc
+    finally:
+        if not committed:
+            tmp_path.unlink(missing_ok=True)
     return "downloaded"
 
 
@@ -703,7 +734,8 @@ def main(argv: list[str] | None = None) -> int:
         f"Fetch OK: downloaded={summary['downloaded']}, "
         f"skipped_existing={summary['skipped_existing']}, "
         f"skipped_not_zip={summary['skipped_not_zip']}, "
-        f"skipped_oversize={summary['skipped_oversize']}"
+        f"skipped_oversize={summary['skipped_oversize']}, "
+        f"skipped_truncated={summary['skipped_truncated']}"
     )
     return 0
 

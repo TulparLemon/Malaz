@@ -4,7 +4,8 @@
 Implements Spec 018 section 3.6 + guarded AI fetch trigger (PR 2):
 - Intended as the ``authorized_keys`` Forced-Command for Linux user ``lab-ai``:
   ``restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,
-  command="/opt/malaz-lab/venv/bin/python /opt/malaz-lab/scripts/lab_ai_dispatch.py"``
+  command="/opt/malaz-lab/venv/bin/python -I -B /opt/malaz-lab/scripts/lab_ai_dispatch.py
+  --config /etc/malaz-lab/ai_dispatch.json"``
 - Parses ``SSH_ORIGINAL_COMMAND`` with ``shlex.split(..., posix=True)`` and
   ``shell=False`` exclusively.
 - Allows ONLY three strictly validated commands:
@@ -73,6 +74,7 @@ for _p in (ROOT / "src", ROOT / "scripts"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+import lab_ai_export  # noqa: E402
 import lab_fetch  # noqa: E402
 
 from malaz.security.safe_extract import unsafe_name_reason  # noqa: E402
@@ -285,10 +287,22 @@ def _normalize_archive_relpath(raw_name: str) -> str:
     if unsafe_name_reason(cleaned):
         raise DispatchError("BUNDLE_INVALID", f"rejected unsafe member name: {cleaned[:40]!r}")
     parts = cleaned.split("/")
-    if any(p in {"", ".", ".."} for p in parts):
-        raise DispatchError("BUNDLE_INVALID", "path traversal segment in bundle")
+    for seg in parts:
+        if seg in {"", ".", ".."}:
+            raise DispatchError("BUNDLE_INVALID", "path traversal segment in bundle")
+        if seg != seg.strip() or seg.endswith("."):
+            raise DispatchError(
+                "BUNDLE_INVALID", "trailing dot or whitespace in bundle path segment"
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in seg):
+            raise DispatchError("BUNDLE_INVALID", "control character in bundle path")
     basename = parts[-1].lower()
-    if basename in _FORBIDDEN_BUNDLE_BASENAMES or basename.endswith(".ps1"):
+    norm_base = basename.rstrip(". ")
+    if (
+        basename in _FORBIDDEN_BUNDLE_BASENAMES
+        or norm_base in _FORBIDDEN_BUNDLE_BASENAMES
+        or norm_base.endswith(".ps1")
+    ):
         raise DispatchError("BUNDLE_INVALID", f"forbidden file in bundle: {basename}")
     return "/".join(parts)
 
@@ -328,6 +342,7 @@ def _extract_zip_bundle(
     max_total_bytes: int,
 ) -> dict[str, str]:
     extracted_hashes: dict[str, str] = {}
+    seen_lower: set[str] = set()
     total_bytes = 0
     member_count = 0
     try:
@@ -337,8 +352,13 @@ def _extract_zip_bundle(
                 if member_count > HARD_MAX_BUNDLE_MEMBERS:
                     raise DispatchError("BUNDLE_INVALID", "bundle member count exceeded")
                 unix_mode = info.external_attr >> 16
-                if stat.S_ISLNK(unix_mode) or (info.external_attr & _WIN_REPARSE_ATTR):
-                    raise DispatchError("BUNDLE_INVALID", "symlink/reparse member rejected")
+                ifmt = stat.S_IFMT(unix_mode)
+                if (
+                    stat.S_ISLNK(unix_mode)
+                    or (ifmt not in (0, stat.S_IFREG, stat.S_IFDIR))
+                    or (info.external_attr & _WIN_REPARSE_ATTR)
+                ):
+                    raise DispatchError("BUNDLE_INVALID", "symlink/reparse/special member rejected")
                 rel = _normalize_archive_relpath(info.filename)
                 if info.is_dir():
                     if rel:
@@ -348,7 +368,8 @@ def _extract_zip_bundle(
                     continue
                 if not rel:
                     raise DispatchError("BUNDLE_INVALID", "empty member path")
-                if rel in extracted_hashes:
+                rel_low = rel.lower()
+                if rel in extracted_hashes or rel_low in seen_lower:
                     raise DispatchError("BUNDLE_INVALID", f"duplicate member in bundle: {rel}")
                 dest = extract_root / rel
                 _assert_confined_under(extract_root, dest)
@@ -357,6 +378,7 @@ def _extract_zip_bundle(
                         member_fh, dest, remaining_bytes=max_total_bytes - total_bytes
                     )
                 total_bytes += nbytes
+                seen_lower.add(rel_low)
                 extracted_hashes[rel] = digest
     except DispatchError:
         raise
@@ -372,11 +394,12 @@ def _extract_tar_bundle(
     max_total_bytes: int,
 ) -> dict[str, str]:
     extracted_hashes: dict[str, str] = {}
+    seen_lower: set[str] = set()
     total_bytes = 0
     member_count = 0
     try:
         with tarfile.open(archive_path, mode="r:*") as tf:
-            for member in tf.getmembers():
+            for member in tf:
                 member_count += 1
                 if member_count > HARD_MAX_BUNDLE_MEMBERS:
                     raise DispatchError("BUNDLE_INVALID", "bundle member count exceeded")
@@ -393,7 +416,8 @@ def _extract_tar_bundle(
                     raise DispatchError("BUNDLE_INVALID", "unsupported tar member type rejected")
                 if not rel:
                     raise DispatchError("BUNDLE_INVALID", "empty member path")
-                if rel in extracted_hashes:
+                rel_low = rel.lower()
+                if rel in extracted_hashes or rel_low in seen_lower:
                     raise DispatchError("BUNDLE_INVALID", f"duplicate member in bundle: {rel}")
                 dest = extract_root / rel
                 _assert_confined_under(extract_root, dest)
@@ -405,6 +429,7 @@ def _extract_tar_bundle(
                         src_fh, dest, remaining_bytes=max_total_bytes - total_bytes
                     )
                 total_bytes += nbytes
+                seen_lower.add(rel_low)
                 extracted_hashes[rel] = digest
     except DispatchError:
         raise
@@ -430,6 +455,7 @@ def _parse_sha256sums(sums_path: Path) -> dict[str, str]:
     except (OSError, UnicodeDecodeError) as exc:
         raise DispatchError("BUNDLE_INVALID", f"cannot read sha256sums.txt: {exc}") from exc
     expected: dict[str, str] = {}
+    seen_lower: set[str] = set()
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
@@ -442,18 +468,24 @@ def _parse_sha256sums(sums_path: Path) -> dict[str, str]:
         if not _SHA256_RE.fullmatch(digest):
             raise DispatchError("BUNDLE_INVALID", "invalid sha256 hex in sha256sums.txt")
         rel = _normalize_archive_relpath(raw_rel)
-        if not rel or rel == "sha256sums.txt":
+        rel_low = rel.lower()
+        if not rel or rel_low == "sha256sums.txt":
             raise DispatchError("BUNDLE_INVALID", "invalid path entry in sha256sums.txt")
-        if rel in expected:
+        if rel in expected or rel_low in seen_lower:
             raise DispatchError("BUNDLE_INVALID", f"duplicate entry in sha256sums.txt: {rel}")
+        seen_lower.add(rel_low)
         expected[rel] = digest
     if not expected:
         raise DispatchError("BUNDLE_INVALID", "sha256sums.txt is empty")
     return expected
 
 
+def _is_posix() -> bool:
+    return os.name == "posix"
+
+
 def _harden_readonly_posix(directory: Path) -> None:
-    if os.name != "posix":
+    if not _is_posix():
         return
     for root_str, _dirs, files in os.walk(directory, topdown=False, followlinks=False):
         root_p = Path(root_str)
@@ -472,7 +504,10 @@ def handle_upload_bundle(
     if not _BUILD_SHA_RE.fullmatch(build_sha):
         raise DispatchError("INVALID_ARGS", "build_sha must be 40 lowercase hex chars")
 
-    cfg.bundles_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        cfg.bundles_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DispatchError("INTERNAL_ERROR", f"cannot prepare bundles_dir: {exc}", exit_code=3) from exc
     if _is_reparse_or_symlink(cfg.bundles_dir):
         raise DispatchError("CONFIG_INVALID", "bundles_dir must not be a symlink/reparse point")
 
@@ -480,9 +515,12 @@ def handle_upload_bundle(
     if os.path.lexists(str(target_dir)):
         raise DispatchError("BUNDLE_EXISTS", f"bundle already exists: {build_sha}")
 
-    stage_parent = Path(
-        tempfile.mkdtemp(prefix=f".stage_{build_sha[:12]}_", dir=str(cfg.bundles_dir))
-    )
+    try:
+        stage_parent = Path(
+            tempfile.mkdtemp(prefix=f".stage_{build_sha[:12]}_", dir=str(cfg.bundles_dir))
+        )
+    except OSError as exc:
+        raise DispatchError("INTERNAL_ERROR", f"cannot create staging dir: {exc}", exit_code=3) from exc
     try:
         archive_path = stage_parent / "bundle.archive"
         total_in = 0
@@ -492,8 +530,8 @@ def handle_upload_bundle(
                 chunk = stdin_stream.read(STREAM_CHUNK_BYTES)
                 if not chunk:
                     break
-                if not first_magic:
-                    first_magic = chunk[:4]
+                if len(first_magic) < 4:
+                    first_magic += chunk[: 4 - len(first_magic)]
                 total_in += len(chunk)
                 if total_in > cfg.max_bundle_bytes:
                     raise DispatchError("BUNDLE_OVERSIZE", "uploaded bundle exceeds byte limit")
@@ -529,11 +567,11 @@ def handle_upload_bundle(
             if actual_files[rel] != want_sha:
                 raise DispatchError("BUNDLE_INVALID", f"checksum mismatch for {rel}")
 
+        _harden_readonly_posix(extract_root)
         try:
             os.rename(extract_root, target_dir)
         except OSError as exc:
             raise DispatchError("BUNDLE_EXISTS", f"bundle target already exists: {build_sha}") from exc
-        _harden_readonly_posix(target_dir)
         return {
             "schema": SCHEMA_DISPATCH_OK,
             "status": "ok",
@@ -543,7 +581,140 @@ def handle_upload_bundle(
             "malaz_exe_sha256": actual_files["Malaz.exe"],
         }
     finally:
+        if os.name == "posix" and stage_parent.exists():
+            for root_str, _dirs, files in os.walk(stage_parent, topdown=True, followlinks=False):
+                root_p = Path(root_str)
+                with contextlib.suppress(OSError):
+                    os.chmod(root_p, 0o700)
+                for fname in files:
+                    with contextlib.suppress(OSError):
+                        os.chmod(root_p / fname, 0o600)
         shutil.rmtree(stage_parent, ignore_errors=True)
+
+
+_TRIAGE_TOP_KEYS = frozenset(
+    {
+        "schema",
+        "engine_profile",
+        "av_engines",
+        "av_signatures_stale",
+        "manifest_sha256",
+        "totals_dev",
+        "dev_misses",
+        "dev_yellow_malicious",
+        "dev_false_positives",
+    }
+)
+_TRIAGE_TOTALS_KEYS = frozenset(
+    {
+        "malicious_total",
+        "malicious_detected_red",
+        "malicious_detected_yellow",
+        "malicious_miss",
+        "malicious_unchecked",
+        "malicious_error",
+        "malicious_missing",
+        "benign_total",
+        "benign_clean",
+        "benign_fp_yellow",
+        "benign_fp_red",
+        "benign_unchecked",
+        "benign_error",
+        "benign_missing",
+    }
+)
+_TRIAGE_ENTRY_KEYS = frozenset(
+    {
+        "sample_id",
+        "label",
+        "type",
+        "family_id",
+        "status",
+        "verdict",
+        "score",
+        "rule_ids",
+        "unchecked_ids",
+        "error_code",
+    }
+)
+_VALID_TRIAGE_STATUSES = frozenset(
+    {"detected", "miss", "flagged", "clean", "unchecked", "error", "missing"}
+)
+
+
+def _validate_triage_entry(entry: object) -> None:
+    if not isinstance(entry, dict) or set(entry.keys()) != _TRIAGE_ENTRY_KEYS:
+        raise DispatchError("TRIAGE_INVALID", "invalid entry keys in ai_triage_dev.json", exit_code=3)
+    sample_id = entry["sample_id"]
+    if not isinstance(sample_id, str) or not lab_ai_export._SAMPLE_ID_RE.fullmatch(sample_id):
+        raise DispatchError("TRIAGE_INVALID", "invalid sample_id in ai_triage_dev.json", exit_code=3)
+    if entry["label"] not in ("malicious", "benign"):
+        raise DispatchError("TRIAGE_INVALID", "invalid label in ai_triage_dev.json", exit_code=3)
+    ftype = entry["type"]
+    if not isinstance(ftype, str) or not lab_ai_export._TYPE_RE.fullmatch(ftype):
+        raise DispatchError("TRIAGE_INVALID", "invalid type in ai_triage_dev.json", exit_code=3)
+    fam = entry["family_id"]
+    if not isinstance(fam, str) or (
+        fam not in ("unknown", "benign")
+        and not lab_ai_export._FAMILY_SHORT_RE.fullmatch(fam)
+    ):
+        raise DispatchError("TRIAGE_INVALID", "invalid family_id in ai_triage_dev.json", exit_code=3)
+    if len(lab_ai_export._CAMEL_HUMPS_RE.findall(fam)) >= 3:
+        raise DispatchError("TRIAGE_INVALID", "suspicious family_id in ai_triage_dev.json", exit_code=3)
+    if entry["status"] not in _VALID_TRIAGE_STATUSES:
+        raise DispatchError("TRIAGE_INVALID", "invalid status in ai_triage_dev.json", exit_code=3)
+    verdict = entry["verdict"]
+    if verdict is not None and (
+        not isinstance(verdict, str) or verdict not in lab_ai_export._VALID_VERDICTS
+    ):
+        raise DispatchError("TRIAGE_INVALID", "invalid verdict in ai_triage_dev.json", exit_code=3)
+    score = entry["score"]
+    if score is not None and (isinstance(score, bool) or not isinstance(score, int)):
+        raise DispatchError("TRIAGE_INVALID", "invalid score in ai_triage_dev.json", exit_code=3)
+    for list_key in ("rule_ids", "unchecked_ids"):
+        items = entry[list_key]
+        if not isinstance(items, list):
+            raise DispatchError("TRIAGE_INVALID", f"invalid {list_key} in ai_triage_dev.json", exit_code=3)
+        for tok in items:
+            if not isinstance(tok, str) or not lab_ai_export._RULE_ID_RE.fullmatch(tok):
+                raise DispatchError("TRIAGE_INVALID", f"invalid token in {list_key}", exit_code=3)
+    if entry["error_code"] not in lab_ai_export._VALID_ERROR_CODES:
+        raise DispatchError("TRIAGE_INVALID", "invalid error_code in ai_triage_dev.json", exit_code=3)
+
+
+def _validate_triage_doc(
+    triage_doc: object,
+    *,
+    expected_engine_profile: str,
+    expected_manifest_sha: str,
+) -> dict[str, Any]:
+    if not isinstance(triage_doc, dict) or set(triage_doc.keys()) != _TRIAGE_TOP_KEYS:
+        raise DispatchError(
+            "TRIAGE_INVALID", "unexpected schema or keys in ai_triage_dev.json", exit_code=3
+        )
+    if triage_doc["schema"] != SCHEMA_TRIAGE_DEV:
+        raise DispatchError("TRIAGE_INVALID", "unexpected schema in ai_triage_dev.json", exit_code=3)
+    if triage_doc["engine_profile"] != expected_engine_profile:
+        raise DispatchError("TRIAGE_INVALID", "engine_profile mismatch in ai_triage_dev.json", exit_code=3)
+    if triage_doc["av_engines"] not in lab_ai_export._VALID_AV_ENGINES:
+        raise DispatchError("TRIAGE_INVALID", "invalid av_engines in ai_triage_dev.json", exit_code=3)
+    if not isinstance(triage_doc["av_signatures_stale"], bool):
+        raise DispatchError("TRIAGE_INVALID", "invalid av_signatures_stale flag", exit_code=3)
+    if str(triage_doc["manifest_sha256"]).lower() != expected_manifest_sha:
+        raise DispatchError("TRIAGE_INVALID", "manifest_sha256 mismatch in ai_triage_dev.json", exit_code=3)
+    totals = triage_doc["totals_dev"]
+    if not isinstance(totals, dict) or not set(totals.keys()).issubset(_TRIAGE_TOTALS_KEYS):
+        raise DispatchError("TRIAGE_INVALID", "invalid totals_dev in ai_triage_dev.json", exit_code=3)
+    for k, v in totals.items():
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise DispatchError("TRIAGE_INVALID", f"invalid counter '{k}' in totals_dev", exit_code=3)
+    for list_key in ("dev_misses", "dev_yellow_malicious", "dev_false_positives"):
+        entries = triage_doc[list_key]
+        if not isinstance(entries, list):
+            raise DispatchError("TRIAGE_INVALID", f"{list_key} must be a list", exit_code=3)
+        for entry in entries:
+            _validate_triage_entry(entry)
+    return triage_doc
 
 
 def handle_run(
@@ -569,29 +740,49 @@ def handle_run(
     ):
         raise DispatchError("CORPUS_NOT_FOUND", f"frozen corpus not found: {corpus_id}")
     manifest_sha_file = corpus_dir / "input_ro" / "manifest.sha256"
-    if os.path.lexists(str(manifest_sha_file)):
-        if _is_reparse_or_symlink(manifest_sha_file) or not manifest_sha_file.is_file():
-            raise DispatchError("CORPUS_INVALID", "invalid manifest.sha256 sidecar")
+    if (
+        not os.path.lexists(str(manifest_sha_file))
+        or _is_reparse_or_symlink(manifest_sha_file)
+        or not manifest_sha_file.is_file()
+    ):
+        raise DispatchError("CORPUS_INVALID", "missing or invalid manifest.sha256 sidecar")
+    try:
         first_ln = manifest_sha_file.read_text(encoding="utf-8").splitlines()
-        parts = first_ln[0].strip().split() if first_ln else []
-        if len(parts) < 2 or not _SHA256_RE.fullmatch(parts[0].lower()):
-            raise DispatchError("CORPUS_INVALID", "malformed manifest.sha256 sidecar")
-        actual_msha = hashlib.sha256(manifest_file.read_bytes()).hexdigest()
-        if actual_msha != parts[0].lower():
-            raise DispatchError("CORPUS_INVALID", "corpus manifest.json failed sha256 verification")
+        manifest_bytes = manifest_file.read_bytes()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DispatchError("CORPUS_INVALID", f"cannot read corpus manifest: {exc}") from exc
+    parts = first_ln[0].strip().split() if first_ln else []
+    if (
+        len(parts) < 2
+        or not _SHA256_RE.fullmatch(parts[0].lower())
+        or parts[1].lstrip("*") != "manifest.json"
+    ):
+        raise DispatchError("CORPUS_INVALID", "malformed manifest.sha256 sidecar")
+    actual_msha = hashlib.sha256(manifest_bytes).hexdigest()
+    if actual_msha != parts[0].lower():
+        raise DispatchError("CORPUS_INVALID", "corpus manifest.json failed sha256 verification")
 
     bundle_dir = _confine_child(cfg.bundles_dir, build_sha)
     if _is_reparse_or_symlink(bundle_dir) or not (bundle_dir / "Malaz.exe").is_file():
         raise DispatchError("BUNDLE_NOT_FOUND", f"bundle not found: {build_sha}")
 
-    cfg.runs_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        cfg.runs_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DispatchError("INTERNAL_ERROR", f"cannot prepare runs_dir: {exc}", exit_code=3) from exc
     if _is_reparse_or_symlink(cfg.runs_dir):
         raise DispatchError("CONFIG_INVALID", "runs_dir must not be a symlink/reparse point")
 
     ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     run_slug = f"{ts}_{corpus_id}_{build_sha[:12]}_{uuid.uuid4().hex[:8]}"
     run_out_dir = _confine_child(cfg.runs_dir, run_slug)
-    run_out_dir.mkdir(exist_ok=False)
+    try:
+        run_out_dir.mkdir(exist_ok=False)
+        # Ensure shared malaz-lab group write access for lab-runner regardless of SSH umask.
+        if _is_posix():
+            os.chmod(run_out_dir, 0o2770)  # noqa: S103 - malaz-lab group write, zero world perms
+    except OSError as exc:
+        raise DispatchError("INTERNAL_ERROR", f"cannot create run output dir: {exc}", exit_code=3) from exc
 
     cmd = [
         *cfg.runner_cmd,
@@ -638,11 +829,18 @@ def handle_run(
             "TRIAGE_MISSING", "runner did not produce ai_triage_dev.json", exit_code=3
         )
 
-    if triage_path.stat().st_size > HARD_MAX_TRIAGE_JSON_BYTES:
+    try:
+        if triage_path.stat().st_size > HARD_MAX_TRIAGE_JSON_BYTES:
+            raise DispatchError(
+                "TRIAGE_INVALID", "ai_triage_dev.json exceeds size limit", exit_code=3
+            )
+        raw_bytes = triage_path.read_bytes()
+    except DispatchError:
+        raise
+    except OSError as exc:
         raise DispatchError(
-            "TRIAGE_INVALID", "ai_triage_dev.json exceeds size limit", exit_code=3
-        )
-    raw_bytes = triage_path.read_bytes()
+            "TRIAGE_INVALID", f"cannot read ai_triage_dev.json: {exc}", exit_code=3
+        ) from exc
     if len(raw_bytes) > HARD_MAX_TRIAGE_JSON_BYTES or b"\x00" in raw_bytes:
         raise DispatchError(
             "TRIAGE_INVALID", "ai_triage_dev.json exceeds size or contains NUL", exit_code=3
@@ -654,28 +852,11 @@ def handle_run(
             "TRIAGE_INVALID", f"malformed ai_triage_dev.json: {exc}", exit_code=3
         ) from exc
 
-    allowed_triage_keys = frozenset(
-        {
-            "schema",
-            "engine_profile",
-            "av_engines",
-            "av_signatures_stale",
-            "manifest_sha256",
-            "totals_dev",
-            "dev_misses",
-            "dev_yellow_malicious",
-            "dev_false_positives",
-        }
+    return _validate_triage_doc(
+        triage_doc,
+        expected_engine_profile=engine_profile,
+        expected_manifest_sha=actual_msha,
     )
-    if (
-        not isinstance(triage_doc, dict)
-        or triage_doc.get("schema") != SCHEMA_TRIAGE_DEV
-        or not set(triage_doc.keys()).issubset(allowed_triage_keys)
-    ):
-        raise DispatchError(
-            "TRIAGE_INVALID", "unexpected schema or keys in ai_triage_dev.json", exit_code=3
-        )
-    return triage_doc
 
 
 @contextlib.contextmanager
@@ -813,8 +994,13 @@ def handle_fetch(
             f"at most {HARD_MAX_FILE_TYPES_PER_CALL} file types allowed per fetch",
         )
 
-    cfg.corpora_dir.mkdir(parents=True, exist_ok=True)
-    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        cfg.corpora_dir.mkdir(parents=True, exist_ok=True)
+        cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DispatchError(
+            "INTERNAL_ERROR", f"cannot prepare corpora/state dir: {exc}", exit_code=3
+        ) from exc
     if _is_reparse_or_symlink(cfg.corpora_dir) or _is_reparse_or_symlink(cfg.state_dir):
         raise DispatchError("CONFIG_INVALID", "corpora_dir/state_dir must not be symlinks")
     if _is_reparse_or_symlink(cfg.benign_dir) or not cfg.benign_dir.is_dir():
@@ -912,7 +1098,12 @@ def handle_fetch(
             raise DispatchError(
                 "FETCH_FAILED", "fetched corpus missing input_ro/manifest.json", exit_code=3
             )
-        actual_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        try:
+            actual_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise DispatchError(
+                "FETCH_FAILED", f"cannot read fetched manifest.json: {exc}", exit_code=3
+            ) from exc
         if actual_sha != manifest_sha:
             raise DispatchError(
                 "FETCH_FAILED", "manifest_sha256 mismatch on fetched corpus", exit_code=3
