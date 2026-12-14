@@ -1610,3 +1610,34 @@ def test_t4_taskkill_proxmox_api_error_logs_warning(capsys: pytest.CaptureFixtur
     err = capsys.readouterr().err
     assert "taskkill labrunner failed" in err
     assert "qga exec busy" in err
+
+
+def test_t4_copy_tree_writable_rejects_sevenz_dir_and_uses_nofollow_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """M1 + CWE-367: directory named 7z.exe rejected, and O_NOFOLLOW open blocks late symlink swap."""
+    src_dir = tmp_path / "bundle_with_dir"
+    (src_dir / "7Z.EXE").mkdir(parents=True)
+    with pytest.raises(run_lab_proxmox.PreflightError, match="untrusted"):
+        run_lab_proxmox._copy_tree_writable(
+            src_dir, tmp_path / "dst1", reject_names=run_lab_proxmox._SEVENZ_NAMES
+        )
+
+    # Simulate a late ELOOP from os.open(..., O_NOFOLLOW) even if pre-check passed
+    src_file_dir = tmp_path / "bundle_toctou"
+    src_file_dir.mkdir()
+    victim = src_file_dir / "helper.dll"
+    victim.write_bytes(b"DLL")
+
+    real_open = run_lab_proxmox.os.open
+
+    def _eloop_open(path: str, flags: int, *args: Any, **kwargs: Any) -> int:
+        if Path(path) == victim:
+            raise OSError(errno.ELOOP, "Too many levels of symbolic links")
+        return real_open(path, flags, *args, **kwargs)
+
+    import errno
+
+    monkeypatch.setattr(run_lab_proxmox.os, "open", _eloop_open)
+    with pytest.raises(run_lab_proxmox.PreflightError, match="rejected"):
+        run_lab_proxmox._copy_tree_writable(src_file_dir, tmp_path / "dst2")

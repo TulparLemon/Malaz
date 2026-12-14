@@ -435,6 +435,67 @@ def _is_symlink_or_reparse(path: Path) -> bool:
     return False
 
 
+def _copy_regular_file_nofollow(src_f: Path, dst_f: Path) -> None:
+    """Copy a single regular file without following symlinks (closes CWE-367 copyfile+chmod TOCTOU)."""
+    if _is_symlink_or_reparse(src_f):
+        raise PreflightError(
+            f"symlink/reparse point rejected while staging ISO tree: {src_f}"
+        )
+    st_l = os.lstat(src_f)
+    if not stat.S_ISREG(st_l.st_mode):
+        raise PreflightError(
+            f"non-regular file rejected while staging ISO tree: {src_f}"
+        )
+    sflags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        sfd = os.open(str(src_f), sflags)
+    except OSError as exc:
+        raise PreflightError(
+            f"symlink/unreadable file rejected while staging ISO tree: {src_f}: {exc}"
+        ) from exc
+    dfd = -1
+    try:
+        st_f = os.fstat(sfd)
+        if not stat.S_ISREG(st_f.st_mode):
+            raise PreflightError(
+                f"non-regular file rejected while staging ISO tree: {src_f}"
+            )
+        dflags = (
+            os.O_CREAT
+            | os.O_EXCL
+            | os.O_WRONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        try:
+            dfd = os.open(str(dst_f), dflags, 0o600)
+        except OSError as exc:
+            raise PreflightError(
+                f"cannot safely create staged file {dst_f}: {exc}"
+            ) from exc
+        with os.fdopen(sfd, "rb") as sfh:
+            sfd = -1
+            with os.fdopen(dfd, "wb") as dfh:
+                dfd = -1
+                shutil.copyfileobj(sfh, dfh, length=65536)
+                if _is_posix():
+                    fchmod = getattr(os, "fchmod", None)
+                    if fchmod is not None:
+                        fchmod(dfh.fileno(), 0o600)
+                    else:
+                        os.chmod(dst_f, 0o600)
+    finally:
+        if dfd >= 0:
+            os.close(dfd)
+        if sfd >= 0:
+            os.close(sfd)
+
+
 def _copy_tree_writable(
     src: Path,
     dst: Path,
@@ -482,19 +543,7 @@ def _copy_tree_writable(
                 raise PreflightError(
                     f"untrusted {fname} rejected while staging ISO tree: {src_f}"
                 )
-            if _is_symlink_or_reparse(src_f):
-                raise PreflightError(
-                    f"symlink/reparse point rejected while staging ISO tree: {src_f}"
-                )
-            st_f = os.lstat(src_f)
-            if not stat.S_ISREG(st_f.st_mode):
-                raise PreflightError(
-                    f"non-regular file rejected while staging ISO tree: {src_f}"
-                )
-            dst_f = target_root / fname
-            shutil.copyfile(src_f, dst_f, follow_symlinks=False)
-            if _is_posix():
-                os.chmod(dst_f, 0o600)
+            _copy_regular_file_nofollow(src_f, target_root / fname)
 
 
 def _stage_iso_tree(
@@ -524,19 +573,13 @@ def _stage_iso_tree(
                 if _is_symlink_or_reparse(src_file):
                     raise PreflightError(f"symlink/reparse point rejected in sevenz_dir: {src_file}")
                 if src_file.is_file():
-                    dst_7z = dst_malaz / name
-                    shutil.copyfile(src_file, dst_7z, follow_symlinks=False)
-                    if _is_posix():
-                        os.chmod(dst_7z, 0o600)
+                    _copy_regular_file_nofollow(src_file, dst_malaz / name)
 
     for script_name in ("sandbox_inner.ps1", "lab_guard.ps1"):
         src_script = scripts_dir / script_name
         if _is_symlink_or_reparse(src_script):
             raise PreflightError(f"symlink/reparse point rejected in scripts_dir: {src_script}")
-        dst_script = dst_in / script_name
-        shutil.copyfile(src_script, dst_script, follow_symlinks=False)
-        if _is_posix():
-            os.chmod(dst_script, 0o600)
+        _copy_regular_file_nofollow(src_script, dst_in / script_name)
 
     cfg = {
         "schema_version": 1,
