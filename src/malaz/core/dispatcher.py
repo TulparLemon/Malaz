@@ -28,6 +28,7 @@ from ..analysis.defender_status import probe as probe_defender
 from ..analysis.external_scanner import ExternalScanner, build_scanners
 from ..analysis.windows_av import WindowsDefenderScanner
 from ..models import (
+    CAT_ARCHIVE,
     CAT_AV,
     CAT_CLAMAV,
     CAT_RESOURCE,
@@ -106,6 +107,36 @@ _ARCHIVE_TYPES = frozenset(
 _SEVENZIP_TYPES = frozenset(
     {"rar", "7z", "deb", "rpm", "cab", "iso", "chm", "vhdx", "ntfs", "fat"}
 )
+_DISK_IMAGE_TYPES = frozenset({"iso", "img", "vhd", "vhdx", "ntfs", "fat"})
+_DISK_IMAGE_EXEC_TYPES = frozenset({"pe", "lnk", "batch", "ps1", "vbs", "js"})
+_DISK_IMAGE_EXEC_SUFFIXES = frozenset(
+    {
+        ".exe", ".dll", ".scr", ".cpl", ".com", ".pif", ".msi",
+        ".lnk", ".hta", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+        ".ps1", ".bat", ".cmd",
+    }
+)
+
+
+def _find_disk_image_executables(children: list[ScanResult], max_hits: int = 8) -> list[str]:
+    """Recursively collect executable/script children inside a disk-image container."""
+    hits: list[str] = []
+    stack = list(reversed(children))
+    visited = 0
+    while stack and len(hits) < max_hits and visited < 512:
+        child = stack.pop()
+        visited += 1
+        name = child.display_name or child.path or ""
+        leaf = name.replace("\\", "/").rsplit("/", 1)[-1]
+        suffix = Path(leaf).suffix.lower() if leaf else ""
+        if (
+            child.detected_type in _DISK_IMAGE_EXEC_TYPES
+            or suffix in _DISK_IMAGE_EXEC_SUFFIXES
+        ):
+            hits.append(leaf or child.detected_type)
+        if child.children:
+            stack.extend(reversed(child.children))
+    return hits
 _WEB_TEXT_SUFFIXES = frozenset(
     {".html", ".htm", ".shtml", ".xhtml", ".xht", ".hta", ".mht", ".mhtml", ".svg"}
 )
@@ -867,6 +898,24 @@ class Dispatcher:
                     ),
                     indicators,
                 )
+                if ftype.type in _DISK_IMAGE_TYPES and result.children:
+                    exec_hits = _find_disk_image_executables(result.children)
+                    if exec_hits:
+                        indicators.append(
+                            Indicator(
+                                rule_id="ARCH_DISK_IMAGE_EXECUTABLE",
+                                title="Ausführbare Datei in Disk-Image-Container",
+                                detail=(
+                                    f"Disk-Image ({ftype.type.upper()}) enthält "
+                                    f"ausführbare Dateien/Skripte (typische MOTW-Umgehung): "
+                                    + ", ".join(exec_hits)
+                                ),
+                                severity=Severity.HIGH,
+                                category=CAT_ARCHIVE,
+                                weight=30,
+                                source="dispatcher",
+                            )
+                        )
         elif ftype.type in ("tar", "gzip", "bzip2", "xz"):
             if depth >= config.MAX_ARCHIVE_DEPTH:
                 indicators.append(self._depth_limit_indicator("Archiv"))

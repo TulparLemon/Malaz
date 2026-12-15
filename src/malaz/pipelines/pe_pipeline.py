@@ -144,6 +144,62 @@ _IMPORT_WEIGHTS = {
 # The vocabulary itself is shared with the generic text stage.
 _PE_SUSPICIOUS_DETAIL_LIMIT = 8
 
+# Spec 020 (Paket C): Empirically calibrated .NET offensive API / obfuscator
+# vocabularies (0/191 real System/.NET/Git EXEs match; gated on CLR header AND
+# auth_status != "Valid").
+_DOTNET_INJECTION_TOKENS: tuple[str, ...] = (
+    "virtualallocex",
+    "writeprocessmemory",
+    "createremotethread",
+    "ntunmapviewofsection",
+    "zwunmapviewofsection",
+    "setthreadcontext",
+    "wow64setthreadcontext",
+    "queueuserapc",
+    "ntwritevirtualmemory",
+)
+_DOTNET_STEALER_CAPTURE_TOKENS: tuple[str, ...] = (
+    "getasynckeystate",
+    "setwindowshookex",
+    "cryptunprotectdata",
+    "callnexthookex",
+)
+_DOTNET_STEALER_EXFIL_TOKENS: tuple[str, ...] = (
+    "api.telegram.org",
+    "discord.com/api/webhooks",
+    "discordapp.com/api/webhooks",
+    "smtpclient",
+)
+_DOTNET_OBFUSCATOR_TOKENS: tuple[str, ...] = (
+    "confuserex",
+    "confusedbyattribute",
+)
+
+
+def _has_pe_security_directory(pe) -> bool:
+    """Return True iff IMAGE_DIRECTORY_ENTRY_SECURITY (index 4) is non-empty."""
+    dirs = getattr(pe.OPTIONAL_HEADER, "DATA_DIRECTORY", None) or []
+    if len(dirs) <= 4:
+        return False
+    sec = dirs[4]
+    return bool(getattr(sec, "VirtualAddress", 0) and getattr(sec, "Size", 0))
+
+
+def _is_dotnet_pe(pe) -> bool:
+    """Return True iff IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR (index 14) is present."""
+    dirs = getattr(pe.OPTIONAL_HEADER, "DATA_DIRECTORY", None) or []
+    return len(dirs) > 14 and bool(getattr(dirs[14], "VirtualAddress", 0))
+
+
+def _is_existing_disk_file(path: Path | str | None) -> bool:
+    """Return True iff ``path`` refers to an existing regular file on disk."""
+    if not path:
+        return False
+    try:
+        return Path(path).is_file()
+    except (OSError, ValueError):
+        return False
+
 # AP10: resource/manifest/version/Rich metadata. Everything here is a report
 # fact with weight 0 — none of it is calibrated as a malware signal.
 _VERSION_FIELDS = (
@@ -1219,6 +1275,30 @@ class PePipeline(Pipeline):
         out.extend(self._dotnet_facts(pe))
         out.extend(self._exports(pe))
 
+        # Spec 020 (Paket C.1): In-memory archive/ISO members have no file on
+        # disk for PowerShell Get-AuthenticodeSignature (_signature_facts -> None).
+        # When IMAGE_DIRECTORY_ENTRY_SECURITY is empty, the binary is structurally
+        # unsigned. Deliberately skipped for on-disk files so Windows catalog-
+        # signed OS binaries (empty Security Directory, Valid catalog) stay clean.
+        if (
+            not _is_existing_disk_file(ctx.path)
+            and _signature_facts(ctx) is None
+            and not _has_pe_security_directory(pe)
+        ):
+            out.append(
+                self._indicator(
+                    "PE_UNSIGNED",
+                    "Nicht digital signiert",
+                    detail=(
+                        "Keine eingebettete Authenticode-Signaturtabelle "
+                        "(IMAGE_DIRECTORY_ENTRY_SECURITY leer, Archivmitglied)."
+                    ),
+                    severity=Severity.LOW,
+                    category=CAT_SIGNATURE,
+                    weight=5,
+                )
+            )
+
         with suppress(Exception):
             pe.close()
         return out
@@ -1490,6 +1570,42 @@ class PePipeline(Pipeline):
                     weight=weight,
                 )
             )
+
+        if _is_dotnet_pe(pe) and authenticode_status(ctx) != "Valid":
+            low_strings = "\n".join(item.value.lower() for item in result.strings)
+            inj_hits = [t for t in _DOTNET_INJECTION_TOKENS if t in low_strings]
+            cap_hits = [t for t in _DOTNET_STEALER_CAPTURE_TOKENS if t in low_strings]
+            exf_hits = [t for t in _DOTNET_STEALER_EXFIL_TOKENS if t in low_strings]
+            obf_hits = [t for t in _DOTNET_OBFUSCATOR_TOKENS if t in low_strings]
+            dotnet_reasons: list[str] = []
+            dn_sev = Severity.MEDIUM
+            dn_weight = 0
+            if len(inj_hits) >= 2:
+                dotnet_reasons.append("Process-Injection-APIs: " + ", ".join(inj_hits[:5]))
+                dn_sev = Severity.HIGH
+                dn_weight = max(dn_weight, 30)
+            if len(cap_hits) >= 2 or (cap_hits and exf_hits):
+                dotnet_reasons.append(
+                    "Keylogger-/Stealer-APIs: " + ", ".join((cap_hits + exf_hits)[:5])
+                )
+                dn_weight = max(dn_weight, 25)
+            if obf_hits:
+                dotnet_reasons.append("Obfuskator: " + ", ".join(obf_hits[:3]))
+                dn_weight = max(dn_weight, 20)
+            if dn_weight > 0:
+                out.append(
+                    self._indicator(
+                        "PE_DOTNET_SUSPICIOUS",
+                        "Verdächtige .NET-API- oder Obfuskator-Muster",
+                        detail=(
+                            "Unsignierte .NET-Assembly enthält auffällige API-/Obfuskator-"
+                            "Zeichenketten (" + "; ".join(dotnet_reasons) + ")."
+                        ),
+                        severity=dn_sev,
+                        category=CAT_CONTENT,
+                        weight=dn_weight,
+                    )
+                )
         return out
 
     # -- stage 2: imports ---------------------------------------------------- #

@@ -718,6 +718,71 @@ MUTATIONS: tuple[Mutation, ...] = (
             "PE_STRINGS_SUSPICIOUS nicht auf Gewicht 0 umgehen."
         ),
     ),
+    Mutation(
+        name="rtf-obfuscated-header-aus",
+        file="src/malaz/core/magic.py",
+        old=(
+            "    if _looks_like_obfuscated_rtf(data):\n"
+            '        return FileType("rtf", "application/rtf")'
+        ),
+        new=(
+            "    if False and _looks_like_obfuscated_rtf(data):\n"
+            '        return FileType("rtf", "application/rtf")'
+        ),
+        test="tests/test_detection_hardening_v2.py::test_rtf_obfuscated_header_detected_and_flagged",
+        why=(
+            "Spec 020 (Paket A): ohne {\\rt-Erkennung fallen obfuskierte RTF-Exploits "
+            "auf generic text zurueck und umgehen scan_rtf_objects()."
+        ),
+    ),
+    Mutation(
+        name="rtf-ole1-unwrap-aus",
+        file="src/malaz/core/rtf_extract.py",
+        old="    class_name, native = _unwrap_ole1_object(payload)",
+        new="    class_name, native = \"\", None",
+        test="tests/test_detection_hardening_v2.py::test_rtf_ole1_unwrapping_and_equation_exploit",
+        why=(
+            "Spec 020 (Paket A): ohne OLE1-ObjectHeader-Unwrapping werden reale "
+            "RTF-Equation-Editor-/OLE-Objekte nie extrahiert."
+        ),
+    ),
+    Mutation(
+        name="disk-image-exec-aus",
+        file="src/malaz/core/dispatcher.py",
+        old="                if ftype.type in _DISK_IMAGE_TYPES and result.children:",
+        new="                if False and ftype.type in _DISK_IMAGE_TYPES and result.children:",
+        test="tests/test_detection_hardening_v2.py::test_disk_image_executable_rule_fires_and_benign_stays_clean",
+        why=(
+            "Spec 020 (Paket B): ohne ARCH_DISK_IMAGE_EXECUTABLE bleiben "
+            "MOTW-Bypass-ISO/VHDX-Malwarecontainer mit PE-Payload GRUEN."
+        ),
+    ),
+    Mutation(
+        name="pe-dotnet-suspicious-aus",
+        file="src/malaz/pipelines/pe_pipeline.py",
+        old='        if _is_dotnet_pe(pe) and authenticode_status(ctx) != "Valid":',
+        new='        if False and _is_dotnet_pe(pe) and authenticode_status(ctx) != "Valid":',
+        test="tests/test_detection_hardening_v2.py::test_pe_in_memory_unsigned_and_dotnet_heuristics",
+        why=(
+            "Spec 020 (Paket C): ohne PE_DOTNET_SUSPICIOUS bleiben unsignierte "
+            ".NET-RATs/Stealer mit leerer nativer Importtabelle unerkannt."
+        ),
+    ),
+    Mutation(
+        name="ooxml-active-rel-demoted",
+        file="src/malaz/pipelines/office_pipeline.py",
+        old=(
+            "        _active_rel_types = frozenset(\n"
+            '            {"attachedTemplate", "oleObject", "frame", "subDocument", "aFChunk"}\n'
+            "        )"
+        ),
+        new='        _active_rel_types = frozenset({"attachedTemplate"})',
+        test="tests/test_detection_hardening_v2.py::test_ooxml_active_external_rel_and_benign_hyperlink",
+        why=(
+            "Spec 020 (Paket F): aktive externe oleObject-/Follina-Beziehungen "
+            "duerfen nicht auf Gewicht 5 abgestuft werden."
+        ),
+    ),
 )
 
 

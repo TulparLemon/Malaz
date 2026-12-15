@@ -70,6 +70,13 @@ SCRIPT_MALWARE_TOKENS: tuple[str, ...] = (
     "-ep bypass",
     _AMSI_UTILS,
     _AMSI_INIT,
+    "net.sockets.tcpclient",
+    "marshal]::copy",
+    "dllimport",
+    "currentversion\\run",
+    'getobject("script:',
+    "getobject('script:",
+    "wscript.createobject",
 )
 
 # Unambiguous abuse/evasion tokens for PE string calibration (subset of
@@ -114,5 +121,36 @@ SCRIPT_HIGH_SIGNAL_TOKENS: frozenset[str] = PE_HIGH_SIGNAL_TOKENS | frozenset(
         "schtasks",
         "wevtutil",
         "bcdedit",
+        "start-bitstransfer",
+        "net.sockets.tcpclient",
+        "marshal]::copy",
+        "dllimport",
+        "currentversion\\run",
+        'getobject("script:',
+        "getobject('script:",
+        "wscript.createobject",
+    }
+)
+
+# Download/exec tokens that escalate a standalone executable script to YELLOW
+# (weight 25) ONLY when paired with a non-benign external URL (Spec 020).
+SCRIPT_REMOTE_ACTION_TOKENS: frozenset[str] = frozenset(
+    {
+        "wscript.shell",
+        "msxml2.xmlhttp",
+        "msxml2.serverxmlhttp",
+        "winhttp.winhttprequest",
+        "scripting.filesystemobject",
+        "shell.application",
+        "savetofile",
+        "shellexecute",
+        "net.webclient",
+        "invoke-webrequest",
+        "invoke-restmethod",
+        "powershell",
+        "cmd.exe",
+        "cmd /c",
+        "wscript",
+        "cscript",
     }
 )

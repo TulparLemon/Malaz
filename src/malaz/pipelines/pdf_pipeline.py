@@ -729,6 +729,71 @@ class PdfPipeline(Pipeline):
                         weight=50,
                     )
                 )
+            if walk.goto_external_hits:
+                out.append(
+                    self._indicator(
+                        "PDF_GOTO_EXTERNAL",
+                        f"Externe Sprungaktion im PDF (/GoToR / /GoToE) x{walk.goto_external_hits}",
+                        detail=(
+                            f"Im entschlüsselten Objektgraph wurde {walk.goto_external_hits}× "
+                            "eine externe Sprungaktion (/GoToR oder /GoToE) gefunden, "
+                            "die andere Dokumente oder Netzwerkpfade öffnen kann."
+                        ),
+                        severity=Severity.MEDIUM,
+                        category=CAT_SCRIPT,
+                        weight=20,
+                    )
+                )
+            if walk.submit_form_hits:
+                out.append(
+                    self._indicator(
+                        "PDF_KW_SubmitForm",
+                        f"Formular-Submit (/SubmitForm) x{walk.submit_form_hits}",
+                        detail=(
+                            "Im entschlüsselten Objektgraph wurde eine /SubmitForm-Aktion "
+                            "gefunden (kann Formulardaten an einen externen Server senden)."
+                        ),
+                        severity=Severity.MEDIUM,
+                        category=CAT_STRUCTURE,
+                        weight=15,
+                    )
+                )
+            if walk.richmedia_hits:
+                out.append(
+                    self._indicator(
+                        "PDF_KW_RichMedia",
+                        f"RichMedia/Flash (/RichMedia) x{walk.richmedia_hits}",
+                        detail="Im entschlüsselten Objektgraph wurde /RichMedia gefunden.",
+                        severity=Severity.HIGH,
+                        category=CAT_SCRIPT,
+                        weight=30,
+                    )
+                )
+            if walk.xfa_hits:
+                out.append(
+                    self._indicator(
+                        "PDF_KW_XFA",
+                        f"XFA-Formular (/XFA) x{walk.xfa_hits}",
+                        detail="Im entschlüsselten Objektgraph wurde ein /XFA-Formular gefunden.",
+                        severity=Severity.MEDIUM,
+                        category=CAT_STRUCTURE,
+                        weight=15,
+                    )
+                )
+            if walk.open_action_hits:
+                out.append(
+                    self._indicator(
+                        "PDF_KW_OpenAction",
+                        f"Automatische Aktion (/OpenAction) x{walk.open_action_hits}",
+                        detail=(
+                            "Im entschlüsselten Objektgraph wurde eine automatische "
+                            "Startaktion (/OpenAction) gefunden."
+                        ),
+                        severity=Severity.MEDIUM,
+                        category=CAT_STRUCTURE,
+                        weight=15,
+                    )
+                )
             if graph_truncated:
                 # One warning for the fact "the action graph was not fully
                 # walked" — the JavaScript stage shares this bound, so it does

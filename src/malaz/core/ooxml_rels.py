@@ -58,7 +58,8 @@ _MAX_REL_MEMBERS = 200
 # ``file:///C:/lokal`` (leerer Host) bleibt bewusst außen vor: das ist eine
 # lokale Datei.
 _EXTERNAL_TARGET = re.compile(
-    r"^(?:https?://|file://[^/\\]|[/\\]{2}[^/\\])", re.IGNORECASE
+    r"^(?:https?://|ftp://|dav://|mhtml:|ms-msdt:|search-ms:|ms-officecmd:|file://[^/\\]|[/\\]{2}[^/\\])",
+    re.IGNORECASE,
 )
 
 # Beziehungsdateien, die eine Fernladung tragen können, werden VOR dem
@@ -142,7 +143,7 @@ def _relationships_in(raw: bytes) -> list[tuple[str, str]]:
         }
         if attrs.get("targetmode", "").lower() != "external":
             continue
-        target = attrs.get("target", "")
+        target = attrs.get("target", "").strip()
         if not _EXTERNAL_TARGET.match(target):
             continue
         typ = attrs.get("type", "").rstrip("/").rsplit("/", 1)[-1]

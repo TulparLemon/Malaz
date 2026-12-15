@@ -632,6 +632,12 @@ def _heif_type(data: bytes) -> FileType | None:
     return FileType("heic", "image/heic")
 
 
+def _looks_like_obfuscated_rtf(data: bytes) -> bool:
+    """Detect obfuscated RTF headers accepted by Word (e.g. ``{\rt``, mixed case, leading ws/NUL)."""
+    head = data[:64].lstrip(b" \t\r\n\x00")
+    return len(head) >= 4 and head[:4].lower() == b"{\\rt"
+
+
 def detect(data: bytes) -> FileType:
     """Detect the file type from the leading bytes."""
     if not data:
@@ -676,6 +682,13 @@ def detect(data: bytes) -> FileType:
     # (0xFF 0xFE) also satisfies the 11-bit MPEG sync, so this MUST run before
     # the raw-frame probe. "Hallo Welt".encode("utf-16") otherwise became
     # "mp3" (FF FE + printable+NUL bytes looked like a frame header).
+    # Spec 020 (Paket A): Microsoft Word opens RTF files starting with
+    # ``{\rt`` (without trailing ``f``), mixed case, or leading whitespace/NUL
+    # padding. Detecting these as "rtf" ensures scan_rtf_objects() and RTF
+    # exploit rules run instead of falling through to generic "text".
+    if _looks_like_obfuscated_rtf(data):
+        return FileType("rtf", "application/rtf")
+
     fs_type = _filesystem_type(data)
     if fs_type is not None:
         return fs_type
