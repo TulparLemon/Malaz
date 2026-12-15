@@ -25,13 +25,17 @@ param(
     [string]$OutDir         = "C:\Users\WDAGUtilityAccount\Desktop\lab_out",
     [string]$WorkDir        = "C:\sandbox_work",
     [string]$TmpDir         = "C:\sandbox_tmp",
-    [string]$GuardStatePath = ""
+    [string]$GuardStatePath = "",
+    [string]$LabExtrasDir   = "C:\LabExtras",
+    [string[]]$DieCandidatesOverride = @(),
+    [switch]$EnforceIsolationCheck
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $startedUtc = (Get-Date).ToUniversalTime().ToString('o')
+$origLocalAppData = [string]$env:LOCALAPPDATA
 $logBuffer = New-Object System.Collections.ArrayList
 $logActive = $false
 $logPath = Join-Path $OutDir 'sandbox.log'
@@ -52,6 +56,8 @@ $samplesExtracted = 0
 $hashMismatches = 0
 $errorDetail = ''
 $autoShutdown = $false
+$isolationPreflight = $null
+$extrasLoaded = $null
 
 function Write-Utf8NoBom {
     param([string]$Path, [string]$Content)
@@ -63,6 +69,76 @@ function Append-Utf8NoBom {
     param([string]$Path, [string]$Line)
     $enc = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::AppendAllText($Path, $Line + "`n", $enc)
+}
+
+function Test-OfflineExtrasIsolation {
+    param(
+        [string]$MalazBundleDir,
+        [string[]]$DieCandidates,
+        [string[]]$LocalAppDataDirs = @()
+    )
+    $dieHits = New-Object System.Collections.ArrayList
+    foreach ($cand in $DieCandidates) {
+        if (-not [string]::IsNullOrWhiteSpace($cand) -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
+            [void]$dieHits.Add($cand)
+        }
+    }
+    $pathEnv = [string]$env:PATH
+    foreach ($dir in ($pathEnv -split ';')) {
+        $trimmed = $dir.Trim().Trim('"')
+        if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
+        foreach ($binName in @('diec.exe', 'diec')) {
+            $probe = Join-Path $trimmed $binName
+            if (Test-Path -LiteralPath $probe -PathType Leaf) {
+                [void]$dieHits.Add($probe)
+            }
+        }
+    }
+
+    $yaraExtHits = New-Object System.Collections.ArrayList
+    $yaraRoot = Join-Path $MalazBundleDir 'rules\yara'
+    foreach ($feedSub in @('external', 'signature_base')) {
+        $feedDir = Join-Path $yaraRoot $feedSub
+        if (Test-Path -LiteralPath $feedDir -PathType Container) {
+            $found = @(Get-ChildItem -LiteralPath $feedDir -File -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension.ToLowerInvariant() -in @('.yarc', '.yar', '.yara') })
+            foreach ($f in $found) {
+                [void]$yaraExtHits.Add($f.FullName)
+            }
+        }
+    }
+
+    $feedHits = New-Object System.Collections.ArrayList
+    $checkedHashesDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $ladCandidates = New-Object System.Collections.ArrayList
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { [void]$ladCandidates.Add([string]$env:LOCALAPPDATA) }
+    foreach ($lad in $LocalAppDataDirs) {
+        if (-not [string]::IsNullOrWhiteSpace($lad)) { [void]$ladCandidates.Add([string]$lad) }
+    }
+    foreach ($ladRoot in $ladCandidates) {
+        $hashesDir = Join-Path $ladRoot 'Malaz\hashes'
+        if (-not $checkedHashesDirs.Add($hashesDir)) { continue }
+        if (Test-Path -LiteralPath $hashesDir -PathType Container) {
+            foreach ($feedFile in @('urls.sha256', 'domains.txt', 'netze.txt', 'blocklist.sha256')) {
+                $fp = Join-Path $hashesDir $feedFile
+                if (Test-Path -LiteralPath $fp -PathType Leaf) {
+                    [void]$feedHits.Add($feedFile)
+                }
+            }
+        }
+    }
+
+    $reasons = New-Object System.Collections.ArrayList
+    if ($dieHits.Count -gt 0) { [void]$reasons.Add("die=$($dieHits.Count)") }
+    if ($yaraExtHits.Count -gt 0) { [void]$reasons.Add("yara_ext=$($yaraExtHits.Count)") }
+    if ($feedHits.Count -gt 0) { [void]$reasons.Add("feeds=$($feedHits -join '+')") }
+
+    return [ordered]@{
+        die      = ($dieHits.Count -gt 0)
+        yara_ext = ($yaraExtHits.Count -gt 0)
+        feeds    = $feedHits.Count
+        detail   = ($reasons -join ', ')
+    }
 }
 
 function Write-LabLog {
@@ -237,16 +313,16 @@ try {
         $errorDetail = "unsupported guest_mode: $guestMode"
         throw $errorDetail
     }
-    if ($engineProfile -notin @('static_only', 'with_av')) {
+    if ($engineProfile -notin @('static_only', 'with_av', 'full_offline')) {
         $status = 'custody_failed'
         $exitCode = 3
         $errorDetail = "unsupported engine_profile: $engineProfile"
         throw $errorDetail
     }
-    if ($guestMode -eq 'sandbox' -and $engineProfile -eq 'with_av') {
+    if ($guestMode -eq 'sandbox' -and $engineProfile -in @('with_av', 'full_offline')) {
         $status = 'custody_failed'
         $exitCode = 3
-        $errorDetail = 'engine_profile=with_av is not allowed in sandbox guest_mode'
+        $errorDetail = "engine_profile=$engineProfile is not allowed in sandbox guest_mode"
         throw $errorDetail
     }
     if ($engineProfile -eq 'static_only' -and $noRemediate) {
@@ -275,7 +351,7 @@ try {
     }
     if ($guestMode -eq 'proxmox') {
         $guardArgs['ProxmoxGuest'] = $true
-        if ($engineProfile -eq 'with_av') {
+        if ($engineProfile -in @('with_av', 'full_offline')) {
             $guardArgs['ExpectDefenderRtpOff'] = $true
         } else {
             $guardArgs['SkipEicar'] = $true
@@ -515,11 +591,162 @@ try {
     }
     Write-LabLog "Step 1 passed: custody verified (malicious=$($maliciousEntries.Count), benign=$($benignEntries.Count))"
 
-    # Step 2: Run Malaz evaluation (static_only or with_av)
+    # Step 1b: Functional pre-flight isolation check (static_only / with_av)
+    # or isolated staging of C:\LabExtras (full_offline).
+    $runMalazExe = $malazExe
+    $prevPathEnv = $env:PATH
+    $pathModified = $false
+
+    if ($engineProfile -in @('static_only', 'with_av')) {
+        $runIsolationCheck = ($guestMode -eq 'proxmox' -and [string]::IsNullOrWhiteSpace($GuardStatePath)) -or $EnforceIsolationCheck
+        if ($runIsolationCheck) {
+            $dieCandidates = if ($DieCandidatesOverride.Count -gt 0) {
+                $DieCandidatesOverride
+            } else {
+                @(
+                    'C:\Program Files\Detect It Easy\diec.exe',
+                    'C:\Program Files (x86)\Detect It Easy\diec.exe',
+                    'C:\Program Files\DIE\diec.exe',
+                    'C:\Tools\DIE\diec.exe'
+                )
+            }
+            $iso = Test-OfflineExtrasIsolation -MalazBundleDir $MalazDir -DieCandidates $dieCandidates -LocalAppDataDirs @($origLocalAppData)
+            $isolationPreflight = [ordered]@{
+                die      = [bool]$iso.die
+                yara_ext = [bool]$iso.yara_ext
+                feeds    = [int]$iso.feeds
+            }
+            Write-LabLog ("Isolation pre-flight: die={0}, yara_ext={1}, feeds={2}" -f $iso.die.ToString().ToLowerInvariant(), $iso.yara_ext.ToString().ToLowerInvariant(), $iso.feeds)
+            if ($iso.die -or $iso.yara_ext -or $iso.feeds -gt 0) {
+                $status = 'custody_failed'
+                $exitCode = 3
+                $errorDetail = "isolation pre-flight failed ($($iso.detail))"
+                throw $errorDetail
+            }
+        }
+    } elseif ($engineProfile -eq 'full_offline') {
+        if (-not (Test-Path -LiteralPath $LabExtrasDir -PathType Container)) {
+            $status = 'custody_failed'
+            $exitCode = 3
+            $errorDetail = "LabExtras directory missing: $LabExtrasDir"
+            throw $errorDetail
+        }
+        $extrasRootItem = Get-Item -LiteralPath $LabExtrasDir -Force
+        if (($extrasRootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $status = 'custody_failed'
+            $exitCode = 3
+            $errorDetail = "LabExtras directory is a reparse point"
+            throw $errorDetail
+        }
+        $extrasDieDir = Join-Path $LabExtrasDir 'die'
+        $extrasDieExe = Join-Path $extrasDieDir 'diec.exe'
+        $extrasYaraExt = Join-Path $LabExtrasDir 'yara\external'
+        $extrasYaraSig = Join-Path $LabExtrasDir 'yara\signature_base'
+        $extrasFeedsDir = Join-Path $LabExtrasDir 'feeds'
+        if (-not (Test-Path -LiteralPath $extrasDieExe -PathType Leaf)) {
+            $status = 'custody_failed'
+            $exitCode = 3
+            $errorDetail = "LabExtras missing die\diec.exe"
+            throw $errorDetail
+        }
+        foreach ($reqYara in @($extrasYaraExt, $extrasYaraSig)) {
+            if (-not (Test-Path -LiteralPath $reqYara -PathType Container)) {
+                $status = 'custody_failed'
+                $exitCode = 3
+                $errorDetail = "LabExtras missing YARA directory: $reqYara"
+                throw $errorDetail
+            }
+            $yFiles = @(Get-ChildItem -LiteralPath $reqYara -File -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension.ToLowerInvariant() -in @('.yarc', '.yar', '.yara') })
+            if ($yFiles.Count -eq 0) {
+                $status = 'custody_failed'
+                $exitCode = 3
+                $errorDetail = "LabExtras YARA directory empty: $reqYara"
+                throw $errorDetail
+            }
+        }
+        if (-not (Test-Path -LiteralPath $extrasFeedsDir -PathType Container)) {
+            $status = 'custody_failed'
+            $exitCode = 3
+            $errorDetail = "LabExtras missing feeds directory: $extrasFeedsDir"
+            throw $errorDetail
+        }
+        if (Test-Path -LiteralPath (Join-Path $extrasFeedsDir 'blocklist.sha256')) {
+            $status = 'custody_failed'
+            $exitCode = 3
+            $errorDetail = 'forbidden blocklist.sha256 found in LabExtras feeds (hashlist must stay excluded)'
+            throw $errorDetail
+        }
+
+        # Stage writable copy of Malaz bundle from read-only ISO into WorkDir\malaz
+        $workMalazDir = Join-Path $WorkDir 'malaz'
+        if (Test-Path -LiteralPath $workMalazDir) {
+            Remove-Item -LiteralPath $workMalazDir -Recurse -Force
+        }
+        Copy-Item -LiteralPath $MalazDir -Destination $workMalazDir -Recurse -Force
+
+        $workYaraRoot = Join-Path $workMalazDir 'rules\yara'
+        New-Item -ItemType Directory -Path $workYaraRoot -Force | Out-Null
+        foreach ($pair in @(
+            @{ Src = $extrasYaraExt; Dst = (Join-Path $workYaraRoot 'external') },
+            @{ Src = $extrasYaraSig; Dst = (Join-Path $workYaraRoot 'signature_base') }
+        )) {
+            if (Test-Path -LiteralPath $pair.Dst) {
+                Remove-Item -LiteralPath $pair.Dst -Recurse -Force
+            }
+            Copy-Item -LiteralPath $pair.Src -Destination $pair.Dst -Recurse -Force
+        }
+
+        if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            $status = 'custody_failed'
+            $exitCode = 3
+            $errorDetail = 'LOCALAPPDATA is unset; cannot stage offline feeds'
+            throw $errorDetail
+        }
+        $localHashesDir = Join-Path $env:LOCALAPPDATA 'Malaz\hashes'
+        New-Item -ItemType Directory -Path $localHashesDir -Force | Out-Null
+        $forbiddenUserHash = Join-Path $localHashesDir 'blocklist.sha256'
+        if (Test-Path -LiteralPath $forbiddenUserHash) {
+            Remove-Item -LiteralPath $forbiddenUserHash -Force
+        }
+        $copiedFeeds = 0
+        foreach ($feedName in @('urls.sha256', 'domains.txt', 'netze.txt')) {
+            $srcFeed = Join-Path $extrasFeedsDir $feedName
+            if (Test-Path -LiteralPath $srcFeed -PathType Leaf) {
+                Copy-Item -LiteralPath $srcFeed -Destination (Join-Path $localHashesDir $feedName) -Force
+                $copiedFeeds++
+            }
+        }
+        if ($copiedFeeds -eq 0) {
+            $status = 'custody_failed'
+            $exitCode = 3
+            $errorDetail = 'LabExtras feeds directory contains none of urls.sha256, domains.txt, netze.txt'
+            throw $errorDetail
+        }
+
+        $runMalazExe = Join-Path $workMalazDir 'Malaz.exe'
+        if (-not (Test-Path -LiteralPath $runMalazExe -PathType Leaf)) {
+            $status = 'eval_failed'
+            $exitCode = 3
+            $errorDetail = "Staged Malaz.exe missing in $workMalazDir"
+            throw $errorDetail
+        }
+        $env:PATH = if ([string]::IsNullOrEmpty($prevPathEnv)) { $extrasDieDir } else { "$prevPathEnv;$extrasDieDir" }
+        $pathModified = $true
+        $extrasLoaded = [ordered]@{
+            die                 = $true
+            yara_external       = $true
+            yara_signature_base = $true
+            feeds               = $copiedFeeds
+        }
+        Write-LabLog "Step 1b passed: full_offline extras staged into $workMalazDir (die=true, yara_ext=true, yara_sigbase=true, feeds=$copiedFeeds)"
+    }
+
+    # Step 2: Run Malaz evaluation (static_only, with_av, or full_offline)
     $csvOut = Join-Path $OutDir 'results.csv'
     $jsonOut = Join-Path $OutDir 'eval.json'
     $evalArgs = @('--evaluate', $workBadDir, $benignInDir)
-    if ($engineProfile -eq 'with_av') {
+    if ($engineProfile -in @('with_av', 'full_offline')) {
         $evalArgs += '--with-av'
         if ($noRemediate) {
             $env:MALAZ_LAB_MODE = '1'
@@ -544,22 +771,28 @@ try {
         }
     }) -join ' '
     $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $malazExe
+    $psi.FileName = $runMalazExe
     $psi.Arguments = $quotedEvalArgs
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
-    $malazProc = [System.Diagnostics.Process]::Start($psi)
-    if ($null -eq $malazProc) {
-        $status = 'eval_failed'
-        $exitCode = 3
-        $errorDetail = "Failed to start Malaz.exe process"
-        throw $errorDetail
-    }
     try {
-        $malazProc.WaitForExit()
-        $evalRc = $malazProc.ExitCode
+        $malazProc = [System.Diagnostics.Process]::Start($psi)
+        if ($null -eq $malazProc) {
+            $status = 'eval_failed'
+            $exitCode = 3
+            $errorDetail = "Failed to start Malaz.exe process"
+            throw $errorDetail
+        }
+        try {
+            $malazProc.WaitForExit()
+            $evalRc = $malazProc.ExitCode
+        } finally {
+            $malazProc.Dispose()
+        }
     } finally {
-        $malazProc.Dispose()
+        if ($pathModified) {
+            $env:PATH = $prevPathEnv
+        }
     }
     if ($evalRc -ne 0) {
         $status = 'eval_failed'
@@ -585,7 +818,7 @@ try {
             }
         } catch { }
     }
-    if ($engineProfile -eq 'with_av') {
+    if ($engineProfile -in @('with_av', 'full_offline')) {
         try {
             $mpKey = 'HKLM:\SOFTWARE\Microsoft\Windows Defender\Signature Updates'
             if (Test-Path -LiteralPath $mpKey) {
@@ -675,6 +908,12 @@ try {
         started_utc           = $startedUtc
         finished_utc          = $finishedUtc
         error                 = $errorDetail
+    }
+    if ($null -ne $isolationPreflight) {
+        $doneObj['isolation_preflight'] = $isolationPreflight
+    }
+    if ($null -ne $extrasLoaded) {
+        $doneObj['extras_loaded'] = $extrasLoaded
     }
     $doneJson = $doneObj | ConvertTo-Json -Depth 6
     $doneTmp = Join-Path $OutDir 'DONE.json.tmp'

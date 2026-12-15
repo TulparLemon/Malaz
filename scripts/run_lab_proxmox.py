@@ -65,6 +65,8 @@ MAX_QGA_FILE_BYTES = 16 * 1024 * 1024
 MAX_SAMPLES_HARD_CAP = 1000
 UPLOAD_CHUNK_BYTES = 65536
 SIG_STALE_DAYS = 14
+_VALID_ENGINE_PROFILES = frozenset({"static_only", "with_av", "full_offline"})
+_AV_ENGINE_PROFILES = frozenset({"with_av", "full_offline"})
 _VALID_AV_ENGINES = frozenset(
     {"disabled", "defender", "clamav", "defender+clamav", "none", "unknown"}
 )
@@ -262,7 +264,7 @@ def _vm_lock(lock_path: Path) -> Iterator[None]:
 
 
 def _validate_preflight(args: argparse.Namespace) -> dict[str, Any]:
-    if args.engine_profile not in {"static_only", "with_av"}:
+    if args.engine_profile not in _VALID_ENGINE_PROFILES:
         raise PreflightError(f"unsupported engine_profile: {args.engine_profile!r}")
     if not (1 <= args.max_samples_per_run <= MAX_SAMPLES_HARD_CAP):
         raise PreflightError(
@@ -585,7 +587,7 @@ def _stage_iso_tree(
         "schema_version": 1,
         "guest_mode": "proxmox",
         "engine_profile": engine_profile,
-        "no_remediate": engine_profile == "with_av",
+        "no_remediate": engine_profile in _AV_ENGINE_PROFILES,
         "run_id": run_id,
         "manifest_sha256": manifest_sha256,
         "zip_password": zip_password,
@@ -929,7 +931,7 @@ def _is_sig_stale(
     av_engines: str,
     today_utc: dt.date,
 ) -> bool:
-    if engine_profile != "with_av":
+    if engine_profile not in _AV_ENGINE_PROFILES:
         return False
     engines = av_engines.strip().lower()
     if engines not in {"defender", "clamav", "defender+clamav"}:
@@ -969,7 +971,7 @@ def _write_lab_meta(
         "ingest_rejected": int(ingest_summary.get("rejected_total", 0)),
         "ingest_rejected_detail": dict(ingest_summary.get("rejected") or {}),
         "sandbox_status": sandbox_status,
-        "disable_remediation": engine_profile == "with_av",
+        "disable_remediation": engine_profile in _AV_ENGINE_PROFILES,
         "build_sha": build_sha,
         "malaz_exe_sha256": malaz_exe_sha256,
         "defender_sig_version": def_sig_ver,
@@ -984,6 +986,23 @@ def _write_lab_meta(
             today_utc=today,
         ),
     }
+    raw_iso = done_obj.get("isolation_preflight")
+    if isinstance(raw_iso, dict):
+        iso_feeds = raw_iso.get("feeds", 0)
+        meta["isolation_preflight"] = {
+            "die": bool(raw_iso.get("die", False)),
+            "yara_ext": bool(raw_iso.get("yara_ext", False)),
+            "feeds": iso_feeds if isinstance(iso_feeds, int) and not isinstance(iso_feeds, bool) else -1,
+        }
+    raw_extras = done_obj.get("extras_loaded")
+    if isinstance(raw_extras, dict):
+        ext_feeds = raw_extras.get("feeds", 0)
+        meta["extras_loaded"] = {
+            "die": bool(raw_extras.get("die", False)),
+            "yara_external": bool(raw_extras.get("yara_external", False)),
+            "yara_signature_base": bool(raw_extras.get("yara_signature_base", False)),
+            "feeds": ext_feeds if isinstance(ext_feeds, int) and not isinstance(ext_feeds, bool) else -1,
+        }
     meta_path = output_dir / "lab_meta.json"
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return meta_path
@@ -1430,7 +1449,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--output-dir", type=Path, required=True)
     ap.add_argument(
         "--engine-profile",
-        choices=("static_only", "with_av"),
+        choices=("static_only", "with_av", "full_offline"),
         required=True,
     )
     ap.add_argument("--pve-host", default="")

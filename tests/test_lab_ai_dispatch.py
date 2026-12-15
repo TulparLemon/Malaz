@@ -786,3 +786,7 @@ def test_handle_run_rejects_symlink_malaz_exe_and_oversize_quota_ledger(tmp_path
         )
     assert exc_q.value.error_code == "INTERNAL_ERROR"
     assert exc_q.value.exit_code == 3
+
+
+def test_lab003_dispatch_allows_full_offline_engine_profile():
+    assert "full_offline" in lab_ai_dispatch._VALID_ENGINE_PROFILES

@@ -53,7 +53,16 @@ def _ps_env() -> dict[str, str]:
     return env
 
 
-def _run_ps(script: Path, args: list[str], *, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+def _run_ps(
+    script: Path,
+    args: list[str],
+    *,
+    timeout: int = 120,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = _ps_env()
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         [
             POWERSHELL,
@@ -69,7 +78,7 @@ def _run_ps(script: Path, args: list[str], *, timeout: int = 120) -> subprocess.
         text=True,
         encoding="utf-8",
         errors="replace",
-        env=_ps_env(),
+        env=env,
         timeout=timeout,
     )
 
@@ -1825,3 +1834,412 @@ Add-Type -TypeDefinition @'
     assert res_empty.returncode == 3
     done_empty = json.loads((out_empty / "DONE.json").read_text(encoding="utf-8"))
     assert done_empty["status"] == "eval_failed"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell scripts target Windows")
+def test_lab003_sandbox_inner_isolation_preflight_and_full_offline_staging(tmp_path: Path):
+    """LAB-003: pre-flight isolation fails closed on contamination; full_offline stages LabExtras safely."""
+    staging, manifest_path, manifest_sha = _stage_minimal_corpus(tmp_path, benign_ext=".txt")
+    in_dir = staging / "input_ro"
+    manifest_obj = json.loads(manifest_path.read_text(encoding="utf-8"))
+    mal_entry = next(e for e in manifest_obj["files"] if e["label"] == "malicious")
+    benign_entry = next(e for e in manifest_obj["files"] if e["label"] == "benign")
+    shutil.copyfile(LAB_GUARD, in_dir / "lab_guard.ps1")
+
+    state_p = tmp_path / "guard_state.json"
+    state_p.write_text(
+        json.dumps(
+            {
+                "adapters": [],
+                "default_routes": [],
+                "dns_servers": [],
+                "dns_resolves": False,
+                "shared_folders": [],
+                "usb_storage": [],
+                "is_admin": False,
+                "defender_rtp_disabled": True,
+                "eicar_ondemand_ok": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    mal_payload_hex = (b"%PDF-1.7\nmalicious_dummy\n%%EOF\n").hex()
+    sevenz_cs = f"""
+using System;
+using System.IO;
+public class Program {{
+    public static int Main(string[] args) {{
+        if (args.Length > 0 && args[0] == "l") {{
+            Console.WriteLine("Path = archive.zip");
+            Console.WriteLine("----------");
+            Console.WriteLine("Path = payload.pdf");
+            Console.WriteLine("Folder = -");
+            Console.WriteLine("Attributes = A");
+            return 0;
+        }}
+        if (args.Length > 0 && args[0] == "e") {{
+            string outDir = "";
+            foreach (var a in args) {{
+                if (a.StartsWith("-o")) outDir = a.Substring(2);
+            }}
+            Directory.CreateDirectory(outDir);
+            string hex = "{mal_payload_hex}";
+            byte[] raw = new byte[hex.Length / 2];
+            for (int i = 0; i < raw.Length; i++)
+                raw[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
+            File.WriteAllBytes(Path.Combine(outDir, "payload.pdf"), raw);
+            return 0;
+        }}
+        return 1;
+    }}
+}}
+"""
+    # Stub records its own exe dir, PATH, and staged yara/feed presence into probe.json
+    probe_json = str(tmp_path / "malaz_probe.json")
+    malaz_cs = f"""
+using System;
+using System.IO;
+using System.Text;
+public class Program {{
+    public static int Main(string[] args) {{
+        string csvPath = "";
+        string jsonPath = "";
+        bool hasWithAv = false;
+        bool hasNoRem = false;
+        for (int i = 0; i < args.Length; i++) {{
+            if (args[i] == "--with-av") hasWithAv = true;
+            if (args[i] == "--no-remediate") hasNoRem = true;
+            if (args[i] == "--csv" && i + 1 < args.Length) csvPath = args[i + 1];
+            if (args[i] == "--json" && i + 1 < args.Length) jsonPath = args[i + 1];
+        }}
+        string exeDir = AppDomain.CurrentDomain.BaseDirectory;
+        bool hasExt = File.Exists(Path.Combine(exeDir, "rules", "yara", "external", "bundle.yarc"));
+        bool hasSig = File.Exists(Path.Combine(exeDir, "rules", "yara", "signature_base", "bundle.yarc"));
+        string lad = Environment.GetEnvironmentVariable("LOCALAPPDATA") ?? "";
+        bool hasUrls = File.Exists(Path.Combine(lad, "Malaz", "hashes", "urls.sha256"));
+        bool hasBlock = File.Exists(Path.Combine(lad, "Malaz", "hashes", "blocklist.sha256"));
+        string pathVal = Environment.GetEnvironmentVariable("PATH") ?? "";
+        string labMode = Environment.GetEnvironmentVariable("MALAZ_LAB_MODE") ?? "";
+        string probe = hasWithAv + "|" + hasNoRem + "|" + labMode + "|"
+            + hasExt + "|" + hasSig + "|" + hasUrls + "|" + hasBlock + "|"
+            + exeDir + "|" + pathVal;
+        File.WriteAllText(@"{probe_json}", probe, new UTF8Encoding(false));
+        var enc = new UTF8Encoding(false);
+        string csv = "Gruppe,Datei,Typ,Urteil,Score,Top-Findings,Ungeprueft,Datei_ID\\n"
+            + "bad,{mal_entry['name']},pdf,ROT,85,PDF_JS,,{mal_entry['name']}\\n"
+            + "good,{benign_entry['name']},txt,GR\\u00dcN,0,,,{benign_entry['name']}\\n";
+        File.WriteAllText(csvPath, csv, enc);
+        string b64 = "eyJzY2hlbWEiOiAibWFsYXouZXZhbHVhdGlvbi8xIiwgIm1vZGUiOiB7Indp"
+            + "dGhfYXYiOiB0cnVlLCAiZGlzYWJsZV9yZW1lZGlhdGlvbiI6IHRydWUsICJhdl9l"
+            + "bmdpbmVzIjogImRlZmVuZGVyK2NsYW1hdiJ9fQ==";
+        File.WriteAllBytes(jsonPath, Convert.FromBase64String(b64));
+        return 0;
+    }}
+}}
+"""
+    bundle_dir = tmp_path / "bundle"
+    _make_bundle_stubs(bundle_dir, malaz_cs=malaz_cs, sevenz_cs=sevenz_cs)
+    (bundle_dir / "rules" / "yara").mkdir(parents=True, exist_ok=True)
+    clean_localappdata = tmp_path / "clean_lad"
+    clean_localappdata.mkdir()
+    missing_die_cand = str(tmp_path / "nonexistent_die" / "diec.exe")
+    clean_env = {
+        "LOCALAPPDATA": str(clean_localappdata),
+        "PATH": r"C:\Windows\System32;C:\Windows",
+    }
+
+    def _write_cfg(profile: str, *, guest_mode: str = "proxmox", no_rem: bool = False) -> None:
+        (in_dir / "sandbox_cfg.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "guest_mode": guest_mode,
+                    "engine_profile": profile,
+                    "no_remediate": no_rem,
+                    "run_id": "b" * 32,
+                    "manifest_sha256": manifest_sha,
+                    "zip_password": "infected",
+                    "auto_shutdown": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    # 1. Clean static_only passes functional isolation check
+    _write_cfg("static_only", no_rem=False)
+    out_clean = tmp_path / "out_clean"
+    out_clean.mkdir()
+    res_clean = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir),
+            "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_clean),
+            "-WorkDir", str(tmp_path / "work_clean"),
+            "-TmpDir", str(tmp_path / "tmp_clean"),
+            "-GuardStatePath", str(state_p),
+            "-DieCandidatesOverride", missing_die_cand,
+            "-EnforceIsolationCheck",
+        ],
+        extra_env=clean_env,
+    )
+    clean_diag = (
+        (out_clean / "DONE.json").read_text(encoding="utf-8")
+        if (out_clean / "DONE.json").exists()
+        else (res_clean.stderr + res_clean.stdout)
+    )
+    assert res_clean.returncode == 0, clean_diag
+    done_clean = json.loads((out_clean / "DONE.json").read_text(encoding="utf-8"))
+    assert done_clean["isolation_preflight"] == {"die": False, "yara_ext": False, "feeds": 0}
+    assert "Isolation pre-flight: die=false, yara_ext=false, feeds=0" in (
+        out_clean / "sandbox.log"
+    ).read_text(encoding="utf-8")
+
+    # 2. Contaminated DIE candidate fails closed (custody_failed, exit 3)
+    planted_die = tmp_path / "planted_die" / "diec.exe"
+    planted_die.parent.mkdir()
+    planted_die.write_bytes(b"MZ")
+    out_die = tmp_path / "out_die"
+    out_die.mkdir()
+    res_die = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir),
+            "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_die),
+            "-WorkDir", str(tmp_path / "work_die"),
+            "-TmpDir", str(tmp_path / "tmp_die"),
+            "-GuardStatePath", str(state_p),
+            "-DieCandidatesOverride", str(planted_die),
+            "-EnforceIsolationCheck",
+        ],
+        extra_env=clean_env,
+    )
+    assert res_die.returncode == 3
+    done_die = json.loads((out_die / "DONE.json").read_text(encoding="utf-8"))
+    assert done_die["status"] == "custody_failed"
+    assert done_die["isolation_preflight"]["die"] is True
+
+    # 3. Contaminated LOCALAPPDATA feed file fails closed
+    dirty_lad = tmp_path / "dirty_lad"
+    (dirty_lad / "Malaz" / "hashes").mkdir(parents=True)
+    (dirty_lad / "Malaz" / "hashes" / "urls.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+    out_feed = tmp_path / "out_feed"
+    out_feed.mkdir()
+    res_feed = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir),
+            "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_feed),
+            "-WorkDir", str(tmp_path / "work_feed"),
+            "-TmpDir", str(tmp_path / "tmp_feed"),
+            "-GuardStatePath", str(state_p),
+            "-DieCandidatesOverride", missing_die_cand,
+            "-EnforceIsolationCheck",
+        ],
+        extra_env={**clean_env, "LOCALAPPDATA": str(dirty_lad)},
+    )
+    assert res_feed.returncode == 3, (out_feed / "DONE.json").read_text(encoding="utf-8")
+    done_feed = json.loads((out_feed / "DONE.json").read_text(encoding="utf-8"))
+    assert done_feed["status"] == "custody_failed"
+    assert done_feed["isolation_preflight"]["feeds"] == 1
+
+    # 3b. Contaminated DIE in PATH fails closed
+    path_die_dir = tmp_path / "path_die_bin"
+    path_die_dir.mkdir()
+    (path_die_dir / "diec.exe").write_bytes(b"MZ")
+    out_path_die = tmp_path / "out_path_die"
+    out_path_die.mkdir()
+    res_path_die = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir),
+            "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_path_die),
+            "-WorkDir", str(tmp_path / "work_path_die"),
+            "-TmpDir", str(tmp_path / "tmp_path_die"),
+            "-GuardStatePath", str(state_p),
+            "-DieCandidatesOverride", missing_die_cand,
+            "-EnforceIsolationCheck",
+        ],
+        extra_env={**clean_env, "PATH": f"{clean_env['PATH']};{path_die_dir}"},
+    )
+    assert res_path_die.returncode == 3
+    done_path_die = json.loads((out_path_die / "DONE.json").read_text(encoding="utf-8"))
+    assert done_path_die["status"] == "custody_failed"
+    assert done_path_die["isolation_preflight"]["die"] is True
+
+    # 3c. Contaminated YARA external feed in MalazDir fails closed
+    (bundle_dir / "rules" / "yara" / "external").mkdir(parents=True)
+    (bundle_dir / "rules" / "yara" / "external" / "bundle.yarc").write_bytes(b"YARC")
+    out_yara = tmp_path / "out_yara"
+    out_yara.mkdir()
+    try:
+        res_yara = _run_ps(
+            SANDBOX_INNER,
+            [
+                "-InDir", str(in_dir),
+                "-MalazDir", str(bundle_dir),
+                "-OutDir", str(out_yara),
+                "-WorkDir", str(tmp_path / "work_yara"),
+                "-TmpDir", str(tmp_path / "tmp_yara"),
+                "-GuardStatePath", str(state_p),
+                "-DieCandidatesOverride", missing_die_cand,
+                "-EnforceIsolationCheck",
+            ],
+            extra_env=clean_env,
+        )
+        assert res_yara.returncode == 3
+        done_yara = json.loads((out_yara / "DONE.json").read_text(encoding="utf-8"))
+        assert done_yara["status"] == "custody_failed"
+        assert done_yara["isolation_preflight"]["yara_ext"] is True
+    finally:
+        shutil.rmtree(bundle_dir / "rules" / "yara" / "external", ignore_errors=True)
+
+    # 4. full_offline rejected in sandbox guest_mode
+    _write_cfg("full_offline", guest_mode="sandbox", no_rem=True)
+    out_sb = tmp_path / "out_sb"
+    out_sb.mkdir()
+    res_sb = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir),
+            "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_sb),
+            "-WorkDir", str(tmp_path / "work_sb"),
+            "-TmpDir", str(tmp_path / "tmp_sb"),
+            "-GuardStatePath", str(state_p),
+        ],
+        extra_env=clean_env,
+    )
+    assert res_sb.returncode == 3
+    assert json.loads((out_sb / "DONE.json").read_text(encoding="utf-8"))["status"] == "custody_failed"
+
+    # 5. full_offline happy path stages bundle into WorkDir\malaz, overlays YARA/feeds, adds DIE to PATH
+    extras_dir = tmp_path / "LabExtras"
+    (extras_dir / "die").mkdir(parents=True)
+    (extras_dir / "die" / "diec.exe").write_bytes(b"MZ")
+    (extras_dir / "yara" / "external").mkdir(parents=True)
+    (extras_dir / "yara" / "external" / "bundle.yarc").write_bytes(b"YARC")
+    (extras_dir / "yara" / "signature_base").mkdir(parents=True)
+    (extras_dir / "yara" / "signature_base" / "bundle.yarc").write_bytes(b"YARC")
+    (extras_dir / "feeds").mkdir(parents=True)
+    (extras_dir / "feeds" / "urls.sha256").write_text("a" * 64 + "\n", encoding="utf-8")
+    (extras_dir / "feeds" / "domains.txt").write_text("evil.example\n", encoding="utf-8")
+    (extras_dir / "feeds" / "netze.txt").write_text("198.51.100.0/24\n", encoding="utf-8")
+
+    _write_cfg("full_offline", guest_mode="proxmox", no_rem=True)
+    full_lad = tmp_path / "full_lad"
+    full_lad.mkdir()
+    out_full = tmp_path / "out_full"
+    out_full.mkdir()
+    work_full = tmp_path / "work_full"
+    res_full = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir),
+            "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_full),
+            "-WorkDir", str(work_full),
+            "-TmpDir", str(tmp_path / "tmp_full"),
+            "-GuardStatePath", str(state_p),
+            "-LabExtrasDir", str(extras_dir),
+        ],
+        extra_env={**clean_env, "LOCALAPPDATA": str(full_lad)},
+    )
+    assert res_full.returncode == 0, res_full.stderr + res_full.stdout
+    done_full = json.loads((out_full / "DONE.json").read_text(encoding="utf-8"))
+    assert done_full["status"] == "ok"
+    assert done_full["engine_profile"] == "full_offline"
+    assert done_full["av_engines"] == "defender+clamav"
+    assert done_full["extras_loaded"] == {
+        "die": True,
+        "yara_external": True,
+        "yara_signature_base": True,
+        "feeds": 3,
+    }
+    probe_parts = (tmp_path / "malaz_probe.json").read_text(encoding="utf-8").split("|")
+    assert probe_parts[:7] == ["True", "True", "1", "True", "True", "True", "False"]
+    assert str(work_full / "malaz").lower() in probe_parts[7].lower()
+    assert str(extras_dir / "die").lower() in probe_parts[8].lower()
+    # Original read-only bundle_dir must remain untouched!
+    assert not (bundle_dir / "rules" / "yara" / "external").exists()
+
+    # 6. full_offline fails closed if forbidden blocklist.sha256 is placed in LabExtras\feeds
+    (extras_dir / "feeds" / "blocklist.sha256").write_text("b" * 64 + "\n", encoding="utf-8")
+    out_bad_hash = tmp_path / "out_bad_hash"
+    out_bad_hash.mkdir()
+    res_bad_hash = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir),
+            "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_bad_hash),
+            "-WorkDir", str(tmp_path / "work_bad_hash"),
+            "-TmpDir", str(tmp_path / "tmp_bad_hash"),
+            "-GuardStatePath", str(state_p),
+            "-LabExtrasDir", str(extras_dir),
+        ],
+        extra_env={**clean_env, "LOCALAPPDATA": str(tmp_path / "bad_hash_lad")},
+    )
+    assert res_bad_hash.returncode == 3
+    done_bad_hash = json.loads((out_bad_hash / "DONE.json").read_text(encoding="utf-8"))
+    assert done_bad_hash["status"] == "custody_failed"
+    assert "blocklist.sha256" in str(done_bad_hash.get("error") or "")
+
+
+def test_lab003_run_lab_proxmox_full_offline_profile_metadata_and_staleness(tmp_path: Path):
+    """LAB-003: run_lab_proxmox treats full_offline as an AV profile (no_remediate, staleness, meta)."""
+    today = dt.date(2026, 12, 15)
+    fresh = "2026-12-14"
+    stale = "2026-11-01"
+    assert run_lab_proxmox._is_sig_stale(
+        fresh, fresh, engine_profile="full_offline", av_engines="defender+clamav", today_utc=today
+    ) is False
+    assert run_lab_proxmox._is_sig_stale(
+        stale, fresh, engine_profile="full_offline", av_engines="defender+clamav", today_utc=today
+    ) is True
+    assert run_lab_proxmox._is_sig_stale(
+        fresh, fresh, engine_profile="full_offline", av_engines="none", today_utc=today
+    ) is True
+
+    args = run_lab_proxmox._parse_args(
+        [
+            "--staging-dir", str(tmp_path / "s"),
+            "--malaz-bundle-dir", str(tmp_path / "b"),
+            "--output-dir", str(tmp_path / "o"),
+            "--engine-profile", "full_offline",
+        ]
+    )
+    assert args.engine_profile == "full_offline"
+
+    out_dir = tmp_path / "meta_out"
+    out_dir.mkdir()
+    meta_path = run_lab_proxmox._write_lab_meta(
+        out_dir,
+        engine_profile="full_offline",
+        av_engines="defender+clamav",
+        manifest_sha256="a" * 64,
+        ingest_summary={"rejected_total": 0, "rejected": {}},
+        sandbox_status="ok",
+        build_sha="f" * 40,
+        malaz_exe_sha256="c" * 64,
+        done_obj={
+            "defender_sig_version": "1.465.91.0",
+            "defender_sig_date_utc": fresh,
+            "clamav_sig_version": "daily.cld",
+            "clamav_sig_date_utc": fresh,
+            "extras_loaded": {
+                "die": True,
+                "yara_external": True,
+                "yara_signature_base": True,
+                "feeds": 3,
+            },
+        },
+    )
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["engine_profile"] == "full_offline"
+    assert meta["disable_remediation"] is True
+    assert meta["extras_loaded"]["feeds"] == 3

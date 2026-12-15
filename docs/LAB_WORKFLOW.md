@@ -102,7 +102,7 @@ python scripts/lab_compare.py `
 
 ## 4. Proxmox VE 9 Headless KVM Lab & Anti-IPI AI Triage
 
-For headless, automated `static_only` and `with_av` evaluations without an interactive Windows Sandbox desktop session, run two dedicated KVM VMs on Proxmox VE 9 (never Proxmox LXC containers for malware staging or API tokens):
+For headless, automated `static_only`, `with_av`, and `full_offline` evaluations without an interactive Windows Sandbox desktop session, run two dedicated KVM VMs on Proxmox VE 9 (never Proxmox LXC containers for malware staging or API tokens):
 
 1. **Controller KVM VM (Linux):** Holds staged corpora, builds a read-only ISO-9660 Level 3 + Joliet-long Run-ISO (`xorriso -as mkisofs -iso-level 3 -J -joliet-long -V MALAZLAB`, preserving 68–75 char `<sha256>.<ext>` filenames), and drives the analyzer VM via `scripts/run_lab_proxmox.py`.
 2. **Air-Gapped Analyzer KVM VM (Windows 11 24H2, cold snapshot `clean-baseline`, no NIC):** Runs an unprivileged Scheduled Task (`MalazLabRun`, `LogonType=S4U`, `RunLevel=Limited`) running `scripts/proxmox_guest_launch.ps1` (installed read-only at `C:\malaz_lab\launch.ps1`), which sets `TEMP`/`TMP` to `C:\sandbox_tmp`, resolves the `MALAZLAB` CD-ROM dynamically, and invokes `scripts/sandbox_inner.ps1` (`guest_mode: "proxmox"`).
@@ -226,5 +226,13 @@ restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command
 `scripts/lab_ai_dispatch.py` parses `SSH_ORIGINAL_COMMAND` with `shlex.split` (`shell=False`) and allows exactly three commands:
 
 1. `upload-bundle <40-hex-build-sha>`: Streams a ZIP/TAR archive (`<= 250 MiB`) from stdin, rejects symlinks/reparse points/traversal/PowerShell scripts/7-Zip/lab-control files across all path segments, verifies `sha256sums.txt` 1:1 including `Malaz.exe`, hardens inner files (`0o440`) and subdirectories (`0o550`) while keeping the staging root `0o750`, atomically renames to `<bundles_dir>/<build_sha>/`, and then sets `0o550` on the finalized directory.
-2. `run <frozen-corpus-id> <static_only|with_av> <40-hex-build-sha>`: Delegates via narrow `sudoers` to `lab-runner` with `--corpus-id`, `--run-id`, `--malaz-bundle-dir`, `--engine-profile`, `--build-sha`, and ephemeral `--triage-out` in `state_dir`, reads `--triage-out` via `O_NOFOLLOW` (`<= 16 MiB`, unlinked in `finally`), and returns only strictly validated free-text-free `ai_triage_dev.json` (`malaz.ai_triage_dev/1`, `dev` split only).
+2. `run <frozen-corpus-id> <static_only|with_av|full_offline> <40-hex-build-sha>`: Delegates via narrow `sudoers` to `lab-runner` with `--corpus-id`, `--run-id`, `--malaz-bundle-dir`, `--engine-profile`, `--build-sha`, and ephemeral `--triage-out` in `state_dir`, reads `--triage-out` via `O_NOFOLLOW` (`<= 16 MiB`, unlinked in `finally`), and returns only strictly validated free-text-free `ai_triage_dev.json` (`malaz.ai_triage_dev/1`, `dev` split only).
 3. `fetch <corpus-id> <file-types-csv> <limit>`: Enforces the fixed file-type allowlist (`<= 10` types), per-run cap (`<= 50`), and locked UTC daily quota (`<= 200`, conservative upfront burn with no-refund semantics; enforced authoritatively together with corpus uniqueness by `lab-fetch`), delegates via narrow `sudoers` to `lab-fetch` with `--corpus-id`, `--file-types`, `--limit`, and `--result-json` (`<= 1 MiB` cap, unlinked in `finally`), and returns only sanitized integer counts + valid `manifest_sha256` (`malaz.ai_fetch_result/1`, zero API-key or free-text exposure).
+
+### Offline-Extras Ablation Profile (`full_offline`)
+
+For measuring optional offline modules without contaminating `static_only` or `with_av` baselines:
+
+- `VM 202` (`malaz-analyzer`) stores optional extras read-only under `C:\LabExtras\{die,yara,feeds}` (outside `DIE_CANDIDATES`, `PATH`, the ISO bundle, and `%LocalAppData%\Malaz\hashes\`). `blocklist.sha256` is strictly excluded so hash-cheating is impossible.
+- During `static_only` and `with_av`, `scripts/sandbox_inner.ps1` runs a functional pre-flight isolation check (`die=false, yara_ext=false, feeds=0`) and aborts fail-closed (`custody_failed`, exit `3`) on any contamination.
+- During `full_offline`, `scripts/sandbox_inner.ps1` copies the read-only ISO bundle to `C:\sandbox_work\malaz`, overlays `C:\LabExtras\yara\{external,signature_base}`, copies `urls.sha256`, `domains.txt`, and `netze.txt` to `%LocalAppData%\Malaz\hashes\`, appends `C:\LabExtras\die` to `PATH` for the scan process only, and runs `Malaz.exe --with-av --no-remediate`. Every run rolls back to the cold `clean-baseline` snapshot afterwards.
