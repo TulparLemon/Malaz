@@ -40,7 +40,7 @@ _CAMEL_HUMPS_RE = re.compile(r"[A-Z][a-z]+")
 _RULE_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,63}$")
 
 _VALID_VERDICTS = frozenset({"RED", "YELLOW", "GREEN", "ERROR"})
-_VALID_ENGINE_PROFILES = frozenset({"static_only", "with_av"})
+_VALID_ENGINE_PROFILES = frozenset({"static_only", "with_av", "full_offline"})
 _VALID_AV_ENGINES = frozenset(
     {"disabled", "defender", "clamav", "defender+clamav", "none", "unknown"}
 )

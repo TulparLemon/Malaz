@@ -407,3 +407,42 @@ def test_t5_rule_ids_and_unchecked_ids_capped_at_64_sorted_and_pass_dispatch_val
         expected_manifest_sha=manifest_sha,
     )
     assert validated["totals_dev"]["malicious_unchecked"] == 1
+
+
+def test_lab003_export_and_dispatch_accept_full_offline_profile():
+    import lab_ai_dispatch
+
+    manifest_sha = "d" * 64
+    report = {
+        "files": [
+            {
+                "name": f"{_sample_sha('c')}.exe",
+                "label": "malicious",
+                "type": "pe",
+                "family": "Remcos",
+                "split": "dev",
+                "status": "detected",
+                "verdict": "RED",
+                "score": 85,
+                "rules": ["DIE_PACKER", "YARA_Win32_Trojan_Remcos", "AV_DETECTED"],
+                "unchecked": [],
+                "error": "",
+            }
+        ]
+    }
+    lab_meta = {
+        "schema_version": 1,
+        "engine_profile": "full_offline",
+        "av_engines": "defender+clamav",
+        "av_signatures_stale": False,
+        "manifest_sha256": manifest_sha,
+    }
+    doc = lab_ai_export.export_ai_triage(report, lab_meta)
+    assert doc["engine_profile"] == "full_offline"
+    validated = lab_ai_dispatch._validate_triage_doc(
+        doc,
+        expected_engine_profile="full_offline",
+        expected_manifest_sha=manifest_sha,
+    )
+    assert validated["engine_profile"] == "full_offline"
+    assert validated["totals_dev"]["malicious_detected_red"] == 1

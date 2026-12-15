@@ -786,3 +786,50 @@ def test_handle_run_rejects_symlink_malaz_exe_and_oversize_quota_ledger(tmp_path
         )
     assert exc_q.value.error_code == "INTERNAL_ERROR"
     assert exc_q.value.exit_code == 3
+
+
+def test_lab003_dispatch_allows_full_offline_engine_profile(tmp_path, capsys):
+    totals = _full_totals_dev(
+        malicious_total=2, malicious_detected_red=2, benign_total=1, benign_clean=1
+    )
+    runner_stub = tmp_path / "runner_full_offline.py"
+    runner_stub.write_text(
+        f"""import argparse, json
+from pathlib import Path
+ap = argparse.ArgumentParser()
+ap.add_argument('--corpus-id', required=True)
+ap.add_argument('--run-id', required=True)
+ap.add_argument('--malaz-bundle-dir', required=True)
+ap.add_argument('--engine-profile', required=True)
+ap.add_argument('--build-sha', required=True)
+ap.add_argument('--triage-out', required=True)
+args = ap.parse_args()
+assert args.engine_profile == 'full_offline', args.engine_profile
+Path(args.triage_out).write_text(json.dumps({{
+    'schema': 'malaz.ai_triage_dev/1',
+    'engine_profile': args.engine_profile,
+    'av_engines': 'defender+clamav',
+    'av_signatures_stale': False,
+    'manifest_sha256': {_VALID_MANIFEST_SHA!r},
+    'totals_dev': {totals!r},
+    'dev_misses': [],
+    'dev_yellow_malicious': [],
+    'dev_false_positives': [],
+}}), encoding='utf-8')
+""",
+        encoding="utf-8",
+    )
+    cfg_path = _make_config(tmp_path, runner_cmd=[sys.executable, str(runner_stub)])
+    bundle_dir = tmp_path / "bundles" / _BUILD_SHA
+    bundle_dir.mkdir(parents=True)
+    (bundle_dir / "Malaz.exe").write_bytes(b"MZ")
+
+    rc = lab_ai_dispatch.main(
+        ["--config", str(cfg_path), "--command", f"run seed-v1 full_offline {_BUILD_SHA}"]
+    )
+    assert rc == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["engine_profile"] == "full_offline"
+    assert doc["av_engines"] == "defender+clamav"
+    assert doc["totals_dev"]["malicious_detected_red"] == 2
+    assert list((tmp_path / "state").glob("triage_*.json")) == []

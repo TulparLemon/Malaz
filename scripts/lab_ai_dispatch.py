@@ -14,7 +14,7 @@ Implements Spec 018 section 3.6 + guarded AI fetch trigger (PR 2):
      points/traversal/lab-control files, verifies ``sha256sums.txt`` 1:1
      including ``Malaz.exe``, and stores it immutably under
      ``<bundles_dir>/<build_sha>/``.
-  2. ``run <frozen-corpus-id> <static_only|with_av> <40-hex-build-sha>``
+  2. ``run <frozen-corpus-id> <static_only|with_av|full_offline> <40-hex-build-sha>``
      Delegates to ``lab-runner`` (never exposes ``--split test``) and returns
      ONLY validated free-text-free ``ai_triage_dev.json`` on stdout.
   3. ``fetch <corpus-id> <file-types-csv> <limit>``
@@ -118,7 +118,7 @@ _BUILD_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CORPUS_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _LIMIT_RE = re.compile(r"^[1-9][0-9]{0,2}$")
-_VALID_ENGINE_PROFILES = frozenset({"static_only", "with_av"})
+_VALID_ENGINE_PROFILES = frozenset({"static_only", "with_av", "full_offline"})
 _WIN_REPARSE_ATTR = 0x0400
 
 # Lab control scripts and 7-Zip binaries remain immutable root-owned under
@@ -841,7 +841,10 @@ def handle_run(
     if not _CORPUS_ID_RE.fullmatch(corpus_id):
         raise DispatchError("INVALID_ARGS", "invalid corpus_id")
     if engine_profile not in _VALID_ENGINE_PROFILES:
-        raise DispatchError("INVALID_ARGS", "engine_profile must be static_only or with_av")
+        raise DispatchError(
+            "INVALID_ARGS",
+            "engine_profile must be static_only, with_av, or full_offline",
+        )
     if not _BUILD_SHA_RE.fullmatch(build_sha):
         raise DispatchError("INVALID_ARGS", "build_sha must be 40 lowercase hex chars")
 
@@ -1229,7 +1232,7 @@ def dispatch_command(
         if len(tokens) != 4:
             raise DispatchError(
                 "INVALID_ARGS",
-                "usage: run <frozen-corpus-id> <static_only|with_av> <40-hex-build-sha>",
+                "usage: run <frozen-corpus-id> <static_only|with_av|full_offline> <40-hex-build-sha>",
             )
         return handle_run(cfg, tokens[1], tokens[2], tokens[3])
     if subcmd == "fetch":
