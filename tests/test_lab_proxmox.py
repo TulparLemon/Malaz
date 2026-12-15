@@ -2136,6 +2136,39 @@ public class Program {{
         subprocess.run(["attrib.exe", "-H", str(hidden_yar)], capture_output=True, check=False)
         shutil.rmtree(bundle_dir / "rules" / "yara" / "external", ignore_errors=True)
 
+    # 3e. .yar file inside a hidden subdirectory of MalazDir\rules\yara\external also fails closed (-Force)
+    hidden_sub = bundle_dir / "rules" / "yara" / "external" / "hidden_sub"
+    hidden_sub.mkdir(parents=True)
+    (hidden_sub / "nested.yar").write_text("rule nested_hidden { condition: false }\n", encoding="utf-8")
+    attr_sub = subprocess.run(
+        ["attrib.exe", "+H", str(hidden_sub)], capture_output=True, text=True, check=False
+    )
+    assert attr_sub.returncode == 0, attr_sub.stderr + attr_sub.stdout
+    out_yara_hsub = tmp_path / "out_yara_hsub"
+    out_yara_hsub.mkdir()
+    try:
+        res_yhs = _run_ps(
+            SANDBOX_INNER,
+            [
+                "-InDir", str(in_dir),
+                "-MalazDir", str(bundle_dir),
+                "-OutDir", str(out_yara_hsub),
+                "-WorkDir", str(tmp_path / "work_yara_hsub"),
+                "-TmpDir", str(tmp_path / "tmp_yara_hsub"),
+                "-GuardStatePath", str(state_p),
+                "-DieCandidatesOverride", missing_die_cand,
+                "-EnforceIsolationCheck",
+            ],
+            extra_env=clean_env,
+        )
+        assert res_yhs.returncode == 3
+        done_yhs = json.loads((out_yara_hsub / "DONE.json").read_text(encoding="utf-8"))
+        assert done_yhs["status"] == "custody_failed"
+        assert done_yhs["isolation_preflight"]["yara_ext"] is True
+    finally:
+        subprocess.run(["attrib.exe", "-H", str(hidden_sub)], capture_output=True, check=False)
+        shutil.rmtree(bundle_dir / "rules" / "yara" / "external", ignore_errors=True)
+
     # 4. full_offline rejected in sandbox guest_mode
     _write_cfg("full_offline", guest_mode="sandbox", no_rem=True)
     out_sb = tmp_path / "out_sb"
@@ -2379,6 +2412,46 @@ public class Program {{
     finally:
         subprocess.run(["cmd.exe", "/c", "rmdir", str(rp_die_extras / "die" / "db")], check=False)
 
+    # 5g. full_offline fails closed with custody_failed (exit 3) on a broken junction inside LabExtras\die
+    rp_die_broken = tmp_path / "LabExtrasDieBrokenReparse"
+    shutil.copytree(extras_dir, rp_die_broken)
+    mkj_dead = subprocess.run(
+        [
+            "cmd.exe",
+            "/c",
+            "mklink",
+            "/J",
+            str(rp_die_broken / "die" / "dead_db"),
+            str(tmp_path / "nonexistent_die_target"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert mkj_dead.returncode == 0, mkj_dead.stderr + mkj_dead.stdout
+    out_rp_dead = tmp_path / "out_rp_dead"
+    out_rp_dead.mkdir()
+    try:
+        res_rp_dead = _run_ps(
+            SANDBOX_INNER,
+            [
+                "-InDir", str(in_dir),
+                "-MalazDir", str(bundle_dir),
+                "-OutDir", str(out_rp_dead),
+                "-WorkDir", str(tmp_path / "work_rp_dead"),
+                "-TmpDir", str(tmp_path / "tmp_rp_dead"),
+                "-GuardStatePath", str(state_p),
+                "-LabExtrasDir", str(rp_die_broken),
+            ],
+            extra_env={**clean_env, "LOCALAPPDATA": str(tmp_path / "rp_dead_lad")},
+        )
+        assert res_rp_dead.returncode == 3
+        done_rp_dead = json.loads((out_rp_dead / "DONE.json").read_text(encoding="utf-8"))
+        assert done_rp_dead["status"] == "custody_failed"
+        assert "reparse point" in str(done_rp_dead.get("error") or "").lower()
+    finally:
+        subprocess.run(["cmd.exe", "/c", "rmdir", str(rp_die_broken / "die" / "dead_db")], check=False)
+
     # 6. full_offline fails closed if forbidden blocklist.sha256 is placed in LabExtras\feeds
     (extras_dir / "feeds" / "blocklist.sha256").write_text("b" * 64 + "\n", encoding="utf-8")
     out_bad_hash = tmp_path / "out_bad_hash"
@@ -2533,6 +2606,7 @@ def test_lab003_controller_validates_isolation_and_extras_strictly_fail_closed(t
             {"isolation_preflight": {"die": False, "yara_ext": False, "feeds": 1}},
             {"isolation_preflight": {"die": "false", "yara_ext": False, "feeds": 0}},
             {"isolation_preflight": {"die": False, "yara_ext": False, "feeds": False}},
+            {"isolation_preflight": {**clean_iso, "extra": True}},
             {"isolation_preflight": clean_iso, "extras_loaded": None},
             {"isolation_preflight": clean_iso, "extras_loaded": clean_extras},
         ):
@@ -2546,6 +2620,7 @@ def test_lab003_controller_validates_isolation_and_extras_strictly_fail_closed(t
         {"extras_loaded": {"die": False, "yara_external": True, "yara_signature_base": True, "feeds": 3}},
         {"extras_loaded": {"die": True, "yara_external": True, "yara_signature_base": True, "feeds": 2}},
         {"extras_loaded": {"die": "true", "yara_external": True, "yara_signature_base": True, "feeds": 3}},
+        {"extras_loaded": {**clean_extras, "blocklist": True}},
         {"isolation_preflight": None, "extras_loaded": clean_extras},
         {"isolation_preflight": clean_iso, "extras_loaded": clean_extras},
     ):

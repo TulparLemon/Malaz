@@ -56,6 +56,8 @@ $samplesExtracted = 0
 $hashMismatches = 0
 $errorDetail = ''
 $autoShutdown = $false
+$prevPathEnv = [string]$env:PATH
+$pathModified = $false
 $isolationPreflight = $null
 $extrasLoaded = $null
 
@@ -690,7 +692,14 @@ try {
             $errorDetail = "LabExtras missing die\diec.exe"
             throw $errorDetail
         }
-        $allDieEntries = @(Get-ChildItem -LiteralPath $extrasDieDir -Force -Recurse -ErrorAction Stop)
+        try {
+            $allDieEntries = @(Get-ChildItem -LiteralPath $extrasDieDir -Force -Recurse -ErrorAction Stop)
+        } catch {
+            $status = 'custody_failed'
+            $exitCode = 3
+            $errorDetail = "LabExtras DIE enumeration failed: $($_.Exception.Message)"
+            throw $errorDetail
+        }
         foreach ($de in $allDieEntries) {
             if (($de.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
                 $status = 'custody_failed'
@@ -706,7 +715,14 @@ try {
                 $errorDetail = "LabExtras missing YARA directory: $reqYara"
                 throw $errorDetail
             }
-            $allYaraEntries = @(Get-ChildItem -LiteralPath $reqYara -Force -Recurse -ErrorAction Stop)
+            try {
+                $allYaraEntries = @(Get-ChildItem -LiteralPath $reqYara -Force -Recurse -ErrorAction Stop)
+            } catch {
+                $status = 'custody_failed'
+                $exitCode = 3
+                $errorDetail = "LabExtras YARA enumeration failed ($reqYara): $($_.Exception.Message)"
+                throw $errorDetail
+            }
             foreach ($ye in $allYaraEntries) {
                 if (($ye.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
                     $status = 'custody_failed'
@@ -873,6 +889,7 @@ try {
     } finally {
         if ($pathModified) {
             $env:PATH = $prevPathEnv
+            $pathModified = $false
         }
     }
     if ($evalRc -ne 0) {
@@ -957,6 +974,10 @@ try {
     }
     Write-LabLog "ABORT ($status): $errorDetail"
 } finally {
+    if ($pathModified) {
+        $env:PATH = $prevPathEnv
+        $pathModified = $false
+    }
     if (-not $logActive) {
         Flush-LabLog
     }

@@ -960,8 +960,12 @@ def _is_sig_stale(
     return stale
 
 
+_ISOLATION_PREFLIGHT_KEYS = frozenset({"die", "yara_ext", "feeds"})
+_EXTRAS_LOADED_KEYS = frozenset({"die", "yara_external", "yara_signature_base", "feeds"})
+
+
 def _strict_isolation_preflight(raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or set(raw.keys()) != _ISOLATION_PREFLIGHT_KEYS:
         return None
     die = raw.get("die")
     yara_ext = raw.get("yara_ext")
@@ -978,7 +982,7 @@ def _strict_isolation_preflight(raw: Any) -> dict[str, Any] | None:
 
 
 def _strict_extras_loaded(raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, dict):
+    if not isinstance(raw, dict) or set(raw.keys()) != _EXTRAS_LOADED_KEYS:
         return None
     die = raw.get("die")
     yara_ext = raw.get("yara_external")
