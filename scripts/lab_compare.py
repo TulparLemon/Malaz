@@ -966,7 +966,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help=(
             "Evaluate pure-clean run(s) with multi-run aggregation, "
-            "Clopper-Pearson 95% CI, and FP gate"
+            "Clopper-Pearson 95%% CI, and FP gate"
         ),
     )
     ap.add_argument("--max-red-fp", type=int, default=0)

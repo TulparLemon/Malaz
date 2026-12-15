@@ -1092,3 +1092,13 @@ def test_fp_only_fail_closed_mixed_av_mismatch_empty_name_and_baseline_order(tmp
     assert lab_compare.main(["--fp-only", "--current", str(r_none_rules), "--json", str(none_json)]) == 0
     none_doc = json.loads(none_json.read_text(encoding="utf-8"))
     assert none_doc["current"]["flagged_samples"][0]["rules"] == []
+
+
+def test_cli_help_renders_cleanly(capsys: pytest.CaptureFixture[str]) -> None:
+    """lab_compare --help must not crash on argparse percent-formatting."""
+    with pytest.raises(SystemExit) as excinfo:
+        lab_compare.main(["--help"])
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert "--fp-only" in out
+    assert "95% CI" in out
