@@ -2167,6 +2167,144 @@ public class Program {{
     # Original read-only bundle_dir must remain untouched!
     assert not (bundle_dir / "rules" / "yara" / "external").exists()
 
+    # 5b. full_offline prepends LabExtras\die to PATH (takes precedence over existing PATH)
+    assert probe_parts[8].lower().startswith(str(extras_dir / "die").lower())
+
+    # 5c. Isolation pre-flight catches unexpanded %VAR% in PATH, PATHEXT (diec.cmd),
+    # and ignores malformed PATH segments without crashing.
+    _write_cfg("static_only", no_rem=False)
+    env_die_dir = tmp_path / "env_var_die"
+    env_die_dir.mkdir()
+    (env_die_dir / "diec.exe").write_bytes(b"MZ")
+    out_env_die = tmp_path / "out_env_die"
+    out_env_die.mkdir()
+    res_env_die = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir),
+            "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_env_die),
+            "-WorkDir", str(tmp_path / "work_env_die"),
+            "-TmpDir", str(tmp_path / "tmp_env_die"),
+            "-GuardStatePath", str(state_p),
+            "-DieCandidatesOverride", missing_die_cand,
+            "-EnforceIsolationCheck",
+        ],
+        extra_env={
+            **clean_env,
+            "MALAZ_TEST_DIE_DIR": str(env_die_dir),
+            "PATH": f"%MALAZ_TEST_DIE_DIR%;{clean_env['PATH']}",
+        },
+    )
+    assert res_env_die.returncode == 3
+    done_env_die = json.loads((out_env_die / "DONE.json").read_text(encoding="utf-8"))
+    assert done_env_die["status"] == "custody_failed"
+    assert done_env_die["isolation_preflight"]["die"] is True
+
+    cmd_die_dir = tmp_path / "cmd_die"
+    cmd_die_dir.mkdir()
+    (cmd_die_dir / "diec.cmd").write_text("@echo off\n", encoding="utf-8")
+    out_cmd_die = tmp_path / "out_cmd_die"
+    out_cmd_die.mkdir()
+    res_cmd_die = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir),
+            "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_cmd_die),
+            "-WorkDir", str(tmp_path / "work_cmd_die"),
+            "-TmpDir", str(tmp_path / "tmp_cmd_die"),
+            "-GuardStatePath", str(state_p),
+            "-DieCandidatesOverride", missing_die_cand,
+            "-EnforceIsolationCheck",
+        ],
+        extra_env={**clean_env, "PATH": f"{cmd_die_dir};{clean_env['PATH']}"},
+    )
+    assert res_cmd_die.returncode == 3
+    done_cmd_die = json.loads((out_cmd_die / "DONE.json").read_text(encoding="utf-8"))
+    assert done_cmd_die["status"] == "custody_failed"
+    assert done_cmd_die["isolation_preflight"]["die"] is True
+
+    out_bad_path = tmp_path / "out_bad_path"
+    out_bad_path.mkdir()
+    res_bad_path = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir),
+            "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_bad_path),
+            "-WorkDir", str(tmp_path / "work_bad_path"),
+            "-TmpDir", str(tmp_path / "tmp_bad_path"),
+            "-GuardStatePath", str(state_p),
+            "-DieCandidatesOverride", missing_die_cand,
+            "-EnforceIsolationCheck",
+        ],
+        extra_env={**clean_env, "PATH": f"C:\\bad|segment;{clean_env['PATH']}"},
+    )
+    assert res_bad_path.returncode == 0, res_bad_path.stderr + res_bad_path.stdout
+    done_bad_path = json.loads((out_bad_path / "DONE.json").read_text(encoding="utf-8"))
+    assert done_bad_path["isolation_preflight"] == {"die": False, "yara_ext": False, "feeds": 0}
+
+    # 5d. full_offline fails closed if ANY of the 3 required feeds is missing
+    _write_cfg("full_offline", guest_mode="proxmox", no_rem=True)
+    partial_extras = tmp_path / "LabExtrasPartial"
+    shutil.copytree(extras_dir, partial_extras)
+    (partial_extras / "feeds" / "netze.txt").unlink()
+    out_partial = tmp_path / "out_partial"
+    out_partial.mkdir()
+    res_partial = _run_ps(
+        SANDBOX_INNER,
+        [
+            "-InDir", str(in_dir),
+            "-MalazDir", str(bundle_dir),
+            "-OutDir", str(out_partial),
+            "-WorkDir", str(tmp_path / "work_partial"),
+            "-TmpDir", str(tmp_path / "tmp_partial"),
+            "-GuardStatePath", str(state_p),
+            "-LabExtrasDir", str(partial_extras),
+        ],
+        extra_env={**clean_env, "LOCALAPPDATA": str(tmp_path / "partial_lad")},
+    )
+    assert res_partial.returncode == 3
+    done_partial = json.loads((out_partial / "DONE.json").read_text(encoding="utf-8"))
+    assert done_partial["status"] == "custody_failed"
+    assert "netze.txt" in str(done_partial.get("error") or "")
+
+    # 5e. full_offline fails closed if a LabExtras subdirectory is a NTFS junction (reparse point)
+    rp_extras = tmp_path / "LabExtrasReparse"
+    shutil.copytree(extras_dir, rp_extras)
+    real_feeds_target = tmp_path / "real_feeds_elsewhere"
+    shutil.move(str(rp_extras / "feeds"), str(real_feeds_target))
+    mkj = subprocess.run(
+        ["cmd.exe", "/c", "mklink", "/J", str(rp_extras / "feeds"), str(real_feeds_target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert mkj.returncode == 0, mkj.stderr + mkj.stdout
+    out_rp = tmp_path / "out_rp"
+    out_rp.mkdir()
+    try:
+        res_rp = _run_ps(
+            SANDBOX_INNER,
+            [
+                "-InDir", str(in_dir),
+                "-MalazDir", str(bundle_dir),
+                "-OutDir", str(out_rp),
+                "-WorkDir", str(tmp_path / "work_rp"),
+                "-TmpDir", str(tmp_path / "tmp_rp"),
+                "-GuardStatePath", str(state_p),
+                "-LabExtrasDir", str(rp_extras),
+            ],
+            extra_env={**clean_env, "LOCALAPPDATA": str(tmp_path / "rp_lad")},
+        )
+        assert res_rp.returncode == 3
+        done_rp = json.loads((out_rp / "DONE.json").read_text(encoding="utf-8"))
+        assert done_rp["status"] == "custody_failed"
+        assert "reparse point" in str(done_rp.get("error") or "").lower()
+    finally:
+        subprocess.run(["cmd.exe", "/c", "rmdir", str(rp_extras / "feeds")], check=False)
+
     # 6. full_offline fails closed if forbidden blocklist.sha256 is placed in LabExtras\feeds
     (extras_dir / "feeds" / "blocklist.sha256").write_text("b" * 64 + "\n", encoding="utf-8")
     out_bad_hash = tmp_path / "out_bad_hash"
@@ -2243,3 +2381,184 @@ def test_lab003_run_lab_proxmox_full_offline_profile_metadata_and_staleness(tmp_
     assert meta["engine_profile"] == "full_offline"
     assert meta["disable_remediation"] is True
     assert meta["extras_loaded"]["feeds"] == 3
+
+
+def test_lab003_controller_validates_isolation_and_extras_strictly_fail_closed(tmp_path: Path):
+    """LAB-003: controller rejects dirty/malformed isolation_preflight, incomplete extras_loaded,
+    cross-profile mismatches, and never coerces string 'false' to True."""
+    manifest_sha = "a" * 64
+    run_id = "b" * 32
+    guard_bytes = json.dumps({"ok": True}).encode("utf-8")
+    csv_bytes = (
+        run_lab_proxmox.EXPECTED_CSV_HEADER
+        + "\nbad,a.exe,exe,ROT,80,PE_UNSIGNED,,a.exe\n"
+    ).encode("utf-8")
+
+    def _run_fetch(profile: str, extra_done: dict[str, object]) -> tuple[int, dict[str, object]]:
+        done_obj: dict[str, object] = {
+            "schema_version": 1,
+            "status": "ok",
+            "engine_profile": profile,
+            "guest_mode": "proxmox",
+            "run_id": run_id,
+            "manifest_sha256": manifest_sha,
+            "output_sha256": {
+                "guard.json": hashlib.sha256(guard_bytes).hexdigest(),
+                "results.csv": hashlib.sha256(csv_bytes).hexdigest(),
+            },
+            **extra_done,
+        }
+        done_bytes = json.dumps(done_obj).encode("utf-8")
+
+        class _FakeClient:
+            def agent_exec_wait(self, _vmid: int, _cmd: list[str], **_kw: object) -> dict[str, object]:
+                return {"exited": 1, "exitcode": 0}
+
+            def agent_file_read_bytes(self, _vmid: int, guest_path: str) -> bytes:
+                if guest_path.endswith("DONE.json"):
+                    return done_bytes
+                if guest_path.endswith("guard.json"):
+                    return guard_bytes
+                if guest_path.endswith("results.csv"):
+                    return csv_bytes
+                raise AssertionError(guest_path)
+
+        rc, parsed_done, _files = run_lab_proxmox._fetch_and_validate_outputs(
+            _FakeClient(),  # type: ignore[arg-type]
+            202,
+            guest_out_dir=r"C:\lab_out",
+            expected_manifest_sha=manifest_sha,
+            expected_engine_profile=profile,
+            expected_run_id=run_id,
+            fetch_eval_json=False,
+        )
+        return rc, parsed_done
+
+    # Clean static_only & full_offline succeed
+    rc_s, _ = _run_fetch(
+        "static_only",
+        {"isolation_preflight": {"die": False, "yara_ext": False, "feeds": 0}},
+    )
+    assert rc_s == 0
+    rc_f, _ = _run_fetch(
+        "full_offline",
+        {
+            "extras_loaded": {
+                "die": True,
+                "yara_external": True,
+                "yara_signature_base": True,
+                "feeds": 3,
+            }
+        },
+    )
+    assert rc_f == 0
+
+    # Contaminated or malformed isolation_preflight on static_only -> fail-closed IntegrityError
+    for bad_iso in (
+        {"die": True, "yara_ext": False, "feeds": 0},
+        {"die": False, "yara_ext": True, "feeds": 0},
+        {"die": False, "yara_ext": False, "feeds": 1},
+        {"die": "false", "yara_ext": False, "feeds": 0},
+        {"die": False, "yara_ext": False, "feeds": False},
+    ):
+        with pytest.raises(run_lab_proxmox.IntegrityError):
+            _run_fetch("static_only", {"isolation_preflight": bad_iso})
+
+    # Unexpected extras_loaded on static_only -> fail-closed
+    with pytest.raises(run_lab_proxmox.IntegrityError):
+        _run_fetch(
+            "static_only",
+            {"extras_loaded": {"die": True, "yara_external": True, "yara_signature_base": True, "feeds": 3}},
+        )
+
+    # Missing, incomplete, or malformed extras_loaded on full_offline -> fail-closed
+    for bad_ext in (
+        {},
+        {"extras_loaded": {"die": False, "yara_external": True, "yara_signature_base": True, "feeds": 3}},
+        {"extras_loaded": {"die": True, "yara_external": True, "yara_signature_base": True, "feeds": 2}},
+        {"extras_loaded": {"die": "true", "yara_external": True, "yara_signature_base": True, "feeds": 3}},
+        {
+            "isolation_preflight": {"die": False, "yara_ext": False, "feeds": 0},
+            "extras_loaded": {"die": True, "yara_external": True, "yara_signature_base": True, "feeds": 3},
+        },
+    ):
+        with pytest.raises(run_lab_proxmox.IntegrityError):
+            _run_fetch("full_offline", bad_ext)
+
+    # _write_lab_meta never coerces string "false" to True (drops malformed dicts)
+    out_dir = tmp_path / "strict_meta"
+    out_dir.mkdir()
+    mp = run_lab_proxmox._write_lab_meta(
+        out_dir,
+        engine_profile="static_only",
+        av_engines="disabled",
+        manifest_sha256=manifest_sha,
+        ingest_summary={"rejected_total": 0, "rejected": {}},
+        sandbox_status="ok",
+        build_sha="f" * 40,
+        malaz_exe_sha256="c" * 64,
+        done_obj={
+            "isolation_preflight": {"die": "false", "yara_ext": False, "feeds": 0},
+            "extras_loaded": {"die": "false", "yara_external": True, "yara_signature_base": True, "feeds": 3},
+        },
+    )
+    meta = json.loads(mp.read_text(encoding="utf-8"))
+    assert "isolation_preflight" not in meta
+    assert "extras_loaded" not in meta
+
+
+def test_lab003_agent_exec_wait_retries_transient_qga_timeout_only(monkeypatch: pytest.MonkeyPatch):
+    """LAB-003: agent_exec_wait retries up to 3 transient HTTP 500 'got timeout' errors,
+    and fails immediately on non-timeout HTTP 500 or >3 consecutive timeouts."""
+    monkeypatch.setattr(run_lab_proxmox, "UPID_POLL_INTERVAL", 0.0)
+
+    client = object.__new__(run_lab_proxmox.ProxmoxClient)
+    client.node = "tulpar2"
+
+    # Case 1: 2 transient timeouts then success
+    calls = {"n": 0}
+
+    def _req_recover(method: str, path: str, **_kw: object) -> dict[str, object]:
+        if method == "POST":
+            return {"pid": 42}
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise run_lab_proxmox.ProxmoxApiError(
+                "HTTP 500: guest-exec-status failed - got timeout", status_code=500
+            )
+        return {"exited": 1, "exitcode": 0}
+
+    monkeypatch.setattr(client, "request_json", _req_recover)
+    res = client.agent_exec_wait(202, ["schtasks.exe"], timeout=10.0)
+    assert res == {"exited": 1, "exitcode": 0}
+    assert calls["n"] == 3
+
+    # Case 2: non-timeout HTTP 500 fails immediately without retry
+    calls_err = {"n": 0}
+
+    def _req_hard500(method: str, path: str, **_kw: object) -> dict[str, object]:
+        if method == "POST":
+            return {"pid": 43}
+        calls_err["n"] += 1
+        raise run_lab_proxmox.ProxmoxApiError("HTTP 500: agent not running", status_code=500)
+
+    monkeypatch.setattr(client, "request_json", _req_hard500)
+    with pytest.raises(run_lab_proxmox.ProxmoxApiError):
+        client.agent_exec_wait(202, ["schtasks.exe"], timeout=10.0)
+    assert calls_err["n"] == 1
+
+    # Case 3: >3 consecutive timeouts fail closed
+    calls_to = {"n": 0}
+
+    def _req_always_timeout(method: str, path: str, **_kw: object) -> dict[str, object]:
+        if method == "POST":
+            return {"pid": 44}
+        calls_to["n"] += 1
+        raise run_lab_proxmox.ProxmoxApiError(
+            "HTTP 500: guest-exec-status failed - got timeout", status_code=500
+        )
+
+    monkeypatch.setattr(client, "request_json", _req_always_timeout)
+    with pytest.raises(run_lab_proxmox.ProxmoxApiError):
+        client.agent_exec_wait(202, ["schtasks.exe"], timeout=10.0)
+    assert calls_to["n"] == 4

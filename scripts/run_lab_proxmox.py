@@ -865,8 +865,24 @@ class ProxmoxClient:
             f"/api2/json/nodes/{self.node}/qemu/{vmid}/agent/exec-status?pid={pid}"
         )
         deadline = time.monotonic() + timeout
+        transient_timeouts = 0
         while True:
-            st = self.request_json("GET", status_path)
+            try:
+                st = self.request_json("GET", status_path)
+                transient_timeouts = 0
+            except ProxmoxApiError as exc:
+                # PVE QGA guest-exec-status has an internal 5s QMP timeout that can
+                # transiently return HTTP 500 ("got timeout") right after VM boot I/O.
+                if (
+                    exc.status_code == 500
+                    and "timeout" in str(exc).lower()
+                    and transient_timeouts < 3
+                    and time.monotonic() < deadline
+                ):
+                    transient_timeouts += 1
+                    time.sleep(UPID_POLL_INTERVAL)
+                    continue
+                raise
             if isinstance(st, dict) and st.get("exited"):
                 return st
             if time.monotonic() >= deadline:
@@ -944,6 +960,47 @@ def _is_sig_stale(
     return stale
 
 
+def _strict_isolation_preflight(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    die = raw.get("die")
+    yara_ext = raw.get("yara_ext")
+    feeds = raw.get("feeds")
+    if (
+        not isinstance(die, bool)
+        or not isinstance(yara_ext, bool)
+        or not isinstance(feeds, int)
+        or isinstance(feeds, bool)
+        or feeds < 0
+    ):
+        return None
+    return {"die": die, "yara_ext": yara_ext, "feeds": feeds}
+
+
+def _strict_extras_loaded(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    die = raw.get("die")
+    yara_ext = raw.get("yara_external")
+    yara_sig = raw.get("yara_signature_base")
+    feeds = raw.get("feeds")
+    if (
+        not isinstance(die, bool)
+        or not isinstance(yara_ext, bool)
+        or not isinstance(yara_sig, bool)
+        or not isinstance(feeds, int)
+        or isinstance(feeds, bool)
+        or feeds < 0
+    ):
+        return None
+    return {
+        "die": die,
+        "yara_external": yara_ext,
+        "yara_signature_base": yara_sig,
+        "feeds": feeds,
+    }
+
+
 def _write_lab_meta(
     output_dir: Path,
     *,
@@ -986,23 +1043,12 @@ def _write_lab_meta(
             today_utc=today,
         ),
     }
-    raw_iso = done_obj.get("isolation_preflight")
-    if isinstance(raw_iso, dict):
-        iso_feeds = raw_iso.get("feeds", 0)
-        meta["isolation_preflight"] = {
-            "die": bool(raw_iso.get("die", False)),
-            "yara_ext": bool(raw_iso.get("yara_ext", False)),
-            "feeds": iso_feeds if isinstance(iso_feeds, int) and not isinstance(iso_feeds, bool) else -1,
-        }
-    raw_extras = done_obj.get("extras_loaded")
-    if isinstance(raw_extras, dict):
-        ext_feeds = raw_extras.get("feeds", 0)
-        meta["extras_loaded"] = {
-            "die": bool(raw_extras.get("die", False)),
-            "yara_external": bool(raw_extras.get("yara_external", False)),
-            "yara_signature_base": bool(raw_extras.get("yara_signature_base", False)),
-            "feeds": ext_feeds if isinstance(ext_feeds, int) and not isinstance(ext_feeds, bool) else -1,
-        }
+    parsed_iso = _strict_isolation_preflight(done_obj.get("isolation_preflight"))
+    if parsed_iso is not None:
+        meta["isolation_preflight"] = parsed_iso
+    parsed_extras = _strict_extras_loaded(done_obj.get("extras_loaded"))
+    if parsed_extras is not None:
+        meta["extras_loaded"] = parsed_extras
     meta_path = output_dir / "lab_meta.json"
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
     return meta_path
@@ -1131,6 +1177,40 @@ def _fetch_and_validate_outputs(
         return 3, done_obj, files
     if status != "ok":
         raise IntegrityError(f"unexpected DONE.json status: {status!r}")
+
+    # Enforce profile-specific isolation / offline-extras integrity fail-closed.
+    if expected_engine_profile == "full_offline":
+        if done_obj.get("isolation_preflight") is not None:
+            raise IntegrityError(
+                "unexpected isolation_preflight in full_offline DONE.json"
+            )
+        parsed_extras = _strict_extras_loaded(done_obj.get("extras_loaded"))
+        if (
+            parsed_extras is None
+            or not parsed_extras["die"]
+            or not parsed_extras["yara_external"]
+            or not parsed_extras["yara_signature_base"]
+            or parsed_extras["feeds"] != 3
+        ):
+            raise IntegrityError(
+                "DONE.json extras_loaded missing, incomplete, or malformed for full_offline"
+            )
+    else:
+        if done_obj.get("extras_loaded") is not None:
+            raise IntegrityError(
+                f"unexpected extras_loaded in {expected_engine_profile} DONE.json"
+            )
+        if "isolation_preflight" in done_obj and done_obj["isolation_preflight"] is not None:
+            parsed_iso = _strict_isolation_preflight(done_obj["isolation_preflight"])
+            if (
+                parsed_iso is None
+                or parsed_iso["die"]
+                or parsed_iso["yara_ext"]
+                or parsed_iso["feeds"] != 0
+            ):
+                raise IntegrityError(
+                    "DONE.json isolation_preflight contaminated or malformed (fail-closed)"
+                )
 
     # Stage 3 (status == "ok"): fetch & verify results.csv (+ optional eval.json).
     expected_csv_sha = str(out_hashes.get("results.csv") or "").lower()

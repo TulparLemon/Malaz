@@ -71,6 +71,17 @@ function Append-Utf8NoBom {
     [System.IO.File]::AppendAllText($Path, $Line + "`n", $enc)
 }
 
+function Test-IsReparsePoint {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    } catch {
+        return $false
+    }
+}
+
 function Test-OfflineExtrasIsolation {
     param(
         [string]$MalazBundleDir,
@@ -79,20 +90,46 @@ function Test-OfflineExtrasIsolation {
     )
     $dieHits = New-Object System.Collections.ArrayList
     foreach ($cand in $DieCandidates) {
-        if (-not [string]::IsNullOrWhiteSpace($cand) -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
-            [void]$dieHits.Add($cand)
+        if ([string]::IsNullOrWhiteSpace($cand)) { continue }
+        try {
+            $expandedCand = [System.Environment]::ExpandEnvironmentVariables($cand.Trim().Trim('"'))
+            if (-not [string]::IsNullOrWhiteSpace($expandedCand) -and (Test-Path -LiteralPath $expandedCand -PathType Leaf)) {
+                [void]$dieHits.Add($expandedCand)
+            }
+        } catch { continue }
+    }
+    # Match src/malaz/core/toolpath.py:which_absolute() + shutil.which("diec"):
+    # expand %VAR% entries, require rooted paths, probe diec + PATHEXT variants,
+    # and skip malformed PATH segments instead of crashing pre-flight.
+    $dieNamesSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    [void]$dieNamesSet.Add('diec')
+    [void]$dieNamesSet.Add('diec.exe')
+    $pathExtRaw = [string]$env:PATHEXT
+    if ([string]::IsNullOrWhiteSpace($pathExtRaw)) {
+        $pathExtRaw = '.COM;.EXE;.BAT;.CMD'
+    }
+    foreach ($ext in ($pathExtRaw -split ';')) {
+        $e = $ext.Trim()
+        if ($e.StartsWith('.') -and $e.Length -gt 1) {
+            [void]$dieNamesSet.Add("diec$e")
         }
     }
     $pathEnv = [string]$env:PATH
     foreach ($dir in ($pathEnv -split ';')) {
         $trimmed = $dir.Trim().Trim('"')
         if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
-        foreach ($binName in @('diec.exe', 'diec')) {
-            $probe = Join-Path $trimmed $binName
-            if (Test-Path -LiteralPath $probe -PathType Leaf) {
-                [void]$dieHits.Add($probe)
+        try {
+            $expandedDir = [System.Environment]::ExpandEnvironmentVariables($trimmed)
+            if ([string]::IsNullOrWhiteSpace($expandedDir) -or -not [System.IO.Path]::IsPathRooted($expandedDir)) {
+                continue
             }
-        }
+            foreach ($binName in $dieNamesSet) {
+                $probe = Join-Path $expandedDir $binName
+                if (Test-Path -LiteralPath $probe -PathType Leaf) {
+                    [void]$dieHits.Add($probe)
+                }
+            }
+        } catch { continue }
     }
 
     $yaraExtHits = New-Object System.Collections.ArrayList
@@ -631,18 +668,22 @@ try {
             $errorDetail = "LabExtras directory missing: $LabExtrasDir"
             throw $errorDetail
         }
-        $extrasRootItem = Get-Item -LiteralPath $LabExtrasDir -Force
-        if (($extrasRootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            $status = 'custody_failed'
-            $exitCode = 3
-            $errorDetail = "LabExtras directory is a reparse point"
-            throw $errorDetail
-        }
         $extrasDieDir = Join-Path $LabExtrasDir 'die'
         $extrasDieExe = Join-Path $extrasDieDir 'diec.exe'
-        $extrasYaraExt = Join-Path $LabExtrasDir 'yara\external'
-        $extrasYaraSig = Join-Path $LabExtrasDir 'yara\signature_base'
+        $extrasYaraDir = Join-Path $LabExtrasDir 'yara'
+        $extrasYaraExt = Join-Path $extrasYaraDir 'external'
+        $extrasYaraSig = Join-Path $extrasYaraDir 'signature_base'
         $extrasFeedsDir = Join-Path $LabExtrasDir 'feeds'
+        $requiredFeeds = @('urls.sha256', 'domains.txt', 'netze.txt')
+
+        foreach ($rpCheck in @($LabExtrasDir, $extrasDieDir, $extrasDieExe, $extrasYaraDir, $extrasYaraExt, $extrasYaraSig, $extrasFeedsDir)) {
+            if ((Test-Path -LiteralPath $rpCheck) -and (Test-IsReparsePoint -Path $rpCheck)) {
+                $status = 'custody_failed'
+                $exitCode = 3
+                $errorDetail = "LabExtras path is a reparse point: $rpCheck"
+                throw $errorDetail
+            }
+        }
         if (-not (Test-Path -LiteralPath $extrasDieExe -PathType Leaf)) {
             $status = 'custody_failed'
             $exitCode = 3
@@ -656,8 +697,18 @@ try {
                 $errorDetail = "LabExtras missing YARA directory: $reqYara"
                 throw $errorDetail
             }
-            $yFiles = @(Get-ChildItem -LiteralPath $reqYara -File -Recurse -ErrorAction SilentlyContinue |
-                Where-Object { $_.Extension.ToLowerInvariant() -in @('.yarc', '.yar', '.yara') })
+            $allYaraEntries = @(Get-ChildItem -LiteralPath $reqYara -Force -Recurse -ErrorAction Stop)
+            foreach ($ye in $allYaraEntries) {
+                if (($ye.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $status = 'custody_failed'
+                    $exitCode = 3
+                    $errorDetail = "LabExtras YARA entry is a reparse point: $($ye.FullName)"
+                    throw $errorDetail
+                }
+            }
+            $yFiles = @($allYaraEntries | Where-Object {
+                -not $_.PSIsContainer -and ($_.Extension.ToLowerInvariant() -in @('.yarc', '.yar', '.yara'))
+            })
             if ($yFiles.Count -eq 0) {
                 $status = 'custody_failed'
                 $exitCode = 3
@@ -677,24 +728,20 @@ try {
             $errorDetail = 'forbidden blocklist.sha256 found in LabExtras feeds (hashlist must stay excluded)'
             throw $errorDetail
         }
-
-        # Stage writable copy of Malaz bundle from read-only ISO into WorkDir\malaz
-        $workMalazDir = Join-Path $WorkDir 'malaz'
-        if (Test-Path -LiteralPath $workMalazDir) {
-            Remove-Item -LiteralPath $workMalazDir -Recurse -Force
-        }
-        Copy-Item -LiteralPath $MalazDir -Destination $workMalazDir -Recurse -Force
-
-        $workYaraRoot = Join-Path $workMalazDir 'rules\yara'
-        New-Item -ItemType Directory -Path $workYaraRoot -Force | Out-Null
-        foreach ($pair in @(
-            @{ Src = $extrasYaraExt; Dst = (Join-Path $workYaraRoot 'external') },
-            @{ Src = $extrasYaraSig; Dst = (Join-Path $workYaraRoot 'signature_base') }
-        )) {
-            if (Test-Path -LiteralPath $pair.Dst) {
-                Remove-Item -LiteralPath $pair.Dst -Recurse -Force
+        foreach ($feedName in $requiredFeeds) {
+            $srcFeed = Join-Path $extrasFeedsDir $feedName
+            if (-not (Test-Path -LiteralPath $srcFeed -PathType Leaf)) {
+                $status = 'custody_failed'
+                $exitCode = 3
+                $errorDetail = "LabExtras missing required feed file: $feedName"
+                throw $errorDetail
             }
-            Copy-Item -LiteralPath $pair.Src -Destination $pair.Dst -Recurse -Force
+            if (Test-IsReparsePoint -Path $srcFeed) {
+                $status = 'custody_failed'
+                $exitCode = 3
+                $errorDetail = "LabExtras feed file is a reparse point: $feedName"
+                throw $errorDetail
+            }
         }
 
         if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
@@ -703,24 +750,49 @@ try {
             $errorDetail = 'LOCALAPPDATA is unset; cannot stage offline feeds'
             throw $errorDetail
         }
-        $localHashesDir = Join-Path $env:LOCALAPPDATA 'Malaz\hashes'
-        New-Item -ItemType Directory -Path $localHashesDir -Force | Out-Null
-        $forbiddenUserHash = Join-Path $localHashesDir 'blocklist.sha256'
-        if (Test-Path -LiteralPath $forbiddenUserHash) {
-            Remove-Item -LiteralPath $forbiddenUserHash -Force
-        }
+
+        # Stage writable copy of Malaz bundle from read-only ISO into WorkDir\malaz
+        $workMalazDir = Join-Path $WorkDir 'malaz'
         $copiedFeeds = 0
-        foreach ($feedName in @('urls.sha256', 'domains.txt', 'netze.txt')) {
-            $srcFeed = Join-Path $extrasFeedsDir $feedName
-            if (Test-Path -LiteralPath $srcFeed -PathType Leaf) {
+        try {
+            if (Test-Path -LiteralPath $workMalazDir) {
+                Remove-Item -LiteralPath $workMalazDir -Recurse -Force
+            }
+            Copy-Item -LiteralPath $MalazDir -Destination $workMalazDir -Recurse -Force
+            # Clear ReadOnly attributes copied from read-only ISO so overlays & cleanup cannot fail.
+            Get-ChildItem -LiteralPath $workMalazDir -Force -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                if (($_.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                    $_.Attributes = ($_.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly))
+                }
+            }
+
+            $workYaraRoot = Join-Path $workMalazDir 'rules\yara'
+            New-Item -ItemType Directory -Path $workYaraRoot -Force | Out-Null
+            foreach ($pair in @(
+                @{ Src = $extrasYaraExt; Dst = (Join-Path $workYaraRoot 'external') },
+                @{ Src = $extrasYaraSig; Dst = (Join-Path $workYaraRoot 'signature_base') }
+            )) {
+                if (Test-Path -LiteralPath $pair.Dst) {
+                    Remove-Item -LiteralPath $pair.Dst -Recurse -Force
+                }
+                Copy-Item -LiteralPath $pair.Src -Destination $pair.Dst -Recurse -Force
+            }
+
+            $localHashesDir = Join-Path $env:LOCALAPPDATA 'Malaz\hashes'
+            New-Item -ItemType Directory -Path $localHashesDir -Force | Out-Null
+            $forbiddenUserHash = Join-Path $localHashesDir 'blocklist.sha256'
+            if (Test-Path -LiteralPath $forbiddenUserHash) {
+                Remove-Item -LiteralPath $forbiddenUserHash -Force
+            }
+            foreach ($feedName in $requiredFeeds) {
+                $srcFeed = Join-Path $extrasFeedsDir $feedName
                 Copy-Item -LiteralPath $srcFeed -Destination (Join-Path $localHashesDir $feedName) -Force
                 $copiedFeeds++
             }
-        }
-        if ($copiedFeeds -eq 0) {
+        } catch {
             $status = 'custody_failed'
             $exitCode = 3
-            $errorDetail = 'LabExtras feeds directory contains none of urls.sha256, domains.txt, netze.txt'
+            $errorDetail = "full_offline staging failed: $($_.Exception.Message)"
             throw $errorDetail
         }
 
@@ -731,7 +803,7 @@ try {
             $errorDetail = "Staged Malaz.exe missing in $workMalazDir"
             throw $errorDetail
         }
-        $env:PATH = if ([string]::IsNullOrEmpty($prevPathEnv)) { $extrasDieDir } else { "$prevPathEnv;$extrasDieDir" }
+        $env:PATH = if ([string]::IsNullOrEmpty($prevPathEnv)) { $extrasDieDir } else { "$extrasDieDir;$prevPathEnv" }
         $pathModified = $true
         $extrasLoaded = [ordered]@{
             die                 = $true
