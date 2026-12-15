@@ -319,10 +319,22 @@ def render_public_summary(comp: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _parse_entry_rules(entry: dict[str, Any]) -> list[str]:
+    """Validate entry['rules'] fail-closed (None -> []; non-list -> CompareInputError)."""
+    rules_raw = entry.get("rules")
+    if rules_raw is None:
+        return []
+    if not isinstance(rules_raw, list):
+        raise CompareInputError(
+            f"Ungueltiges 'rules'-Feld (Liste erwartet) fuer Sample {entry.get('name')!r}: "
+            f"{type(rules_raw).__name__}"
+        )
+    return [str(r) for r in rules_raw]
+
+
 def _entry_unchecked_rules(entry: dict[str, Any]) -> list[str]:
     """Return deduplicated unchecked/incomplete rule IDs recorded on a report entry."""
-    rules_raw = entry.get("rules")
-    rules_list = [str(r) for r in rules_raw] if isinstance(rules_raw, list) else []
+    rules_list = _parse_entry_rules(entry)
     return list(dict.fromkeys(r for r in rules_list if is_unchecked_rule(r)))
 
 
@@ -465,7 +477,8 @@ def _aggregate_fp_runs(
         bucket["total"] += 1
         st = str(entry.get("status") or "")
         vd = str(entry.get("verdict") or "")
-        matched_unch = _entry_unchecked_rules(entry)
+        entry_rules = _parse_entry_rules(entry)
+        matched_unch = list(dict.fromkeys(r for r in entry_rules if is_unchecked_rule(r)))
         is_unch = _is_entry_unchecked(entry, matched_unch)
 
         if st == "clean":
@@ -488,7 +501,7 @@ def _aggregate_fp_runs(
                     "type": ftype,
                     "verdict": vd,
                     "score": entry.get("score"),
-                    "rules": list(entry.get("rules") or []),
+                    "rules": entry_rules,
                 }
             )
         elif st == "unchecked":
@@ -626,15 +639,10 @@ def evaluate_fp_only(
         reasons.append(f"benign_fp_yellow={curr['benign_fp_yellow']} (> {max_yellow_fp})")
         codes.append("FP_YELLOW_EXCEEDED")
 
-    enforce_unchecked = (
-        base is not None or curr["engine_profile"] == "static_only" or fail_on_unchecked
-    )
-    if enforce_unchecked and (
-        delta_unchecked > 0
-        or (
-            (curr["engine_profile"] == "static_only" or fail_on_unchecked)
-            and curr["unchecked"] > 0
-        )
+    enforce_zero_unchecked = curr["engine_profile"] == "static_only" or fail_on_unchecked
+    enforce_unchecked_delta = base is not None
+    if (enforce_unchecked_delta and delta_unchecked > 0) or (
+        enforce_zero_unchecked and curr["unchecked"] > 0
     ):
         reasons.append(
             f"unchecked={curr['unchecked']}, delta_unchecked={delta_unchecked:+d} (> 0)"
@@ -662,7 +670,8 @@ def evaluate_fp_only(
         "thresholds": {
             "max_red_fp": max_red_fp,
             "max_yellow_fp": max_yellow_fp,
-            "enforce_zero_unchecked": enforce_unchecked,
+            "enforce_zero_unchecked": enforce_zero_unchecked,
+            "enforce_unchecked_delta": enforce_unchecked_delta,
         },
         "current": curr,
         "baseline": base,

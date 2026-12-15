@@ -454,10 +454,22 @@ def _build_clean_pdf(idx: int, *, with_form: bool = False, with_link: bool = Fal
     return bytes(buf)
 
 
+_ZIP_FIXED_DATE_TIME: tuple[int, int, int, int, int, int] = (2026, 1, 1, 0, 0, 0)
+
+
+def _zip_writestr(zf: zipfile.ZipFile, name: str, data: str | bytes) -> None:
+    """Write a deterministic ZIP entry with fixed timestamp and DEFLATE compression."""
+    zinfo = zipfile.ZipInfo(filename=name, date_time=_ZIP_FIXED_DATE_TIME)
+    zinfo.compress_type = zipfile.ZIP_DEFLATED
+    zinfo.external_attr = 0o600 << 16
+    zf.writestr(zinfo, data, compress_type=zipfile.ZIP_DEFLATED)
+
+
 def _build_clean_docx(idx: int) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(
+        _zip_writestr(
+            zf,
             "[Content_Types].xml",
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -468,7 +480,8 @@ def _build_clean_docx(idx: int) -> bytes:
             'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
             "</Types>",
         )
-        zf.writestr(
+        _zip_writestr(
+            zf,
             "_rels/.rels",
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -477,7 +490,8 @@ def _build_clean_docx(idx: int) -> bytes:
             'Target="word/document.xml"/>'
             "</Relationships>",
         )
-        zf.writestr(
+        _zip_writestr(
+            zf,
             "word/document.xml",
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
@@ -490,7 +504,8 @@ def _build_clean_docx(idx: int) -> bytes:
 def _build_clean_xlsx(idx: int) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(
+        _zip_writestr(
+            zf,
             "[Content_Types].xml",
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
@@ -503,7 +518,8 @@ def _build_clean_xlsx(idx: int) -> bytes:
             'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
             "</Types>",
         )
-        zf.writestr(
+        _zip_writestr(
+            zf,
             "_rels/.rels",
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -512,7 +528,8 @@ def _build_clean_xlsx(idx: int) -> bytes:
             'Target="xl/workbook.xml"/>'
             "</Relationships>",
         )
-        zf.writestr(
+        _zip_writestr(
+            zf,
             "xl/_rels/workbook.xml.rels",
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
@@ -521,14 +538,16 @@ def _build_clean_xlsx(idx: int) -> bytes:
             'Target="worksheets/sheet1.xml"/>'
             "</Relationships>",
         )
-        zf.writestr(
+        _zip_writestr(
+            zf,
             "xl/workbook.xml",
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
             'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
             '<sheets><sheet name="Budget" sheetId="1" r:id="rId1"/></sheets></workbook>',
         )
-        zf.writestr(
+        _zip_writestr(
+            zf,
             "xl/worksheets/sheet1.xml",
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
@@ -552,15 +571,15 @@ def _build_clean_rtf(idx: int) -> bytes:
 def _build_clean_js(idx: int) -> bytes:
     """Realistic minified JS utility bundle (benign decodeURIComponent, array/math/CRC helpers)."""
     return (
-        f"!function(e,t){{'use strict';"
+        "!function(e,t){'use strict';"
         f"const n=['alpha','beta','gamma','delta','v{idx}'];"
-        f"function r(o){{return decodeURIComponent(String(o||'').replace(/\\+/g,' '))}}"
-        f"function c(s){{let h=0x811c9dc5;"
-        "for(let i=0;i<s.length;i++){{h^=s.charCodeAt(i);"
-        "h=Math.imul(h,16777619)}}return h>>>0}}"
+        "function r(o){return decodeURIComponent(String(o||'').replace(/\\+/g,' '))}"
+        "function c(s){let h=0x811c9dc5;"
+        "for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);"
+        "h=Math.imul(h,16777619)}return h>>>0}"
         f"const u=n.map((x,i)=>x+':'+(i+{idx})).join(',');"
         f"e.cleanLib{idx}={{parseQuery:r,fnv1a:c,version:u,sum:(a)=>a.reduce((x,y)=>x+y,0)}};"
-        f"}}(typeof globalThis!=='undefined'?globalThis:{{}},{{}});\n"
+        "}(typeof globalThis!=='undefined'?globalThis:{},{});\n"
     ).encode()
 
 
@@ -618,8 +637,8 @@ def _build_clean_svg(idx: int) -> bytes:
 def _build_clean_zip(idx: int) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(f"docs/readme_{idx:04d}.txt", f"Clean archive documentation #{idx}\n")
-        zf.writestr(f"docs/summary_{idx:04d}.pdf", _build_clean_pdf(idx + 5000))
+        _zip_writestr(zf, f"docs/readme_{idx:04d}.txt", f"Clean archive documentation #{idx}\n")
+        _zip_writestr(zf, f"docs/summary_{idx:04d}.pdf", _build_clean_pdf(idx + 5000))
     return buf.getvalue()
 
 
@@ -722,8 +741,12 @@ def _build_clean_lnk(idx: int) -> bytes:
     # Flags: HasRelativePath (0x08) | HasWorkingDir (0x10) | IsUnicode (0x80)
     flags = 0x08 | 0x10 | 0x80
     clsid = bytes.fromhex("0114020000000000c000000000000046")
+    # MS-SHLLINK 2.1 ShellLinkHeader (exact 76 bytes = 0x4C, 14 fields):
+    # HeaderSize(I), LinkCLSID(16s), LinkFlags(I), FileAttributes(I),
+    # CreationTime(Q), AccessTime(Q), WriteTime(Q), FileSize(I),
+    # IconIndex(I), ShowCommand(I), HotKey(H), Reserved1(H), Reserved2(I), Reserved3(I)
     header = struct.pack(
-        "<I16sIIQQQIIIIHH",
+        "<I16sIIQQQIIIHHII",
         0x4C,
         clsid,
         flags,
@@ -734,6 +757,7 @@ def _build_clean_lnk(idx: int) -> bytes:
         128,
         0,
         1,  # SW_SHOWNORMAL
+        0,
         0,
         0,
         0,
@@ -755,12 +779,13 @@ def _build_clean_lnk(idx: int) -> bytes:
 def _build_clean_jar(idx: int) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(
+        _zip_writestr(
+            zf,
             "META-INF/MANIFEST.MF",
             f"Manifest-Version: 1.0\r\nImplementation-Title: clean-lib-{idx}\r\n"
             f"Implementation-Version: 1.0.{idx}\r\n",
         )
-        zf.writestr(f"org/example/info_{idx}.properties", f"module=clean-{idx}\nstatus=ok\n")
+        _zip_writestr(zf, f"org/example/info_{idx}.properties", f"module=clean-{idx}\nstatus=ok\n")
     return buf.getvalue()
 
 

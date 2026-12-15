@@ -777,13 +777,20 @@ def test_fp_only_unchecked_and_fail_closed_guards(tmp_path: Path):
     assert "UNCHECKED_INCREASE" in doc_su["gate_codes"]
     assert doc_su["current"]["unchecked_by_rule"] == {"AV_SKIPPED": 1}
 
+    assert doc_su["thresholds"]["enforce_zero_unchecked"] is True
+    assert doc_su["thresholds"]["enforce_unchecked_delta"] is False
+
     # with_av standalone with AV_SKIPPED -> PASS (reported), unless --fail-on-unchecked or baseline delta > 0
     r_av_1 = _write_run(
         tmp_path / "av1", [clean_row, unch_row], manifest_sha256=sha1, engine_profile="with_av"
     )
-    assert (
-        lab_compare.main(["--fp-only", "--current", str(r_av_1), "--json", str(tmp_path / "av1.json")]) == 0
-    )
+    av1_json = tmp_path / "av1.json"
+    assert lab_compare.main(["--fp-only", "--current", str(r_av_1), "--json", str(av1_json)]) == 0
+    doc_av1 = json.loads(av1_json.read_text(encoding="utf-8"))
+    assert doc_av1["thresholds"]["enforce_zero_unchecked"] is False
+    assert doc_av1["thresholds"]["enforce_unchecked_delta"] is False
+
+    av1_strict_json = tmp_path / "av1_strict.json"
     assert (
         lab_compare.main(
             [
@@ -792,19 +799,24 @@ def test_fp_only_unchecked_and_fail_closed_guards(tmp_path: Path):
                 str(r_av_1),
                 "--fail-on-unchecked",
                 "--json",
-                str(tmp_path / "av1_strict.json"),
+                str(av1_strict_json),
             ]
         )
         == 1
     )
+    doc_av1_strict = json.loads(av1_strict_json.read_text(encoding="utf-8"))
+    assert doc_av1_strict["thresholds"]["enforce_zero_unchecked"] is True
+    assert doc_av1_strict["thresholds"]["enforce_unchecked_delta"] is False
 
-    # Baseline comparison in with_av: unchecked grows 0 -> 1 -> FAIL (Exit 1)
+    # Baseline comparison in with_av: unchecked grows 0 -> 1 -> FAIL (Exit 1),
+    # and thresholds accurately distinguish enforce_unchecked_delta=True vs enforce_zero_unchecked=False
     r_av_base = _write_run(
         tmp_path / "av_base",
         [clean_row, _row("skip.exe", "benign", "clean", "GREEN", split="test", ftype="pe", family="benign")],
         manifest_sha256=sha1,
         engine_profile="with_av",
     )
+    av_cmp_json = tmp_path / "av_cmp.json"
     assert (
         lab_compare.main(
             [
@@ -814,11 +826,14 @@ def test_fp_only_unchecked_and_fail_closed_guards(tmp_path: Path):
                 "--current",
                 str(r_av_1),
                 "--json",
-                str(tmp_path / "av_cmp.json"),
+                str(av_cmp_json),
             ]
         )
         == 1
     )
+    doc_av_cmp = json.loads(av_cmp_json.read_text(encoding="utf-8"))
+    assert doc_av_cmp["thresholds"]["enforce_zero_unchecked"] is False
+    assert doc_av_cmp["thresholds"]["enforce_unchecked_delta"] is True
 
     # Fail-closed Exit 2: duplicate manifest_sha256 across sub-runs (prevents CI inflation)
     r_dup = _write_run(tmp_path / "dup", [clean_row], manifest_sha256=sha1, engine_profile="static_only")
@@ -990,16 +1005,44 @@ def test_fp_only_fail_closed_mixed_av_mismatch_empty_name_and_baseline_order(tmp
         engine_profile="with_av",
         av_engines="defender+clamav",
     )
-    assert (
-        lab_compare.main(["--fp-only", "--baseline", str(r_u_base), "--current", str(r_u_curr)])
-        == 0
-    )
+    u_delta_json = tmp_path / "u_delta.json"
     assert (
         lab_compare.main(
-            ["--fp-only", "--baseline", str(r_u_base), "--current", str(r_u_curr), "--fail-on-unchecked"]
+            [
+                "--fp-only",
+                "--baseline",
+                str(r_u_base),
+                "--current",
+                str(r_u_curr),
+                "--json",
+                str(u_delta_json),
+            ]
+        )
+        == 0
+    )
+    u_delta_doc = json.loads(u_delta_json.read_text(encoding="utf-8"))
+    assert u_delta_doc["thresholds"]["enforce_zero_unchecked"] is False
+    assert u_delta_doc["thresholds"]["enforce_unchecked_delta"] is True
+
+    u_strict_json = tmp_path / "u_strict.json"
+    assert (
+        lab_compare.main(
+            [
+                "--fp-only",
+                "--baseline",
+                str(r_u_base),
+                "--current",
+                str(r_u_curr),
+                "--fail-on-unchecked",
+                "--json",
+                str(u_strict_json),
+            ]
         )
         == 1
     )
+    u_strict_doc = json.loads(u_strict_json.read_text(encoding="utf-8"))
+    assert u_strict_doc["thresholds"]["enforce_zero_unchecked"] is True
+    assert u_strict_doc["thresholds"]["enforce_unchecked_delta"] is True
 
     # 9. Defense-in-depth: render_fp_only_public_summary rejects dryrun=True
     r_dry = _write_run(
@@ -1008,3 +1051,44 @@ def test_fp_only_fail_closed_mixed_av_mismatch_empty_name_and_baseline_order(tmp
     dry_doc = lab_compare.evaluate_fp_only([r_dry], allow_dryrun=True)
     with pytest.raises(lab_compare.CompareInputError):
         lab_compare.render_fp_only_public_summary(dry_doc)
+
+    # 10. Malformed non-list 'rules' on flagged entries -> fail-closed Exit 2 (no TypeError / str split);
+    #     rules=None is normalized cleanly to []
+    flagged_str_rules = {
+        **_row("f_str.exe", "benign", "flagged", "YELLOW", split="test", ftype="pe", family="benign"),
+        "rules": "PE_UNSIGNED",
+    }
+    r_str_rules = _write_run(
+        tmp_path / "str_rules", [b1, flagged_str_rules], manifest_sha256=sha1, engine_profile="static_only"
+    )
+    assert lab_compare.main(["--fp-only", "--current", str(r_str_rules)]) == 2
+
+    flagged_int_rules = {
+        **_row("f_int.exe", "benign", "flagged", "YELLOW", split="test", ftype="pe", family="benign"),
+        "rules": 42,
+    }
+    r_int_rules = _write_run(
+        tmp_path / "int_rules", [b1, flagged_int_rules], manifest_sha256=sha1, engine_profile="static_only"
+    )
+    assert lab_compare.main(["--fp-only", "--current", str(r_int_rules)]) == 2
+
+    flagged_dict_rules = {
+        **_row("f_dict.exe", "benign", "flagged", "YELLOW", split="test", ftype="pe", family="benign"),
+        "rules": {"PE_UNSIGNED": True},
+    }
+    r_dict_rules = _write_run(
+        tmp_path / "dict_rules", [b1, flagged_dict_rules], manifest_sha256=sha1, engine_profile="static_only"
+    )
+    assert lab_compare.main(["--fp-only", "--current", str(r_dict_rules)]) == 2
+
+    flagged_none_rules = {
+        **_row("f_none.exe", "benign", "flagged", "YELLOW", split="test", ftype="pe", family="benign"),
+        "rules": None,
+    }
+    r_none_rules = _write_run(
+        tmp_path / "none_rules", [b1, flagged_none_rules], manifest_sha256=sha1, engine_profile="static_only"
+    )
+    none_json = tmp_path / "none_rules.json"
+    assert lab_compare.main(["--fp-only", "--current", str(r_none_rules), "--json", str(none_json)]) == 0
+    none_doc = json.loads(none_json.read_text(encoding="utf-8"))
+    assert none_doc["current"]["flagged_samples"][0]["rules"] == []

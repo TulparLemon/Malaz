@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import struct
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -18,7 +21,12 @@ for _p in (ROOT / "src", ROOT / "scripts"):
 
 import build_clean_corpus as bcc  # noqa: E402
 
+from malaz.analysis.clamav import ClamAVScanner  # noqa: E402
+from malaz.analysis.windows_av import WindowsDefenderScanner  # noqa: E402
+from malaz.core.dispatcher import Dispatcher  # noqa: E402
+from malaz.core.lnk import parse_lnk  # noqa: E402
 from malaz.lab.opsec import find_opsec_leaks  # noqa: E402
+from malaz.models import RiskLevel  # noqa: E402
 
 
 @pytest.fixture
@@ -243,7 +251,33 @@ def test_build_clean_corpora_enforces_byte_budget(tmp_path: Path) -> None:
     assert doc["clean_vb100_v1"]["summary"]["total_files"] <= 4
 
 
-def test_deterministic_clean_generators_produce_valid_formats() -> None:
+def _assert_balanced_js_delimiters(js_text: str) -> None:
+    """Verify balanced {}, (), [] outside single-quoted JS string literals."""
+    stack: list[str] = []
+    pairs = {"}": "{", ")": "(", "]": "["}
+    in_sq = False
+    escaped = False
+    for ch in js_text:
+        if in_sq:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == "'":
+                in_sq = False
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch in "{([":
+            stack.append(ch)
+        elif ch in "})]":
+            assert stack and stack[-1] == pairs[ch], f"Unbalanced delimiter {ch!r} in JS"
+            stack.pop()
+    assert not in_sq, "Unterminated single-quoted string literal in JS"
+    assert not stack, f"Unclosed delimiters in JS: {stack}"
+
+
+def test_deterministic_clean_generators_produce_valid_formats(tmp_path: Path) -> None:
     pdf_raw = bcc._build_clean_pdf(1, with_form=True)
     assert pdf_raw.startswith(b"%PDF-1.7")
     assert b"/AcroForm" in pdf_raw
@@ -265,19 +299,79 @@ def test_deterministic_clean_generators_produce_valid_formats() -> None:
     assert iso_raw[16 * 2048 : 16 * 2048 + 6] == b"\x01CD001"
     assert b"README.TXT;1" in iso_raw
 
+    # MS-SHLLINK: exact 0x4C header, StringData at offset 0x4C, parsed cleanly & GREEN in Malaz
     lnk_raw = bcc._build_clean_lnk(6)
     assert lnk_raw[:4] == b"\x4c\x00\x00\x00"
-    assert len(lnk_raw) > 76
+    assert len(lnk_raw) > 0x4C
+    expected_rel = ".\\manual_0006.txt"
+    expected_wd = "C:\\Docs"
+    assert struct.unpack_from("<H", lnk_raw, 0x4C)[0] == len(expected_rel)
+    lnk_info = parse_lnk(lnk_raw)
+    assert lnk_info.valid is True
+    assert lnk_info.relative_path == expected_rel
+    assert lnk_info.working_dir == expected_wd
+    assert not lnk_info.has_arguments
+
+    disp = Dispatcher(
+        av_scanner=WindowsDefenderScanner(enabled=False),
+        clam_scanner=ClamAVScanner(enabled=False),
+    )
+    lnk_file = tmp_path / "clean_0006.lnk"
+    lnk_file.write_bytes(lnk_raw)
+    lnk_res = disp.scan_path(lnk_file)
+    assert lnk_res.detected_type == "lnk"
+    assert lnk_res.risk_level == RiskLevel.GREEN
 
     jar_raw = bcc._build_clean_jar(7)
     with zipfile.ZipFile(bcc.io.BytesIO(jar_raw)) as zf:
         assert "META-INF/MANIFEST.MF" in zf.namelist()
 
-    assert b"decodeURIComponent" in bcc._build_clean_js(8)
+    # Clean JS: valid balanced braces/parens/brackets, zero stray "{{"/"}}", GREEN in Malaz
+    js_raw = bcc._build_clean_js(8)
+    js_text = js_raw.decode("utf-8")
+    assert "decodeURIComponent" in js_text
+    assert "{{" not in js_text and "}}" not in js_text
+    _assert_balanced_js_delimiters(js_text)
+    js_file = tmp_path / "clean_0008.js"
+    js_file.write_bytes(js_raw)
+    js_res = disp.scan_path(js_file)
+    assert js_res.detected_type == "js"
+    assert js_res.risk_level == RiskLevel.GREEN
+
     assert b"decodeURIComponent" in bcc._build_clean_html(9)
     assert b"<svg" in bcc._build_clean_svg(10)
     assert b"<script" not in bcc._build_clean_svg(10).lower()
     assert json.loads(json.dumps({"ok": True}))["ok"] is True
+
+
+def test_zip_generators_are_deterministic_across_wall_clock_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All ZIP-based builders must emit byte- and SHA-256-identical output across wall-clock shifts."""
+    builders = (
+        ("docx", lambda: bcc._build_clean_docx(2)),
+        ("xlsx", lambda: bcc._build_clean_xlsx(3)),
+        ("zip", lambda: bcc._build_clean_zip(4)),
+        ("jar", lambda: bcc._build_clean_jar(7)),
+    )
+    t0 = 1_770_000_000.0
+
+    monkeypatch.setattr(time, "time", lambda: t0)
+    snap_t0 = {name: fn() for name, fn in builders}
+
+    monkeypatch.setattr(time, "time", lambda: t0 + 3600.0)
+    snap_t1 = {name: fn() for name, fn in builders}
+
+    for name, raw0 in snap_t0.items():
+        raw1 = snap_t1[name]
+        assert raw0 == raw1, f"{name} builder output drifted across wall-clock shift"
+        assert hashlib.sha256(raw0).hexdigest() == hashlib.sha256(raw1).hexdigest()
+        with zipfile.ZipFile(bcc.io.BytesIO(raw0)) as zf:
+            infos = zf.infolist()
+            assert infos
+            for zi in infos:
+                assert zi.date_time == (2026, 1, 1, 0, 0, 0)
+                assert zi.compress_type == zipfile.ZIP_DEFLATED
 
 
 def test_vendor_group_prevents_libs_git_and_numbered_series_leakage() -> None:
