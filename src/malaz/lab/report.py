@@ -307,7 +307,7 @@ def _betacf(a: float, b: float, x: float) -> float:
         d = fpmin
     d = 1.0 / d
     h = d
-    for m in range(1, 250):
+    for m in range(1, 1000):
         m2 = 2 * m
         aa = m * (b - m) * x / ((qam + m2) * (a + m2))
         d = 1.0 + aa * d
@@ -374,13 +374,23 @@ def clopper_pearson_interval(
     Pure stdlib implementation (no SciPy dependency). Returns ``(None, None)``
     when ``total <= 0``.
     """
+    if (
+        isinstance(successes, bool)
+        or isinstance(total, bool)
+        or not isinstance(successes, int)
+        or not isinstance(total, int)
+    ):
+        raise ValueError("successes and total must be integers")
     if total <= 0:
         return None, None
-    if isinstance(successes, bool) or isinstance(total, bool):
-        raise ValueError("successes and total must be integers")
     if successes < 0 or successes > total:
         raise ValueError(f"successes={successes} out of range 0..{total}")
-    if not math.isfinite(alpha) or not (0.0 < alpha < 1.0):
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(alpha)
+        or not (0.0 < alpha < 1.0)
+    ):
         raise ValueError(f"alpha must be finite in (0, 1), got {alpha!r}")
 
     half = alpha / 2.0

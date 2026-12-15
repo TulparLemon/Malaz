@@ -195,6 +195,42 @@ def _has_forbidden_segment(parts: tuple[str, ...], *, check_private: bool = True
     return False
 
 
+_GIT_LFS_PREFIX = b"version https://git-lfs.github.com/spec/"
+
+_EXPECTED_MAGIC: dict[str, tuple[bytes, ...]] = {
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".pdf": (b"%PDF-",),
+    ".exe": (b"MZ",),
+    ".dll": (b"MZ",),
+    ".pyd": (b"MZ",),
+    ".sfx": (b"MZ",),
+    ".zip": (b"PK\x03\x04", b"PK\x05\x06"),
+    ".docx": (b"PK\x03\x04", b"PK\x05\x06"),
+    ".xlsx": (b"PK\x03\x04", b"PK\x05\x06"),
+    ".pptx": (b"PK\x03\x04", b"PK\x05\x06"),
+    ".jar": (b"PK\x03\x04", b"PK\x05\x06"),
+    ".gz": (b"\x1f\x8b",),
+    ".rtf": (b"{\\rtf",),
+}
+
+
+def _has_valid_clean_header(path: Path, ext: str) -> bool:
+    """Reject Git-LFS pointer stubs and broken format-mismatched files."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(64)
+    except OSError:
+        return False
+    if not head or head.startswith(_GIT_LFS_PREFIX):
+        return False
+    expected = _EXPECTED_MAGIC.get(ext.lower())
+    if expected is not None:
+        return any(head.startswith(magic) for magic in expected)
+    return True
+
+
 def _derive_vendor_group(base_tag: str, rel_parts: tuple[str, ...], stem: str) -> str:
     """Derive a stable vendor/project group so sibling files never split across cal/vb100."""
     stem_low = _vendor_slug(stem)
@@ -203,18 +239,22 @@ def _derive_vendor_group(base_tag: str, rel_parts: tuple[str, ...], stem: str) -
         prefix = re.sub(r"[^a-z0-9]", "", stem_low)[:3] or "sys"
         return f"{base_tag}:{prefix}"
     if base_tag == "py_venv":
-        # Group by top-level site-packages distribution name
+        # Group by top-level distribution name, folding companion *.libs / *.dist-info dirs
         lowered = [p.lower() for p in rel_parts]
+        raw_top = ""
         if "site-packages" in lowered:
             idx = lowered.index("site-packages")
             if idx + 1 < len(rel_parts):
-                pkg = _vendor_slug(rel_parts[idx + 1].split(".")[0])
-                return f"oss_pkg:{pkg}"
-        return f"oss_pkg:{_vendor_slug(rel_parts[0]) if rel_parts else 'venv'}"
+                raw_top = rel_parts[idx + 1]
+        elif rel_parts:
+            raw_top = rel_parts[0]
+        if raw_top:
+            pkg = _vendor_slug(raw_top.split(".")[0])
+            return f"oss_pkg:{pkg}"
+        return "oss_pkg:venv"
     if base_tag == "git_mingw":
-        top = _vendor_slug(rel_parts[0]) if rel_parts else "root"
-        sub = _vendor_slug(rel_parts[1]) if len(rel_parts) > 1 else stem_low[:3]
-        return f"git:{top}_{sub}"
+        # Keep Git-for-Windows / MSYS2 binaries in one group to prevent usr/bin vs mingw64/bin leakage
+        return "app_git_mingw"
     if base_tag == "ms_edge":
         prefix = re.sub(r"[^a-z0-9]", "", stem_low)[:4] or "edge"
         return f"ms_edge:{prefix}"
@@ -222,7 +262,9 @@ def _derive_vendor_group(base_tag: str, rel_parts: tuple[str, ...], stem: str) -
         mod = _vendor_slug(rel_parts[0]) if rel_parts else "ps"
         return f"ps_mod:{mod}"
     if base_tag.startswith("fp_"):
-        prefix = re.sub(r"[^a-z0-9]", "", stem_low)[:6] or "doc"
+        # Strip trailing digits so numbered sibling series (foto00/foto01, irs882/irs941) stay grouped
+        raw_prefix = re.sub(r"[^a-z0-9]", "", stem_low)[:6]
+        prefix = re.sub(r"\d+$", "", raw_prefix) or raw_prefix or "doc"
         return f"{base_tag}:{prefix}"
     if base_tag.startswith("frozen_"):
         parts = stem_low.split("_")
@@ -278,6 +320,10 @@ def _scan_root_candidates(
                 continue
             if fpath.suffix.lower() not in allowed_exts:
                 continue
+            if not allow_test_dirs and any(
+                tok in fpath.name.lower() for tok in ("eicar", "malware", "exploit", "payload")
+            ):
+                continue
             found_paths.append(((), fpath))
 
     # Pre-filter by size tier before applying max_scan so 2-10 MiB PEs are never crowded out
@@ -292,6 +338,8 @@ def _scan_root_candidates(
             if not (min_bytes <= st.st_size <= max_bytes):
                 continue
         except OSError:
+            continue
+        if not _has_valid_clean_header(fpath, fpath.suffix):
             continue
         sized_paths.append((rel_parts, fpath))
 
@@ -1512,8 +1560,18 @@ def build_clean_corpora(
             raise BuildCorpusError("Elternpfad von --out-dir ist ein Symlink/Reparse-Point.")
     if _is_inside_repo(out_abs):
         raise BuildCorpusError("--out-dir darf niemals innerhalb des Git-Repositories liegen.")
+    for opt_name, val in (
+        ("--cal-max-mb", cal_max_mb),
+        ("--vb100-max-mb", vb100_max_mb),
+        ("--min-cal-files", min_cal_files),
+        ("--min-vb100-files", min_vb100_files),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise BuildCorpusError(f"{opt_name} muss ein Integer sein.")
     if cal_max_mb <= 0 or vb100_max_mb <= 0 or vb100_max_mb > 900:
         raise BuildCorpusError("--vb100-max-mb muss in 1..900 liegen (<= 900 MiB Ingest-Budget).")
+    if min_cal_files < 0 or min_vb100_files < 0:
+        raise BuildCorpusError("--min-cal-files und --min-vb100-files muessen >= 0 sein.")
 
     # Ensure clean target directories
     cal_dir = out_abs / "clean-cal-v1"
@@ -1568,6 +1626,16 @@ def build_clean_corpora(
             f"clean-vb100-v1 hat nur {len(vb_sel)} Dateien (< min_vb100_files={min_vb100_files})."
         )
 
+    pre_opsec_view = {
+        "seed": seed,
+        "vendor_groups": sorted({c.vendor_group for c in (*cal_sel, *vb_sel)}),
+        "source_tags": sorted({c.source_tag for c in (*cal_sel, *vb_sel)}),
+    }
+    pre_leaks = find_opsec_leaks(json.dumps(pre_opsec_view, ensure_ascii=False))
+    if pre_leaks:
+        raise BuildCorpusError(
+            f"OpSec-Pruefung fuer build_manifest.json fehlgeschlagen: {pre_leaks}"
+        )
 
     out_abs.mkdir(parents=True, exist_ok=True)
     cal_records = _write_candidate_set(cal_dir, cal_sel)

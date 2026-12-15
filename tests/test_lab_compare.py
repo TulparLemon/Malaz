@@ -645,6 +645,22 @@ def test_clopper_pearson_interval_exact_reference_values():
         clopper_pearson_interval(11, 10)
     with pytest.raises(ValueError):
         clopper_pearson_interval(0, 10, alpha=0.0)
+    with pytest.raises(ValueError):
+        clopper_pearson_interval(0, False)
+    with pytest.raises(ValueError):
+        clopper_pearson_interval(True, 10)
+    with pytest.raises(ValueError):
+        clopper_pearson_interval(0.5, 10)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        clopper_pearson_interval(0, 10, alpha=True)
+
+    # Boundary n=1 and large-n (1M) convergence
+    assert clopper_pearson_interval(0, 1) == (0.0, pytest.approx(0.975, abs=1e-9))
+    assert clopper_pearson_interval(1, 1) == (pytest.approx(0.025, abs=1e-9), 1.0)
+    lo_big, hi_big = clopper_pearson_interval(500_000, 1_000_000)
+    assert lo_big is not None and hi_big is not None
+    assert abs(lo_big - 0.49901952) < 1e-5
+    assert abs(hi_big - 0.50098048) < 1e-5
 
 
 def test_fp_only_multi_run_aggregation_and_gate(tmp_path: Path):
@@ -823,3 +839,172 @@ def test_fp_only_unchecked_and_fail_closed_guards(tmp_path: Path):
         engine_profile="static_only",
     )
     assert lab_compare.main(["--fp-only", "--current", str(r_mal_only)]) == 2
+
+
+def test_fp_only_counts_flagged_plus_unchecked_and_fails_static_only(tmp_path: Path):
+    """Completeness invariant: status=='flagged' with unchecked==True (e.g. AV_SKIPPED or
+    GEN_DEOBF_LIMIT) must ALWAYS be counted in unchecked/unchecked_by_rule and fail static_only."""
+    sha1 = "e" * 64
+    clean_row = _row("ok.pdf", "benign", "clean", "GREEN", split="dev", ftype="pdf", family="benign")
+    flagged_unch_static = {
+        **_row("big.exe", "benign", "flagged", "YELLOW", split="dev", ftype="pe", family="benign"),
+        "rules": ["PE_UNSIGNED", "CORE_READ_TRUNCATED"],
+        "unchecked": True,
+    }
+    # Even with only 1 YELLOW (<= max_yellow_fp=1), static_only MUST fail UNCHECKED_INCREASE!
+    r_stat = _write_run(
+        tmp_path / "stat_flag_unch",
+        [clean_row, flagged_unch_static],
+        manifest_sha256=sha1,
+        engine_profile="static_only",
+    )
+    out_stat = tmp_path / "stat_flag_unch.json"
+    assert lab_compare.main(["--fp-only", "--current", str(r_stat), "--json", str(out_stat)]) == 1
+    doc_stat = json.loads(out_stat.read_text(encoding="utf-8"))
+    assert doc_stat["current"]["benign_fp_yellow"] == 1
+    assert doc_stat["current"]["unchecked"] == 1
+    assert doc_stat["current"]["unchecked_by_rule"] == {"CORE_READ_TRUNCATED": 1}
+    assert doc_stat["current"]["by_type"]["pe"]["fp_yellow"] == 1
+    assert doc_stat["current"]["by_type"]["pe"]["unchecked"] == 1
+    assert "UNCHECKED_INCREASE" in doc_stat["gate_codes"]
+
+    # with_av: both status=='unchecked' AND status=='flagged'+unchecked==True are counted
+    flagged_av_skip = {
+        **_row("warn.zip", "benign", "flagged", "YELLOW", split="dev", ftype="zip", family="benign"),
+        "rules": ["ARCH_MEMBER_ERROR", "AV_SKIPPED", "CLAMAV_CLEAN"],
+        "unchecked": True,
+    }
+    only_av_skip = {
+        **_row("ok2.exe", "benign", "unchecked", "GREEN", split="dev", ftype="pe", family="benign"),
+        "rules": ["AV_SKIPPED", "CLAMAV_CLEAN"],
+        "unchecked": True,
+    }
+    r_av = _write_run(
+        tmp_path / "av_flag_unch",
+        [clean_row, flagged_av_skip, only_av_skip],
+        manifest_sha256=sha1,
+        engine_profile="with_av",
+        av_engines="defender+clamav",
+    )
+    out_av = tmp_path / "av_flag_unch.json"
+    assert lab_compare.main(["--fp-only", "--current", str(r_av), "--json", str(out_av)]) == 0
+    doc_av = json.loads(out_av.read_text(encoding="utf-8"))
+    assert doc_av["current"]["unchecked"] == 2
+    assert doc_av["current"]["unchecked_by_rule"] == {"AV_SKIPPED": 2}
+
+
+def test_fp_only_fail_closed_mixed_av_mismatch_empty_name_and_baseline_order(tmp_path: Path):
+    """--fp-only fails closed on mixed malicious corpora, av_engines mismatch, empty names,
+    non-dict entries, dryrun public summary, and supports order-invariant multi-run baselines."""
+    sha1 = "1" * 64
+    sha2 = "2" * 64
+    b1 = _row("a.pdf", "benign", "clean", "GREEN", split="test", ftype="pdf", family="benign")
+    b2 = _row("b.exe", "benign", "clean", "GREEN", split="test", ftype="pe", family="benign")
+    m1 = _row("m.exe", "malicious", "detected", "RED", split="test", ftype="pe", family="Emotet")
+
+    # 1. Mixed malicious + benign -> Exit 2
+    r_mixed = _write_run(tmp_path / "mixed", [b1, m1], manifest_sha256=sha1, engine_profile="static_only")
+    assert lab_compare.main(["--fp-only", "--current", str(r_mixed)]) == 2
+
+    # 2. Unknown label -> Exit 2
+    bad_label = dict(b1, label="unknown")
+    r_bad_lbl = _write_run(
+        tmp_path / "bad_lbl", [bad_label], manifest_sha256=sha1, engine_profile="static_only"
+    )
+    assert lab_compare.main(["--fp-only", "--current", str(r_bad_lbl)]) == 2
+
+    # 3. av_engines mismatch across sub-runs -> Exit 2
+    r_av_both = _write_run(
+        tmp_path / "av_both",
+        [b1],
+        manifest_sha256=sha1,
+        engine_profile="with_av",
+        av_engines="defender+clamav",
+    )
+    r_av_one = _write_run(
+        tmp_path / "av_one", [b2], manifest_sha256=sha2, engine_profile="with_av", av_engines="clamav"
+    )
+    assert lab_compare.main(["--fp-only", "--current", str(r_av_both), "--current", str(r_av_one)]) == 2
+
+    # 4. av_engines mismatch between --baseline and --current -> Exit 2
+    r_av_one_same = _write_run(
+        tmp_path / "av_one_same", [b1], manifest_sha256=sha1, engine_profile="with_av", av_engines="clamav"
+    )
+    assert (
+        lab_compare.main(["--fp-only", "--baseline", str(r_av_both), "--current", str(r_av_one_same)])
+        == 2
+    )
+
+    # 5. Empty sample name -> Exit 2 (cannot bypass duplicate check)
+    empty_name = dict(b1, name="   ")
+    r_empty = _write_run(
+        tmp_path / "empty_name", [empty_name], manifest_sha256=sha1, engine_profile="static_only"
+    )
+    assert lab_compare.main(["--fp-only", "--current", str(r_empty)]) == 2
+
+    # 6. Non-dict entry in files -> Exit 2
+    r_nondict = _write_run(tmp_path / "nondict", [b1], manifest_sha256=sha1, engine_profile="static_only")
+    rep_p = r_nondict / "report.json"
+    rep_doc = json.loads(rep_p.read_text(encoding="utf-8"))
+    rep_doc["files"].append("not-a-dict")
+    rep_p.write_text(json.dumps(rep_doc), encoding="utf-8")
+    assert lab_compare.main(["--fp-only", "--current", str(r_nondict)]) == 2
+
+    # 7. Order-invariant multi-run baseline comparison -> Exit 0
+    r_c1 = _write_run(tmp_path / "c1", [b1], manifest_sha256=sha1, engine_profile="static_only")
+    r_c2 = _write_run(tmp_path / "c2", [b2], manifest_sha256=sha2, engine_profile="static_only")
+    assert (
+        lab_compare.main(
+            [
+                "--fp-only",
+                "--baseline",
+                str(r_c2),
+                "--baseline",
+                str(r_c1),
+                "--current",
+                str(r_c1),
+                "--current",
+                str(r_c2),
+            ]
+        )
+        == 0
+    )
+
+    # 8. --fail-on-unchecked enforced even when baseline has same unchecked count
+    unch = {
+        **_row("u.exe", "benign", "unchecked", "GREEN", split="test", ftype="pe", family="benign"),
+        "rules": ["AV_SKIPPED"],
+        "unchecked": True,
+    }
+    r_u_base = _write_run(
+        tmp_path / "u_base",
+        [b1, unch],
+        manifest_sha256=sha1,
+        engine_profile="with_av",
+        av_engines="defender+clamav",
+    )
+    r_u_curr = _write_run(
+        tmp_path / "u_curr",
+        [b1, unch],
+        manifest_sha256=sha1,
+        engine_profile="with_av",
+        av_engines="defender+clamav",
+    )
+    assert (
+        lab_compare.main(["--fp-only", "--baseline", str(r_u_base), "--current", str(r_u_curr)])
+        == 0
+    )
+    assert (
+        lab_compare.main(
+            ["--fp-only", "--baseline", str(r_u_base), "--current", str(r_u_curr), "--fail-on-unchecked"]
+        )
+        == 1
+    )
+
+    # 9. Defense-in-depth: render_fp_only_public_summary rejects dryrun=True
+    r_dry = _write_run(
+        tmp_path / "dry_pub", [b1], manifest_sha256=sha1, engine_profile="static_only", dryrun=True
+    )
+    dry_doc = lab_compare.evaluate_fp_only([r_dry], allow_dryrun=True)
+    with pytest.raises(lab_compare.CompareInputError):
+        lab_compare.render_fp_only_public_summary(dry_doc)

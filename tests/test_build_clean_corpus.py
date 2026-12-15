@@ -278,3 +278,93 @@ def test_deterministic_clean_generators_produce_valid_formats() -> None:
     assert b"<svg" in bcc._build_clean_svg(10)
     assert b"<script" not in bcc._build_clean_svg(10).lower()
     assert json.loads(json.dumps({"ok": True}))["ok"] is True
+
+
+def test_vendor_group_prevents_libs_git_and_numbered_series_leakage() -> None:
+    # Python package + companion *.libs directory must share identical vendor_group
+    assert bcc._derive_vendor_group("py_venv", ("pikepdf", "_core.pyd"), "_core") == "oss_pkg:pikepdf"
+    assert (
+        bcc._derive_vendor_group("py_venv", ("pikepdf.libs", "qpdf.dll"), "qpdf") == "oss_pkg:pikepdf"
+    )
+    assert (
+        bcc._derive_vendor_group("py_venv", ("site-packages", "numpy.libs", "openblas.dll"), "openblas")
+        == "oss_pkg:numpy"
+    )
+
+    # Git-for-Windows / MSYS2 subtrees must not split across cal and vb100
+    assert (
+        bcc._derive_vendor_group("git_mingw", ("usr", "bin"), "bash")
+        == bcc._derive_vendor_group("git_mingw", ("mingw64", "bin"), "git")
+        == "app_git_mingw"
+    )
+
+    # Numbered sibling series (foto00/foto01, irs882/irs941) stay in one group
+    assert (
+        bcc._derive_vendor_group("fp_jpg", (), "foto00")
+        == bcc._derive_vendor_group("fp_jpg", (), "foto07")
+        == "fp_jpg:foto"
+    )
+    assert (
+        bcc._derive_vendor_group("fp_pdf_form", (), "irs882")
+        == bcc._derive_vendor_group("fp_pdf_form", (), "irs941")
+        == "fp_pdf_form:irs"
+    )
+
+
+def test_scan_root_candidates_rejects_git_lfs_stubs_and_bad_magic(tmp_path: Path) -> None:
+    src = tmp_path / "fp_png"
+    src.mkdir()
+    # 130-byte Git-LFS pointer masquerading as .png -> MUST be skipped
+    (src / "lfs_stub.png").write_bytes(
+        b"version https://git-lfs.github.com/spec/v1\noid sha256:" + b"a" * 64 + b"\nsize 12345\n"
+    )
+    # Plain text masquerading as .pdf -> MUST be skipped
+    (src / "fake.pdf").write_bytes(b"not a real pdf header " * 10)
+    # Real PNG header -> accepted
+    valid_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 160
+    (src / "real.png").write_bytes(valid_png)
+
+    cands = bcc._scan_root_candidates(
+        src,
+        category="benign_frozen_misc",
+        tier="std",
+        base_tag="fp_png",
+        allowed_exts=frozenset({".png", ".pdf"}),
+        min_bytes=64,
+        max_bytes=1024 * 1024,
+        recursive=True,
+        max_scan=20,
+    )
+    assert len(cands) == 1
+    assert cands[0].src_path is not None and cands[0].src_path.name == "real.png"
+
+
+def test_build_clean_corpora_opsec_failure_writes_no_files(tmp_path: Path) -> None:
+    cands = []
+    for i in range(4):
+        raw = f"CLEAN_OPSEC_{i}".encode() * 32
+        # Inject an explicit email-like vendor_group or seed to trigger OpSec guard
+        cands.append(
+            bcc.Candidate(
+                sha256=bcc.hashlib.sha256(raw).hexdigest(),
+                size_bytes=len(raw),
+                ext=".txt",
+                category="benign_frozen_misc",
+                tier="std",
+                vendor_group=f"vg_{i}",
+                source_tag="unit",
+                raw_bytes=raw,
+            )
+        )
+    out_dir = tmp_path / "opsec_blocked"
+    with pytest.raises(bcc.BuildCorpusError, match="OpSec"):
+        bcc.build_clean_corpora(
+            out_dir,
+            cands,
+            seed=r"C:\Users\PrivatePerson\secret",
+            cal_targets={"benign_frozen_misc": 1},
+            vb100_targets={"benign_frozen_misc": 1},
+            min_cal_files=1,
+            min_vb100_files=1,
+        )
+    assert not out_dir.exists()

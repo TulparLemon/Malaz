@@ -319,6 +319,22 @@ def render_public_summary(comp: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _entry_unchecked_rules(entry: dict[str, Any]) -> list[str]:
+    """Return deduplicated unchecked/incomplete rule IDs recorded on a report entry."""
+    rules_raw = entry.get("rules")
+    rules_list = [str(r) for r in rules_raw] if isinstance(rules_raw, list) else []
+    return list(dict.fromkeys(r for r in rules_list if is_unchecked_rule(r)))
+
+
+def _is_entry_unchecked(entry: dict[str, Any], matched_rules: list[str]) -> bool:
+    """Completeness check: true whenever status=='unchecked', unchecked==True, or an unchecked rule fired."""
+    return (
+        entry.get("status") == "unchecked"
+        or entry.get("unchecked") is True
+        or bool(matched_rules)
+    )
+
+
 def _aggregate_fp_runs(
     run_dirs: list[Path],
     *,
@@ -327,20 +343,20 @@ def _aggregate_fp_runs(
     allow_dryrun: bool,
     public_summary_requested: bool,
 ) -> dict[str, Any]:
-    """Load and aggregate one or more clean-set runs fail-closed."""
+    """Load and aggregate one or more pure-clean runs fail-closed."""
     if not run_dirs:
         raise CompareInputError(f"{label_prefix}: mindestens ein Run-Verzeichnis erforderlich")
 
     engine_profile: str | None = None
-    av_engines_seen: list[str] = []
+    av_engines_expected: str | None = None
     manifest_shas: list[str] = []
     seen_manifests: set[str] = set()
     run_dates: set[str] = set()
     any_dryrun = False
     ingest_rejected_total = 0
 
-    all_files: list[dict[str, Any]] = []
-    seen_sample_keys: set[tuple[str, str]] = set()
+    ben: list[dict[str, Any]] = []
+    seen_sample_names: set[str] = set()
 
     for idx, run_dir in enumerate(run_dirs, 1):
         tag = f"{label_prefix}[{idx}]"
@@ -368,6 +384,15 @@ def _aggregate_fp_runs(
                 f"{engine_profile!r} vs {prof!r}"
             )
 
+        av_val = str(meta["av_engines"])
+        if av_engines_expected is None:
+            av_engines_expected = av_val
+        elif av_val != av_engines_expected:
+            raise CompareInputError(
+                f"av_engines weicht innerhalb von {label_prefix} ab: "
+                f"{av_engines_expected!r} vs {av_val!r}"
+            )
+
         msha = str(meta["manifest_sha256"]).lower()
         if msha in seen_manifests:
             raise CompareInputError(
@@ -377,60 +402,49 @@ def _aggregate_fp_runs(
         seen_manifests.add(msha)
         manifest_shas.append(msha)
 
-        av_val = str(meta["av_engines"])
-        if av_val not in av_engines_seen:
-            av_engines_seen.append(av_val)
         run_dates.add(str(meta["run_date_utc"]))
         ingest_rejected_total += int(meta["ingest_rejected"])
 
-        filtered = _filter_files(report["files"], split)
-        for entry in filtered:
-            sname = str(entry.get("name") or "")
-            slabel = str(entry.get("label") or "")
-            key = (slabel, sname)
-            if sname and key in seen_sample_keys:
+        raw_files = report["files"]
+        for raw_idx, entry in enumerate(raw_files):
+            if not isinstance(entry, dict):
+                raise CompareInputError(
+                    f"{tag}/report.json: files[{raw_idx}] muss ein JSON-Objekt sein"
+                )
+            if split != "all" and entry.get("split") != split:
+                continue
+            slabel = entry.get("label")
+            if slabel != "benign":
+                raise CompareInputError(
+                    f"--fp-only akzeptiert ausschliesslich reine Clean-Korpora (label='benign'); "
+                    f"gefunden {slabel!r} in {tag}"
+                )
+            sname_raw = entry.get("name")
+            if not isinstance(sname_raw, str) or not sname_raw.strip():
+                raise CompareInputError(
+                    f"{tag}/report.json: Benign-Eintrag ohne gueltigen Dateinamen ('name')"
+                )
+            sname = sname_raw.strip()
+            if sname in seen_sample_names:
                 raise CompareInputError(
                     f"Ueberlappender Sample-Eintrag ueber mehrere Teil-Laeufe in "
                     f"{label_prefix}: {sname}"
                 )
-            if sname:
-                seen_sample_keys.add(key)
-            all_files.append(entry)
+            seen_sample_names.add(sname)
+            ben.append(entry)
 
-    mal = [f for f in all_files if f.get("label") == "malicious"]
-    ben = [f for f in all_files if f.get("label") == "benign"]
     if not ben:
         raise CompareInputError(
             f"--fp-only erfordert mindestens 1 Benign-Sample im Split '{split}' ({label_prefix})."
         )
 
-    ben_clean = sum(1 for f in ben if f.get("status") == "clean")
-    ben_fp_red = sum(
-        1 for f in ben if f.get("status") == "flagged" and f.get("verdict") == "RED"
-    )
-    ben_fp_yellow = sum(
-        1 for f in ben if f.get("status") == "flagged" and f.get("verdict") == "YELLOW"
-    )
-    ben_fp_any = ben_fp_red + ben_fp_yellow
-
-    unchecked_entries = [f for f in all_files if f.get("status") == "unchecked"]
+    ben_clean = 0
+    ben_fp_red = 0
+    ben_fp_yellow = 0
+    unchecked_total = 0
     unchecked_by_rule: Counter[str] = Counter()
-    for entry in unchecked_entries:
-        rules_raw = entry.get("rules")
-        rules_list = [str(r) for r in rules_raw] if isinstance(rules_raw, list) else []
-        matched = [r for r in rules_list if is_unchecked_rule(r)]
-        if matched:
-            for r in dict.fromkeys(matched):
-                unchecked_by_rule[r] += 1
-        else:
-            unchecked_by_rule["UNCHECKED_UNKNOWN"] += 1
-
-    errors = sum(1 for f in all_files if f.get("status") == "error")
-    missing = sum(1 for f in all_files if f.get("status") == "missing")
-
-    fp_red_rate, fp_red_ci = _rate_and_cp_ci(ben_fp_red, len(ben))
-    fp_yellow_rate, fp_yellow_ci = _rate_and_cp_ci(ben_fp_yellow, len(ben))
-    fp_any_rate, fp_any_ci = _rate_and_cp_ci(ben_fp_any, len(ben))
+    errors = 0
+    missing = 0
 
     by_type: dict[str, dict[str, int]] = {}
     flagged_samples: list[dict[str, Any]] = []
@@ -451,12 +465,18 @@ def _aggregate_fp_runs(
         bucket["total"] += 1
         st = str(entry.get("status") or "")
         vd = str(entry.get("verdict") or "")
+        matched_unch = _entry_unchecked_rules(entry)
+        is_unch = _is_entry_unchecked(entry, matched_unch)
+
         if st == "clean":
+            ben_clean += 1
             bucket["clean"] += 1
         elif st == "flagged":
             if vd == "RED":
+                ben_fp_red += 1
                 bucket["fp_red"] += 1
             elif vd == "YELLOW":
+                ben_fp_yellow += 1
                 bucket["fp_yellow"] += 1
             else:
                 raise CompareInputError(
@@ -472,30 +492,41 @@ def _aggregate_fp_runs(
                 }
             )
         elif st == "unchecked":
-            bucket["unchecked"] += 1
+            pass
         elif st == "error":
+            errors += 1
             bucket["error"] += 1
         elif st == "missing":
+            missing += 1
             bucket["missing"] += 1
         else:
             raise CompareInputError(
                 f"Unerwarteter Status {st!r} fuer Benign-Sample {entry.get('name')!r}"
             )
 
-    av_summary = (
-        av_engines_seen[0]
-        if len(av_engines_seen) == 1
-        else ",".join(sorted(av_engines_seen))
-    )
+        if is_unch:
+            unchecked_total += 1
+            bucket["unchecked"] += 1
+            if matched_unch:
+                for r in matched_unch:
+                    unchecked_by_rule[r] += 1
+            else:
+                unchecked_by_rule["UNCHECKED_UNKNOWN"] += 1
+
+    ben_fp_any = ben_fp_red + ben_fp_yellow
+    fp_red_rate, fp_red_ci = _rate_and_cp_ci(ben_fp_red, len(ben))
+    fp_yellow_rate, fp_yellow_ci = _rate_and_cp_ci(ben_fp_yellow, len(ben))
+    fp_any_rate, fp_any_ci = _rate_and_cp_ci(ben_fp_any, len(ben))
+
     return {
         "run_count": len(run_dirs),
         "engine_profile": engine_profile or "",
-        "av_engines": av_summary,
+        "av_engines": av_engines_expected or "",
         "dryrun": any_dryrun,
         "run_date_utc": max(run_dates),
         "run_dates_utc": sorted(run_dates),
         "manifest_sha256s": sorted(manifest_shas),
-        "malicious_total": len(mal),
+        "malicious_total": 0,
         "benign_total": len(ben),
         "benign_clean": ben_clean,
         "benign_fp_red": ben_fp_red,
@@ -507,7 +538,7 @@ def _aggregate_fp_runs(
         "fp_yellow_ci_clopper_pearson": fp_yellow_ci,
         "fp_any_rate": fp_any_rate,
         "fp_any_ci_clopper_pearson": fp_any_ci,
-        "unchecked": len(unchecked_entries),
+        "unchecked": unchecked_total,
         "unchecked_by_rule": dict(sorted(unchecked_by_rule.items())),
         "errors": errors,
         "missing_results": missing,
@@ -532,9 +563,9 @@ def evaluate_fp_only(
     """Evaluate clean-only run(s) with Clopper-Pearson 95% CI and FP gate."""
     if split not in ("test", "dev", "all"):
         raise CompareInputError(f"Ungueltiger Split: {split!r}")
-    if isinstance(max_red_fp, bool) or max_red_fp < 0:
+    if isinstance(max_red_fp, bool) or not isinstance(max_red_fp, int) or max_red_fp < 0:
         raise CompareInputError("--max-red-fp muss int >= 0 sein")
-    if isinstance(max_yellow_fp, bool) or max_yellow_fp < 0:
+    if isinstance(max_yellow_fp, bool) or not isinstance(max_yellow_fp, int) or max_yellow_fp < 0:
         raise CompareInputError("--max-yellow-fp muss int >= 0 sein")
 
     curr = _aggregate_fp_runs(
@@ -558,6 +589,11 @@ def evaluate_fp_only(
             raise CompareInputError(
                 f"engine_profile weicht ab: baseline={base['engine_profile']!r} "
                 f"vs current={curr['engine_profile']!r}"
+            )
+        if curr["av_engines"] != base["av_engines"]:
+            raise CompareInputError(
+                f"av_engines weicht ab: baseline={base['av_engines']!r} "
+                f"vs current={curr['av_engines']!r}"
             )
         if curr["manifest_sha256s"] != base["manifest_sha256s"] and not allow_corpus_change:
             raise CompareInputError(
@@ -595,7 +631,10 @@ def evaluate_fp_only(
     )
     if enforce_unchecked and (
         delta_unchecked > 0
-        or (curr["engine_profile"] == "static_only" and curr["unchecked"] > 0)
+        or (
+            (curr["engine_profile"] == "static_only" or fail_on_unchecked)
+            and curr["unchecked"] > 0
+        )
     ):
         reasons.append(
             f"unchecked={curr['unchecked']}, delta_unchecked={delta_unchecked:+d} (> 0)"
@@ -688,6 +727,8 @@ def render_fp_only_markdown(fp_doc: dict[str, Any]) -> str:
 
 def render_fp_only_public_summary(fp_doc: dict[str, Any]) -> str:
     """Strictly allowlisted public summary for --fp-only (zero filenames/free text)."""
+    if fp_doc.get("dryrun"):
+        raise CompareInputError("--public-summary ist bei dryrun=true strikt verboten.")
     curr = fp_doc["current"]
     run_date = str(curr["run_date_utc"])
     split = str(fp_doc["split"])
