@@ -295,6 +295,124 @@ def wilson_interval(
     return max(0.0, center - margin), min(1.0, center + margin)
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Modified Lentz continued fraction for the incomplete beta function."""
+    fpmin = 1e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, 1000):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 3e-12:
+            break
+    return h
+
+
+def _reg_incomplete_beta(x: float, a: float, b: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) using stdlib math only."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    log_bt = (
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log1p(-x)
+    )
+    bt = math.exp(log_bt)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _inv_reg_incomplete_beta(target_p: float, a: float, b: float) -> float:
+    """Invert monotonic I_x(a, b) = target_p via 80-step bisection on [0, 1]."""
+    lo = 0.0
+    hi = 1.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if _reg_incomplete_beta(mid, a, b) < target_p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def clopper_pearson_interval(
+    successes: int, total: int, alpha: float = 0.05
+) -> tuple[float | None, float | None]:
+    """Exact two-sided (1 - alpha) Clopper-Pearson binomial confidence interval.
+
+    Pure stdlib implementation (no SciPy dependency). Returns ``(None, None)``
+    when ``total <= 0``.
+    """
+    if (
+        isinstance(successes, bool)
+        or isinstance(total, bool)
+        or not isinstance(successes, int)
+        or not isinstance(total, int)
+    ):
+        raise ValueError("successes and total must be integers")
+    if total <= 0:
+        return None, None
+    if successes < 0 or successes > total:
+        raise ValueError(f"successes={successes} out of range 0..{total}")
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, (int, float))
+        or not math.isfinite(alpha)
+        or not (0.0 < alpha < 1.0)
+    ):
+        raise ValueError(f"alpha must be finite in (0, 1), got {alpha!r}")
+
+    half = alpha / 2.0
+    if successes == 0:
+        lo = 0.0
+    elif successes == total:
+        lo = math.exp(math.log(half) / total)
+    else:
+        lo = _inv_reg_incomplete_beta(half, float(successes), float(total - successes + 1))
+
+    if successes == total:
+        hi = 1.0
+    elif successes == 0:
+        hi = -math.expm1(math.log(half) / total)
+    else:
+        hi = _inv_reg_incomplete_beta(
+            1.0 - half, float(successes + 1), float(total - successes)
+        )
+
+    return max(0.0, min(1.0, lo)), max(0.0, min(1.0, hi))
+
+
 def percentile(values: list[float], fraction: float) -> float | None:
     """Nearest-Rank-Perzentil (keine Interpolation, keine Zusatzabhängigkeit)."""
     if not values:

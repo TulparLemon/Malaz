@@ -62,7 +62,7 @@ EXPECTED_CSV_HEADER = (
     "Gruppe,Datei,Typ,Urteil,Score,Top-Findings,Ungeprueft,Datei_ID"
 )
 MAX_QGA_FILE_BYTES = 16 * 1024 * 1024
-MAX_SAMPLES_HARD_CAP = 1000
+MAX_SAMPLES_HARD_CAP = 2000
 UPLOAD_CHUNK_BYTES = 65536
 SIG_STALE_DAYS = 14
 _VALID_ENGINE_PROFILES = frozenset({"static_only", "with_av", "full_offline"})
@@ -1547,8 +1547,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--password-file", type=Path, default=None)
     ap.add_argument("--build-sha", default="local")
     ap.add_argument("--guest-out-dir", default=r"C:\lab_out")
-    ap.add_argument("--timeout-minutes", type=int, default=25)
-    ap.add_argument("--max-samples-per-run", type=int, default=500)
+    ap.add_argument("--timeout-minutes", type=int, default=35)
+    ap.add_argument("--max-samples-per-run", type=int, default=1500)
     ap.add_argument("--fetch-eval-json", action="store_true")
     ap.add_argument("--preflight-only", action="store_true")
     ap.add_argument("--skip-iso-build", action="store_true")
