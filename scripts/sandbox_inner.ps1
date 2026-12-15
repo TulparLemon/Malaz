@@ -137,7 +137,7 @@ function Test-OfflineExtrasIsolation {
     foreach ($feedSub in @('external', 'signature_base')) {
         $feedDir = Join-Path $yaraRoot $feedSub
         if (Test-Path -LiteralPath $feedDir -PathType Container) {
-            $found = @(Get-ChildItem -LiteralPath $feedDir -File -Recurse -ErrorAction SilentlyContinue |
+            $found = @(Get-ChildItem -LiteralPath $feedDir -File -Recurse -Force -ErrorAction SilentlyContinue |
                 Where-Object { $_.Extension.ToLowerInvariant() -in @('.yarc', '.yar', '.yara') })
             foreach ($f in $found) {
                 [void]$yaraExtHits.Add($f.FullName)
@@ -684,11 +684,20 @@ try {
                 throw $errorDetail
             }
         }
-        if (-not (Test-Path -LiteralPath $extrasDieExe -PathType Leaf)) {
+        if (-not (Test-Path -LiteralPath $extrasDieDir -PathType Container) -or -not (Test-Path -LiteralPath $extrasDieExe -PathType Leaf)) {
             $status = 'custody_failed'
             $exitCode = 3
             $errorDetail = "LabExtras missing die\diec.exe"
             throw $errorDetail
+        }
+        $allDieEntries = @(Get-ChildItem -LiteralPath $extrasDieDir -Force -Recurse -ErrorAction Stop)
+        foreach ($de in $allDieEntries) {
+            if (($de.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                $status = 'custody_failed'
+                $exitCode = 3
+                $errorDetail = "LabExtras DIE entry is a reparse point: $($de.FullName)"
+                throw $errorDetail
+            }
         }
         foreach ($reqYara in @($extrasYaraExt, $extrasYaraSig)) {
             if (-not (Test-Path -LiteralPath $reqYara -PathType Container)) {

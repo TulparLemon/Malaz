@@ -1180,7 +1180,7 @@ def _fetch_and_validate_outputs(
 
     # Enforce profile-specific isolation / offline-extras integrity fail-closed.
     if expected_engine_profile == "full_offline":
-        if done_obj.get("isolation_preflight") is not None:
+        if "isolation_preflight" in done_obj:
             raise IntegrityError(
                 "unexpected isolation_preflight in full_offline DONE.json"
             )
@@ -1196,21 +1196,20 @@ def _fetch_and_validate_outputs(
                 "DONE.json extras_loaded missing, incomplete, or malformed for full_offline"
             )
     else:
-        if done_obj.get("extras_loaded") is not None:
+        if "extras_loaded" in done_obj:
             raise IntegrityError(
                 f"unexpected extras_loaded in {expected_engine_profile} DONE.json"
             )
-        if "isolation_preflight" in done_obj and done_obj["isolation_preflight"] is not None:
-            parsed_iso = _strict_isolation_preflight(done_obj["isolation_preflight"])
-            if (
-                parsed_iso is None
-                or parsed_iso["die"]
-                or parsed_iso["yara_ext"]
-                or parsed_iso["feeds"] != 0
-            ):
-                raise IntegrityError(
-                    "DONE.json isolation_preflight contaminated or malformed (fail-closed)"
-                )
+        parsed_iso = _strict_isolation_preflight(done_obj.get("isolation_preflight"))
+        if (
+            parsed_iso is None
+            or parsed_iso["die"]
+            or parsed_iso["yara_ext"]
+            or parsed_iso["feeds"] != 0
+        ):
+            raise IntegrityError(
+                "DONE.json isolation_preflight missing, contaminated, or malformed (fail-closed)"
+            )
 
     # Stage 3 (status == "ok"): fetch & verify results.csv (+ optional eval.json).
     expected_csv_sha = str(out_hashes.get("results.csv") or "").lower()

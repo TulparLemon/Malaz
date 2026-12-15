@@ -767,6 +767,7 @@ def test_t4_proxmox_happy_path_decode0_utf8_gruen_and_postprocess(
                 "defender_sig_date_utc": dt.datetime.now(dt.UTC).date().isoformat(),
                 "clamav_sig_version": "daily.cld",
                 "clamav_sig_date_utc": dt.datetime.now(dt.UTC).date().isoformat(),
+                "isolation_preflight": {"die": False, "yara_ext": False, "feeds": 0},
                 "manifest_sha256": manifest_sha,
                 "output_sha256": {
                     "guard.json": hashlib.sha256(guard_bytes).hexdigest(),
@@ -900,6 +901,7 @@ def test_t4_proxmox_fail_closed_and_guaranteed_cleanup(
                 "engine_profile": "static_only",
                 "run_id": ("f" * 32 if fault_mode == "run_id_mismatch" else cfg["run_id"]),
                 "av_engines": "disabled",
+                "isolation_preflight": {"die": False, "yara_ext": False, "feeds": 0},
                 "manifest_sha256": manifest_sha,
                 "output_sha256": out_hashes,
             }
@@ -1036,6 +1038,7 @@ def test_t4_sevenz_dir_trust_boundary_and_clamav_stale_flag(
                 "av_engines": "defender+clamav",
                 "defender_sig_date_utc": dt.datetime.now(dt.UTC).date().isoformat(),
                 "clamav_sig_date_utc": "",
+                "isolation_preflight": {"die": False, "yara_ext": False, "feeds": 0},
                 "manifest_sha256": manifest_sha,
                 "output_sha256": {
                     "guard.json": hashlib.sha256(guard_b).hexdigest(),
@@ -1511,6 +1514,7 @@ def test_t4_startup_order_stop_rollback_before_orphan_cleanup_and_postprocess_fl
                 "guest_mode": "proxmox",
                 "run_id": cfg["run_id"],
                 "av_engines": "disabled",
+                "isolation_preflight": {"die": False, "yara_ext": False, "feeds": 0},
                 "manifest_sha256": manifest_sha,
                 "output_sha256": {
                     "guard.json": hashlib.sha256(guard_bytes).hexdigest(),
@@ -1584,6 +1588,7 @@ def test_t4_taskkill_proxmox_api_error_logs_warning(capsys: pytest.CaptureFixtur
             "status": "ok",
             "engine_profile": "static_only",
             "run_id": "a" * 32,
+            "isolation_preflight": {"die": False, "yara_ext": False, "feeds": 0},
             "manifest_sha256": "b" * 64,
             "output_sha256": {
                 "guard.json": hashlib.sha256(guard_bytes).hexdigest(),
@@ -2098,6 +2103,39 @@ public class Program {{
     finally:
         shutil.rmtree(bundle_dir / "rules" / "yara" / "external", ignore_errors=True)
 
+    # 3d. Hidden .yar file in MalazDir\rules\yara\external also fails closed (-Force)
+    (bundle_dir / "rules" / "yara" / "external").mkdir(parents=True)
+    hidden_yar = bundle_dir / "rules" / "yara" / "external" / "hidden.yar"
+    hidden_yar.write_text("rule hidden_test { condition: false }\n", encoding="utf-8")
+    attr_res = subprocess.run(
+        ["attrib.exe", "+H", str(hidden_yar)], capture_output=True, text=True, check=False
+    )
+    assert attr_res.returncode == 0, attr_res.stderr + attr_res.stdout
+    out_yara_hidden = tmp_path / "out_yara_hidden"
+    out_yara_hidden.mkdir()
+    try:
+        res_yh = _run_ps(
+            SANDBOX_INNER,
+            [
+                "-InDir", str(in_dir),
+                "-MalazDir", str(bundle_dir),
+                "-OutDir", str(out_yara_hidden),
+                "-WorkDir", str(tmp_path / "work_yara_hidden"),
+                "-TmpDir", str(tmp_path / "tmp_yara_hidden"),
+                "-GuardStatePath", str(state_p),
+                "-DieCandidatesOverride", missing_die_cand,
+                "-EnforceIsolationCheck",
+            ],
+            extra_env=clean_env,
+        )
+        assert res_yh.returncode == 3
+        done_yh = json.loads((out_yara_hidden / "DONE.json").read_text(encoding="utf-8"))
+        assert done_yh["status"] == "custody_failed"
+        assert done_yh["isolation_preflight"]["yara_ext"] is True
+    finally:
+        subprocess.run(["attrib.exe", "-H", str(hidden_yar)], capture_output=True, check=False)
+        shutil.rmtree(bundle_dir / "rules" / "yara" / "external", ignore_errors=True)
+
     # 4. full_offline rejected in sandbox guest_mode
     _write_cfg("full_offline", guest_mode="sandbox", no_rem=True)
     out_sb = tmp_path / "out_sb"
@@ -2305,6 +2343,42 @@ public class Program {{
     finally:
         subprocess.run(["cmd.exe", "/c", "rmdir", str(rp_extras / "feeds")], check=False)
 
+    # 5f. full_offline fails closed if a nested entry inside LabExtras\die is a reparse point
+    rp_die_extras = tmp_path / "LabExtrasDieReparse"
+    shutil.copytree(extras_dir, rp_die_extras)
+    real_die_db = tmp_path / "real_die_db_elsewhere"
+    real_die_db.mkdir()
+    (real_die_db / "sig.sg").write_text("// stub\n", encoding="utf-8")
+    mkj_die = subprocess.run(
+        ["cmd.exe", "/c", "mklink", "/J", str(rp_die_extras / "die" / "db"), str(real_die_db)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert mkj_die.returncode == 0, mkj_die.stderr + mkj_die.stdout
+    out_rp_die = tmp_path / "out_rp_die"
+    out_rp_die.mkdir()
+    try:
+        res_rp_die = _run_ps(
+            SANDBOX_INNER,
+            [
+                "-InDir", str(in_dir),
+                "-MalazDir", str(bundle_dir),
+                "-OutDir", str(out_rp_die),
+                "-WorkDir", str(tmp_path / "work_rp_die"),
+                "-TmpDir", str(tmp_path / "tmp_rp_die"),
+                "-GuardStatePath", str(state_p),
+                "-LabExtrasDir", str(rp_die_extras),
+            ],
+            extra_env={**clean_env, "LOCALAPPDATA": str(tmp_path / "rp_die_lad")},
+        )
+        assert res_rp_die.returncode == 3
+        done_rp_die = json.loads((out_rp_die / "DONE.json").read_text(encoding="utf-8"))
+        assert done_rp_die["status"] == "custody_failed"
+        assert "reparse point" in str(done_rp_die.get("error") or "").lower()
+    finally:
+        subprocess.run(["cmd.exe", "/c", "rmdir", str(rp_die_extras / "die" / "db")], check=False)
+
     # 6. full_offline fails closed if forbidden blocklist.sha256 is placed in LabExtras\feeds
     (extras_dir / "feeds" / "blocklist.sha256").write_text("b" * 64 + "\n", encoding="utf-8")
     out_bad_hash = tmp_path / "out_bad_hash"
@@ -2434,53 +2508,46 @@ def test_lab003_controller_validates_isolation_and_extras_strictly_fail_closed(t
         )
         return rc, parsed_done
 
-    # Clean static_only & full_offline succeed
-    rc_s, _ = _run_fetch(
-        "static_only",
-        {"isolation_preflight": {"die": False, "yara_ext": False, "feeds": 0}},
-    )
-    assert rc_s == 0
-    rc_f, _ = _run_fetch(
-        "full_offline",
-        {
-            "extras_loaded": {
-                "die": True,
-                "yara_external": True,
-                "yara_signature_base": True,
-                "feeds": 3,
-            }
-        },
-    )
+    clean_iso = {"die": False, "yara_ext": False, "feeds": 0}
+    clean_extras = {
+        "die": True,
+        "yara_external": True,
+        "yara_signature_base": True,
+        "feeds": 3,
+    }
+
+    # Clean static_only, with_av, & full_offline succeed
+    for prof in ("static_only", "with_av"):
+        rc_s, _ = _run_fetch(prof, {"isolation_preflight": clean_iso})
+        assert rc_s == 0
+    rc_f, _ = _run_fetch("full_offline", {"extras_loaded": clean_extras})
     assert rc_f == 0
 
-    # Contaminated or malformed isolation_preflight on static_only -> fail-closed IntegrityError
-    for bad_iso in (
-        {"die": True, "yara_ext": False, "feeds": 0},
-        {"die": False, "yara_ext": True, "feeds": 0},
-        {"die": False, "yara_ext": False, "feeds": 1},
-        {"die": "false", "yara_ext": False, "feeds": 0},
-        {"die": False, "yara_ext": False, "feeds": False},
-    ):
-        with pytest.raises(run_lab_proxmox.IntegrityError):
-            _run_fetch("static_only", {"isolation_preflight": bad_iso})
+    # Missing, null, contaminated, or malformed isolation_preflight on static_only/with_av -> fail-closed
+    for prof in ("static_only", "with_av"):
+        for bad_done in (
+            {},
+            {"isolation_preflight": None},
+            {"isolation_preflight": {"die": True, "yara_ext": False, "feeds": 0}},
+            {"isolation_preflight": {"die": False, "yara_ext": True, "feeds": 0}},
+            {"isolation_preflight": {"die": False, "yara_ext": False, "feeds": 1}},
+            {"isolation_preflight": {"die": "false", "yara_ext": False, "feeds": 0}},
+            {"isolation_preflight": {"die": False, "yara_ext": False, "feeds": False}},
+            {"isolation_preflight": clean_iso, "extras_loaded": None},
+            {"isolation_preflight": clean_iso, "extras_loaded": clean_extras},
+        ):
+            with pytest.raises(run_lab_proxmox.IntegrityError):
+                _run_fetch(prof, bad_done)
 
-    # Unexpected extras_loaded on static_only -> fail-closed
-    with pytest.raises(run_lab_proxmox.IntegrityError):
-        _run_fetch(
-            "static_only",
-            {"extras_loaded": {"die": True, "yara_external": True, "yara_signature_base": True, "feeds": 3}},
-        )
-
-    # Missing, incomplete, or malformed extras_loaded on full_offline -> fail-closed
+    # Missing, null, incomplete, malformed, or cross-contaminated extras_loaded on full_offline -> fail-closed
     for bad_ext in (
         {},
+        {"extras_loaded": None},
         {"extras_loaded": {"die": False, "yara_external": True, "yara_signature_base": True, "feeds": 3}},
         {"extras_loaded": {"die": True, "yara_external": True, "yara_signature_base": True, "feeds": 2}},
         {"extras_loaded": {"die": "true", "yara_external": True, "yara_signature_base": True, "feeds": 3}},
-        {
-            "isolation_preflight": {"die": False, "yara_ext": False, "feeds": 0},
-            "extras_loaded": {"die": True, "yara_external": True, "yara_signature_base": True, "feeds": 3},
-        },
+        {"isolation_preflight": None, "extras_loaded": clean_extras},
+        {"isolation_preflight": clean_iso, "extras_loaded": clean_extras},
     ):
         with pytest.raises(run_lab_proxmox.IntegrityError):
             _run_fetch("full_offline", bad_ext)
