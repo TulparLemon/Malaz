@@ -925,7 +925,7 @@ def _decode_dean_edwards_packer(
             continue
         split_delim = delim_lit[0]
 
-        symbols = dict_raw.split(split_delim)
+        symbols = dict_raw.split(split_delim, _DEAN_MAX_DICT + 1)
         if len(symbols) > _DEAN_MAX_DICT:
             limit_hit = True
             continue
@@ -953,6 +953,9 @@ def _decode_dean_edwards_packer(
             word = tok.group(0)
             repl = lookup.get(word, word)
             if block_len + gap_len + len(repl) > block_budget:
+                if gap_len and block_len + gap_len <= block_budget:
+                    parts.append(payload[last:start])
+                    block_len += gap_len
                 block_exceeded = True
                 break
             if gap_len:
@@ -969,12 +972,13 @@ def _decode_dean_edwards_packer(
                 parts.append(payload[last:])
                 block_len += tail_len
 
+        if parts:
+            unpacked_chunks.append("".join(parts))
+            unpacked_len += block_len + sep_cost
+
         if block_exceeded:
             limit_hit = True
             break
-
-        unpacked_chunks.append("".join(parts))
-        unpacked_len += block_len + sep_cost
 
     if not unpacked_chunks:
         return text, False, limit_hit

@@ -150,16 +150,19 @@ def _extract_objdata_hex(
         b = data[i]
         if b == ord("{"):
             depth += 1
+            j = i + 1
+            while j < n and data[j] in (10, 13):
+                j += 1
             if (
                 ignore_depth == 0
-                and i + 2 < n
-                and data[i + 1] == ord("\\")
-                and data[i + 2] == ord("*")
+                and j + 1 < n
+                and data[j] == ord("\\")
+                and data[j + 1] == ord("*")
             ):
                 ignore_depth = depth
-                i += 3
+                i = j + 2
                 continue
-            i += 1
+            i = j
             continue
         if b == ord("}"):
             if depth == 0:

@@ -169,14 +169,14 @@ _JS_EXFIL_RE = re.compile(
     re.IGNORECASE,
 )
 _JS_HTTP_SEND_RE = re.compile(
-    r"(?:\bfetch|\bsendBeacon|\$\s*\.\s*(?:ajax|post)|\baxios\s*\.\s*post|\bnew\s+Image)\s*\(|"
-    r"\bXMLHttpRequest\b|\.\s*action\s*=",
+    r"(?:\bfetch|\bsendBeacon|\$\s*\.\s*(?:ajax|post)|\baxios\s*\.\s*post)\s*\(|"
+    r"\bnew\s+Image\b|\bXMLHttpRequest\b|\.\s*action\s*=(?!=)",
     re.IGNORECASE,
 )
 _DYNAMIC_EXEC_SINK_RE = re.compile(
     r"(?<![A-Za-z0-9_$.])"
     r"(?:eval\s*\(|new\s+Function\s*\(|document\s*\.\s*write(?:ln)?\s*\(|"
-    r"(?:(?:window|document|top|self|parent)\s*\.\s*)?location(?:\s*\.\s*(?:href|replace|assign))?\s*(?:=|\()|"
+    r"(?:(?:window|document|top|self|parent)\s*\.\s*)?location(?:\s*\.\s*(?:href|replace|assign))?\s*(?:=(?!=)|\()|"
     r"ActiveXObject\s*\(|WScript\s*\.)"
     r"|\.\s*innerHTML\s*\+?=(?!=)|\.\s*insertAdjacentHTML\s*\(",
     re.IGNORECASE,
@@ -229,15 +229,15 @@ def _has_obf_decoder_literal(code: str) -> bool:
             return True
     return False
 _JS_EXT_URL_LIT_RE = re.compile(
-    r"""['"`]https?://(?!localhost(?:[:/?#'"`])|127\.0\.0\.1(?:[:/?#'"`])|\[::1\](?:[:/?#'"`]))[^'"`\r\n]{4,240}['"`]""",
+    r"""['"`](https?://[^'"`\r\n]{4,240})['"`]""",
     re.IGNORECASE,
 )
 _JS_EXT_REDIRECT_RE = re.compile(
     r"(?<![A-Za-z0-9_$.])"
     r"(?:(?:window|document|top|self|parent)\s*\.\s*)?"
     r"location(?:\s*\.\s*(?:href|replace|assign))?"
-    r"\s*(?:=|\()\s*"
-    r"""['"`]https?://(?!localhost(?:[:/?#'"`])|127\.0\.0\.1(?:[:/?#'"`])|\[::1\](?:[:/?#'"`]))[^'"`\r\n]{4,240}['"`]""",
+    r"\s*(?:=(?!=)|\()\s*"
+    r"""['"`](https?://[^'"`\r\n]{4,240})['"`]""",
     re.IGNORECASE,
 )
 _OBF_SINK_RE = re.compile(
@@ -549,12 +549,18 @@ class _WebTagCollector(HTMLParser):
         if not self.has_svg_js_redirect and _SVG_JS_REDIRECT_RE.search(pre):
             self.has_svg_js_redirect = True
         active_code = self._strip_js_line_comments(pre)
-        if not self.has_js_external_redirect and _JS_EXT_REDIRECT_RE.search(active_code):
+        if not self.has_js_external_redirect and any(
+            not _is_local_http_url(m.group(1))
+            for m in _JS_EXT_REDIRECT_RE.finditer(active_code)
+        ):
             self.has_js_external_redirect = True
         if (
             not self.has_js_chunk_exfil_with_url
             and _JS_HTTP_SEND_RE.search(active_code)
-            and _JS_EXT_URL_LIT_RE.search(active_code)
+            and any(
+                not _is_local_http_url(m.group(1))
+                for m in _JS_EXT_URL_LIT_RE.finditer(active_code)
+            )
         ):
             self.has_js_chunk_exfil_with_url = True
 
@@ -704,7 +710,7 @@ class _WebTagCollector(HTMLParser):
             is_pw = itype == "password"
             if not is_pw and itype in ("", "text"):
                 ac = attr_map.get("autocomplete", "").strip().lower()
-                if ac in ("current-password", "new-password"):
+                if any(tok in ("current-password", "new-password") for tok in ac.split()):
                     is_pw = True
                 else:
                     for key in ("name", "id"):

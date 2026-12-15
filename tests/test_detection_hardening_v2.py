@@ -536,6 +536,31 @@ def test_dean_edwards_memory_amplification_bomb_bounded():
     res = deobfuscate_js_detailed(bomb, explicit_script=True)
     assert res.limit_hit is True
 
+    # Trailing bomb padding must not hide already-unpacked prefix payload
+    payload_pad = "0(1); " + "2 " * 50_000
+    bomb_pad = (
+        "eval(function(p,a,c,k,e,d){return p}("
+        f"'{payload_pad}',10,3,'eval|WScript.Shell|{big_sym}'.split('|')))"
+    )
+    out_pad, chg_pad, lim_pad = _decode_dean_edwards_packer(bomb_pad, max_output=65_536)
+    assert chg_pad is True
+    assert lim_pad is True
+    assert "eval(WScript.Shell)" in out_pad
+    assert len(out_pad) <= 65_536
+
+    # Block 2 exceeding remaining budget preserves block 1 + limit_hit within max_output
+    blk = (
+        "eval(function(p,a,c,k,e,d){return p}('"
+        + ("0 " * 500)
+        + "',10,1,'"
+        + ("B" * 80)
+        + "'.split('|')));\n"
+    )
+    out_b2, chg_b2, lim_b2 = _decode_dean_edwards_packer(blk + blk, max_output=65_536)
+    assert chg_b2 is True
+    assert lim_b2 is True
+    assert len(out_b2) <= 65_536
+
 
 def test_dean_edwards_block_cap_sets_limit_hit():
     """F-03: Exactly 8 Dean Edwards blocks stay clean; 9th block sets limit_hit=True."""
@@ -597,10 +622,20 @@ def test_html_innerhtml_and_insertadjacenthtml_indirection():
     ctx2 = AnalysisContext(path=Path("adj.html"), data=html_adj, size=len(html_adj), detected_type="html")
     assert "HTML_OBFUSCATED_SCRIPT" in {i.rule_id for i in pipe.analyze(ctx2)}
 
-    # Anti-FP: equality comparison (==) or dotted foo.eval() must not fire HTML_OBFUSCATED_SCRIPT
+    html_plus = (
+        f'<html><body><script>var p = atob("{b64}"); '
+        "el.innerHTML += p;</script></body></html>"
+    ).encode()
+    ctx_plus = AnalysisContext(
+        path=Path("plus.html"), data=html_plus, size=len(html_plus), detected_type="html"
+    )
+    assert "HTML_OBFUSCATED_SCRIPT" in {i.rule_id for i in pipe.analyze(ctx_plus)}
+
+    # Anti-FP: equality comparisons (== on innerHTML or location.href) and dotted foo.eval()
     html_cmp = (
         f'<html><body><script>var p = atob("{b64}"); '
-        f'if (el.innerHTML == "ok") {{ foo.eval(p); }}</script></body></html>'
+        'if (el.innerHTML == "ok" || location.href == "https://example.org/x") { foo.eval(p); }'
+        "</script></body></html>"
     ).encode()
     ctx3 = AnalysisContext(path=Path("cmp.html"), data=html_cmp, size=len(html_cmp), detected_type="html")
     assert "HTML_OBFUSCATED_SCRIPT" not in {i.rule_id for i in pipe.analyze(ctx3)}
@@ -617,10 +652,15 @@ def test_html_inline_event_redirects_and_password_exfil_paths():
     assert "HTML_EXTERNAL_REDIRECT" in inds_r
     assert inds_r["HTML_EXTERNAL_REDIRECT"].weight == 20
 
-    # 2. Localhost-subdomain bypass must still be caught
-    ev_sub = b'<html><body onload="location.href=\'https://localhost.evil.invalid/login\'"></body></html>'
-    ctx_sub = AnalysisContext(path=Path("sub.html"), data=ev_sub, size=len(ev_sub), detected_type="html")
-    assert "HTML_EXTERNAL_REDIRECT" in {i.rule_id for i in pipe.analyze(ctx_sub)}
+    # 2. Localhost-subdomain and localhost:port@evil userinfo bypasses must still be caught
+    for name, url in (
+        ("sub.html", b"https://localhost.evil.invalid/login"),
+        ("uinfo.html", b"https://localhost:80@evil.invalid/login"),
+        ("uinfo127.html", b"https://127.0.0.1:443@evil.invalid/login"),
+    ):
+        ev_sub = b'<html><body onload="location.href=\'' + url + b'\'"></body></html>'
+        ctx_sub = AnalysisContext(path=Path(name), data=ev_sub, size=len(ev_sub), detected_type="html")
+        assert "HTML_EXTERNAL_REDIRECT" in {i.rule_id for i in pipe.analyze(ctx_sub)}, name
 
     # 3. Genuine localhost inline redirect stays clean
     ev_loc = b'<html><body onload="location.href=\'http://localhost:8080/app\'"></body></html>'
@@ -677,6 +717,17 @@ def test_html_inline_event_redirects_and_password_exfil_paths():
     ctx_cb = AnalysisContext(path=Path("cb.html"), data=benign_cb, size=len(benign_cb), detected_type="html")
     assert "HTML_CREDENTIAL_FORM" not in {i.rule_id for i in pipe.analyze(ctx_cb)}
 
+    # 7b. new Image without parens + multi-token autocomplete + localhost:port@evil exfil
+    phish_noparen = (
+        b'<html><body><input type="text" autocomplete="section-login current-password">'
+        b'<script>var i = new Image; i.src = "https://localhost:80@evil.invalid/steal";</script>'
+        b"</body></html>"
+    )
+    ctx_np = AnalysisContext(
+        path=Path("np.html"), data=phish_noparen, size=len(phish_noparen), detected_type="html"
+    )
+    assert "HTML_CREDENTIAL_FORM" in {i.rule_id for i in pipe.analyze(ctx_np)}
+
     benign_loc_pw = (
         b'<html><body><input name="passwd">'
         b'<script>var img = new Image(); img.src = "http://localhost/pixel.gif";</script>'
@@ -687,18 +738,28 @@ def test_html_inline_event_redirects_and_password_exfil_paths():
     )
     assert "HTML_CREDENTIAL_FORM" not in {i.rule_id for i in pipe.analyze(ctx_lpw)}
 
+    # Anti-FP: .action == comparison must not fire HTML_CREDENTIAL_FORM
+    benign_act_cmp = (
+        b'<html><body><form><input name="passwd"></form>'
+        b'<script>if (document.forms[0].action == "https://example.org/help") { console.log("ok"); }</script>'
+        b"</body></html>"
+    )
+    ctx_ac = AnalysisContext(
+        path=Path("ac.html"), data=benign_act_cmp, size=len(benign_act_cmp), detected_type="html"
+    )
+    assert "HTML_CREDENTIAL_FORM" not in {i.rule_id for i in pipe.analyze(ctx_ac)}
+
 
 def test_rtf_ignorable_group_with_nested_objdata_does_not_abort_stream():
     r"""F-06: {\*\junk \objdata 00} inside a real \objdata stream is ignored, preserving payload."""
     ole_payload = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64
     hex_ole = ole_payload.hex().encode("ascii")
-    rtf = (
-        b"{\\rtf1{\\objdata "
-        + hex_ole[:16]
-        + b"{\\*\\junk \\objdata 00}"
-        + hex_ole[16:]
-        + b"}}"
-    )
-    objs = list(iter_rtf_objects(rtf))
-    assert len(objs) == 1
-    assert objs[0][1] == ole_payload
+    for decoy in (
+        b"{\\*\\junk \\objdata 00}",
+        b"{\\*\\objdata 00}",
+        b"{\r\n\\*\\junk \\objdata 00}",
+    ):
+        rtf = b"{\\rtf1{\\objdata " + hex_ole[:16] + decoy + hex_ole[16:] + b"}}"
+        objs = list(iter_rtf_objects(rtf))
+        assert len(objs) == 1, decoy
+        assert objs[0][1] == ole_payload, decoy
