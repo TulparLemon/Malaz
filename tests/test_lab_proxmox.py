@@ -2704,3 +2704,23 @@ def test_lab003_agent_exec_wait_retries_transient_qga_timeout_only(monkeypatch: 
     with pytest.raises(run_lab_proxmox.ProxmoxApiError):
         client.agent_exec_wait(202, ["schtasks.exe"], timeout=10.0)
     assert calls_to["n"] == 4
+
+
+def test_proxmox_coordinated_timeout_and_sample_cap_defaults() -> None:
+    """Spec 018 § 7.4: default 35-min guest timeout (< 40-min dispatch < 45-min watchdog)
+    and clean-set-compatible sample caps."""
+    assert run_lab_proxmox.MAX_SAMPLES_HARD_CAP == 2000
+    args = run_lab_proxmox._parse_args(
+        [
+            "--staging-dir",
+            "s",
+            "--malaz-bundle-dir",
+            "b",
+            "--output-dir",
+            "o",
+            "--engine-profile",
+            "static_only",
+        ]
+    )
+    assert args.timeout_minutes == 35
+    assert args.max_samples_per_run == 1500

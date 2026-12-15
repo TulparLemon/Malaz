@@ -286,9 +286,7 @@ def test_compare_fail_closed_exit_2_gates(tmp_path):
     other_corpus = _write_run(tmp_path / "other_c", ok_files, manifest_sha256=_SHA_B)
     assert lab_compare.main(["--baseline", str(base), "--current", str(other_corpus)]) == 2
     assert (
-        lab_compare.main(
-            ["--baseline", str(base), "--current", str(other_corpus), "--allow-corpus-change"]
-        )
+        lab_compare.main(["--baseline", str(base), "--current", str(other_corpus), "--allow-corpus-change"])
         == 0
     )
 
@@ -569,12 +567,7 @@ def test_compare_blind_gate_pass_and_regression_codes(tmp_path, capsys):
 
     # Dryrun input without --allow-dryrun -> Exit 2
     dry_dir = _write_run(tmp_path / "bg_dry", base_files, manifest_sha256=msha, dryrun=True)
-    assert (
-        lab_compare.main(
-            ["--baseline", str(base_dir), "--current", str(dry_dir), "--blind-gate"]
-        )
-        == 2
-    )
+    assert lab_compare.main(["--baseline", str(base_dir), "--current", str(dry_dir), "--blind-gate"]) == 2
 
 
 def test_compare_blind_gate_fails_closed_on_empty_or_incomplete_split(tmp_path, capsys):
@@ -613,3 +606,220 @@ def test_compare_blind_gate_fails_closed_on_empty_or_incomplete_split(tmp_path, 
         captured = capsys.readouterr()
         assert captured.out == ""
         assert not out_json.exists()
+
+
+def test_clopper_pearson_interval_exact_reference_values():
+    """Exact 95% Clopper-Pearson CI matches known beta-quantile values & symmetry."""
+    from malaz.lab.report import clopper_pearson_interval
+
+    assert clopper_pearson_interval(0, 0) == (None, None)
+
+    lo0, hi0 = clopper_pearson_interval(0, 1000)
+    assert lo0 == 0.0
+    assert hi0 is not None and abs(hi0 - 0.00368208) < 1e-6
+
+    lo1, hi1 = clopper_pearson_interval(1, 1000)
+    assert lo1 is not None and abs(lo1 - 0.00002532) < 1e-6
+    assert hi1 is not None and abs(hi1 - 0.00555892) < 1e-6
+
+    lo5, hi5 = clopper_pearson_interval(5, 10)
+    assert lo5 is not None and hi5 is not None
+    assert abs(lo5 - 0.18708603) < 1e-6
+    assert abs(hi5 - 0.81291397) < 1e-6
+    assert abs((lo5 + hi5) - 1.0) < 1e-9
+
+    lo_full, hi_full = clopper_pearson_interval(10, 10)
+    assert hi_full == 1.0
+    assert lo_full is not None and abs(lo_full - 0.69150289) < 1e-6
+
+    # Exact symmetry: cp(k, n) == (1 - hi(n-k, n), 1 - lo(n-k, n))
+    lo_a, hi_a = clopper_pearson_interval(3, 40)
+    lo_b, hi_b = clopper_pearson_interval(37, 40)
+    assert lo_a is not None and hi_a is not None and lo_b is not None and hi_b is not None
+    assert abs(lo_a - (1.0 - hi_b)) < 1e-9
+    assert abs(hi_a - (1.0 - lo_b)) < 1e-9
+
+    with pytest.raises(ValueError):
+        clopper_pearson_interval(-1, 10)
+    with pytest.raises(ValueError):
+        clopper_pearson_interval(11, 10)
+    with pytest.raises(ValueError):
+        clopper_pearson_interval(0, 10, alpha=0.0)
+
+
+def test_fp_only_multi_run_aggregation_and_gate(tmp_path: Path):
+    """--fp-only aggregates disjoint clean sub-runs, computes Clopper-Pearson CI & enforces gate."""
+    sha_std = "a" * 64
+    sha_hard = "b" * 64
+
+    std_rows = [
+        _row(f"std_{i:03d}.pdf", "benign", "clean", "GREEN", split="test", ftype="pdf", family="benign")
+        for i in range(90)
+    ]
+    hard_rows_ok = [
+        _row(f"hard_{i:02d}.exe", "benign", "clean", "GREEN", split="test", ftype="pe", family="benign")
+        for i in range(9)
+    ] + [_row("hard_yel.exe", "benign", "flagged", "YELLOW", split="test", ftype="pe", family="benign")]
+
+    r_std = _write_run(tmp_path / "std", std_rows, manifest_sha256=sha_std, engine_profile="static_only")
+    r_hard = _write_run(
+        tmp_path / "hard", hard_rows_ok, manifest_sha256=sha_hard, engine_profile="static_only"
+    )
+
+    out_json = tmp_path / "fp_ok.json"
+    out_md = tmp_path / "fp_ok.md"
+    out_pub = tmp_path / "fp_pub.md"
+    rc = lab_compare.main(
+        [
+            "--fp-only",
+            "--current",
+            str(r_std),
+            "--current",
+            str(r_hard),
+            "--json",
+            str(out_json),
+            "--markdown",
+            str(out_md),
+            "--public-summary",
+            str(out_pub),
+        ]
+    )
+    assert rc == 0
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert doc["mode"] == "fp_only"
+    assert doc["passed"] is True
+    assert doc["current"]["run_count"] == 2
+    assert doc["current"]["malicious_total"] == 0
+    assert doc["current"]["benign_total"] == 100
+    assert doc["current"]["benign_clean"] == 99
+    assert doc["current"]["benign_fp_red"] == 0
+    assert doc["current"]["benign_fp_yellow"] == 1
+    assert doc["delta"]["delta_unchecked"] == 0
+    lo_r, hi_r = doc["current"]["fp_red_ci_clopper_pearson"]
+    assert lo_r == 0.0 and abs(hi_r - 0.03621669) < 1e-5
+    # Public summary must not leak sample names
+    pub_text = out_pub.read_text(encoding="utf-8")
+    assert "hard_yel.exe" not in pub_text
+    assert "95% Clopper-Pearson CI" in pub_text
+
+    # 2 YELLOW FPs -> FAIL (Exit 1, FP_YELLOW_EXCEEDED)
+    hard_rows_2y = list(hard_rows_ok)
+    hard_rows_2y[0] = _row(
+        "hard_00.exe", "benign", "flagged", "YELLOW", split="test", ftype="pe", family="benign"
+    )
+    r_hard_2y = _write_run(
+        tmp_path / "hard_2y", hard_rows_2y, manifest_sha256=sha_hard, engine_profile="static_only"
+    )
+    out_2y = tmp_path / "fp_2y.json"
+    assert (
+        lab_compare.main(
+            ["--fp-only", "--current", str(r_std), "--current", str(r_hard_2y), "--json", str(out_2y)]
+        )
+        == 1
+    )
+    doc_2y = json.loads(out_2y.read_text(encoding="utf-8"))
+    assert doc_2y["passed"] is False
+    assert "FP_YELLOW_EXCEEDED" in doc_2y["gate_codes"]
+
+    # 1 RED FP -> FAIL (Exit 1, FP_RED_EXCEEDED)
+    hard_rows_red = list(hard_rows_ok)
+    hard_rows_red[0] = _row(
+        "hard_00.exe", "benign", "flagged", "RED", split="test", ftype="pe", family="benign"
+    )
+    r_hard_red = _write_run(
+        tmp_path / "hard_red", hard_rows_red, manifest_sha256=sha_hard, engine_profile="static_only"
+    )
+    out_red = tmp_path / "fp_red.json"
+    assert (
+        lab_compare.main(
+            ["--fp-only", "--current", str(r_std), "--current", str(r_hard_red), "--json", str(out_red)]
+        )
+        == 1
+    )
+    assert "FP_RED_EXCEEDED" in json.loads(out_red.read_text(encoding="utf-8"))["gate_codes"]
+
+
+def test_fp_only_unchecked_and_fail_closed_guards(tmp_path: Path):
+    """--fp-only enforces delta_unchecked==0 in static_only & rejects duplicate/overlapping sub-runs."""
+    sha1 = "c" * 64
+    sha2 = "d" * 64
+
+    clean_row = _row("ok.pdf", "benign", "clean", "GREEN", split="test", ftype="pdf", family="benign")
+    unch_row = {
+        **_row("skip.exe", "benign", "unchecked", "GREEN", split="test", ftype="pe", family="benign"),
+        "rules": ["AV_SKIPPED", "CLAMAV_CLEAN"],
+        "unchecked": True,
+    }
+
+    # static_only with unchecked > 0 -> FAIL (Exit 1, UNCHECKED_INCREASE)
+    r_stat_unch = _write_run(
+        tmp_path / "stat_unch", [clean_row, unch_row], manifest_sha256=sha1, engine_profile="static_only"
+    )
+    out_su = tmp_path / "su.json"
+    assert lab_compare.main(["--fp-only", "--current", str(r_stat_unch), "--json", str(out_su)]) == 1
+    doc_su = json.loads(out_su.read_text(encoding="utf-8"))
+    assert "UNCHECKED_INCREASE" in doc_su["gate_codes"]
+    assert doc_su["current"]["unchecked_by_rule"] == {"AV_SKIPPED": 1}
+
+    # with_av standalone with AV_SKIPPED -> PASS (reported), unless --fail-on-unchecked or baseline delta > 0
+    r_av_1 = _write_run(
+        tmp_path / "av1", [clean_row, unch_row], manifest_sha256=sha1, engine_profile="with_av"
+    )
+    assert (
+        lab_compare.main(["--fp-only", "--current", str(r_av_1), "--json", str(tmp_path / "av1.json")]) == 0
+    )
+    assert (
+        lab_compare.main(
+            [
+                "--fp-only",
+                "--current",
+                str(r_av_1),
+                "--fail-on-unchecked",
+                "--json",
+                str(tmp_path / "av1_strict.json"),
+            ]
+        )
+        == 1
+    )
+
+    # Baseline comparison in with_av: unchecked grows 0 -> 1 -> FAIL (Exit 1)
+    r_av_base = _write_run(
+        tmp_path / "av_base",
+        [clean_row, _row("skip.exe", "benign", "clean", "GREEN", split="test", ftype="pe", family="benign")],
+        manifest_sha256=sha1,
+        engine_profile="with_av",
+    )
+    assert (
+        lab_compare.main(
+            [
+                "--fp-only",
+                "--baseline",
+                str(r_av_base),
+                "--current",
+                str(r_av_1),
+                "--json",
+                str(tmp_path / "av_cmp.json"),
+            ]
+        )
+        == 1
+    )
+
+    # Fail-closed Exit 2: duplicate manifest_sha256 across sub-runs (prevents CI inflation)
+    r_dup = _write_run(tmp_path / "dup", [clean_row], manifest_sha256=sha1, engine_profile="static_only")
+    assert lab_compare.main(["--fp-only", "--current", str(r_dup), "--current", str(r_dup)]) == 2
+
+    # Fail-closed Exit 2: overlapping sample name across distinct manifests
+    r_ov = _write_run(tmp_path / "ov", [clean_row], manifest_sha256=sha2, engine_profile="static_only")
+    assert lab_compare.main(["--fp-only", "--current", str(r_dup), "--current", str(r_ov)]) == 2
+
+    # Fail-closed Exit 2: conflicting --fp-only + --blind-gate
+    assert lab_compare.main(["--fp-only", "--blind-gate", "--current", str(r_dup)]) == 2
+
+    # Fail-closed Exit 2: 0 benign samples
+    r_mal_only = _write_run(
+        tmp_path / "mal_only",
+        [_row("m1.pdf", "malicious", "detected", "RED", split="test", ftype="pdf", family="Emotet")],
+        manifest_sha256=sha1,
+        engine_profile="static_only",
+    )
+    assert lab_compare.main(["--fp-only", "--current", str(r_mal_only)]) == 2
