@@ -177,8 +177,8 @@ _DYNAMIC_EXEC_SINK_RE = re.compile(
     r"(?<![A-Za-z0-9_$.])"
     r"(?:eval\s*\(|new\s+Function\s*\(|document\s*\.\s*write(?:ln)?\s*\(|"
     r"(?:(?:window|document|top|self|parent)\s*\.\s*)?location(?:\s*\.\s*(?:href|replace|assign))?\s*(?:=|\()|"
-    r"\.\s*innerHTML\s*=|\.\s*insertAdjacentHTML\s*\(|"
-    r"ActiveXObject\s*\(|WScript\s*\.)",
+    r"ActiveXObject\s*\(|WScript\s*\.)"
+    r"|\.\s*innerHTML\s*\+?=(?!=)|\.\s*insertAdjacentHTML\s*\(",
     re.IGNORECASE,
 )
 _OBF_ATOB_LONG_RE = re.compile(

@@ -170,7 +170,7 @@ def _extract_objdata_hex(
             i += 1
             continue
         if b == ord("\\"):
-            if _OBJDATA_START_RE.match(data, i) is not None:
+            if ignore_depth == 0 and _OBJDATA_START_RE.match(data, i) is not None:
                 return bytes(hex_chars), i, oversize
             i = _skip_rtf_control(data, i, n)
             continue

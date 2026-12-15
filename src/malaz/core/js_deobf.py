@@ -709,6 +709,9 @@ def _decode_split_join_literals(
     pos = 0
     n = len(text)
     high_conf = False
+    planned_cursor = 0
+    planned_out_len = 0
+    limit_hit = False
 
     while pos < n:
         idx = text.find(marker, pos)
@@ -771,9 +774,27 @@ def _decode_split_join_literals(
                                     if after_j < n and text[after_j] == ")":
                                         splits = raw_str.count(delim)
                                         if splits >= 2:
+                                            prefix_len = q_start - planned_cursor
+                                            rebuilt_est = len(raw_str) + splits * (
+                                                len(join_sep) - len(delim)
+                                            )
+                                            if (
+                                                planned_out_len + prefix_len + rebuilt_est + 2
+                                                > max_output
+                                            ):
+                                                limit_hit = True
+                                                break
                                             rebuilt = join_sep.join(raw_str.split(delim))
                                             merged = json.dumps(rebuilt)
+                                            if (
+                                                planned_out_len + prefix_len + len(merged)
+                                                > max_output
+                                            ):
+                                                limit_hit = True
+                                                break
                                             edits.append((q_start, after_j + 1, merged))
+                                            planned_out_len += prefix_len + len(merged)
+                                            planned_cursor = after_j + 1
                                             if splits >= 6 and join_sep == "":
                                                 high_conf = True
                                             matched_end = after_j + 1
@@ -781,12 +802,11 @@ def _decode_split_join_literals(
         pos = matched_end if matched_end != -1 else idx + len(marker)
 
     if not edits:
-        return text, False, False, False
+        return text, False, False, limit_hit
 
     out: list[str] = []
     out_len = 0
     cursor = 0
-    limit_hit = False
     for start, end, repl in edits:
         prefix = text[cursor:start]
         if out_len + len(prefix) + len(repl) > max_output:
@@ -834,6 +854,7 @@ def _decode_dean_edwards_packer(
 
     for m in _DEAN_EDWARDS_HEAD_RE.finditer(text):
         if len(unpacked_chunks) >= _DEAN_MAX_BLOCKS:
+            limit_hit = True
             break
         # Find matching closing '}' of function body bounded within 2048 chars,
         # skipping quoted strings so '{' / '}' inside strings do not miscount.
@@ -916,15 +937,44 @@ def _decode_dean_edwards_packer(
         if not lookup:
             continue
 
-        def _sub_tok(tok: re.Match[str], table: dict[str, str] = lookup) -> str:
-            return table.get(tok.group(0), tok.group(0))
-
-        unpacked = _DEAN_WORD_RE.sub(_sub_tok, payload)
-        if unpacked_len + len(unpacked) + (1 if unpacked_chunks else 0) > max_output:
+        sep_cost = 1 if unpacked_chunks else 0
+        block_budget = max_output - unpacked_len - sep_cost
+        if block_budget <= 0:
             limit_hit = True
             break
-        unpacked_chunks.append(unpacked)
-        unpacked_len += len(unpacked) + (1 if len(unpacked_chunks) > 1 else 0)
+
+        parts: list[str] = []
+        block_len = 0
+        last = 0
+        block_exceeded = False
+        for tok in _DEAN_WORD_RE.finditer(payload):
+            start, end = tok.span()
+            gap_len = start - last
+            word = tok.group(0)
+            repl = lookup.get(word, word)
+            if block_len + gap_len + len(repl) > block_budget:
+                block_exceeded = True
+                break
+            if gap_len:
+                parts.append(payload[last:start])
+            parts.append(repl)
+            block_len += gap_len + len(repl)
+            last = end
+
+        if not block_exceeded:
+            tail_len = len(payload) - last
+            if block_len + tail_len > block_budget:
+                block_exceeded = True
+            elif tail_len:
+                parts.append(payload[last:])
+                block_len += tail_len
+
+        if block_exceeded:
+            limit_hit = True
+            break
+
+        unpacked_chunks.append("".join(parts))
+        unpacked_len += block_len + sep_cost
 
     if not unpacked_chunks:
         return text, False, limit_hit
@@ -932,13 +982,12 @@ def _decode_dean_edwards_packer(
     unpacked_all = "\n".join(unpacked_chunks)
     if len(unpacked_all) >= max_output:
         return unpacked_all[:max_output], True, True
-    combined = text + "\n" + unpacked_all
-    if len(combined) > max_output:
+    if len(text) + 1 + len(unpacked_all) > max_output:
         prefix_budget = max_output - len(unpacked_all) - 1
         if prefix_budget <= 0:
             return unpacked_all, True, True
         return text[:prefix_budget] + "\n" + unpacked_all, True, True
-    return combined, True, limit_hit
+    return text + "\n" + unpacked_all, True, limit_hit
 
 
 def _run_js_single_pass(
