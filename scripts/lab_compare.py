@@ -320,7 +320,7 @@ def render_public_summary(comp: dict[str, Any]) -> str:
 
 
 def _parse_entry_rules(entry: dict[str, Any]) -> list[str]:
-    """Validate entry['rules'] fail-closed (None -> []; non-list -> CompareInputError)."""
+    """Validate entry['rules'] fail-closed (None -> []; non-list or non-str items -> CompareInputError)."""
     rules_raw = entry.get("rules")
     if rules_raw is None:
         return []
@@ -329,13 +329,15 @@ def _parse_entry_rules(entry: dict[str, Any]) -> list[str]:
             f"Ungueltiges 'rules'-Feld (Liste erwartet) fuer Sample {entry.get('name')!r}: "
             f"{type(rules_raw).__name__}"
         )
-    return [str(r) for r in rules_raw]
-
-
-def _entry_unchecked_rules(entry: dict[str, Any]) -> list[str]:
-    """Return deduplicated unchecked/incomplete rule IDs recorded on a report entry."""
-    rules_list = _parse_entry_rules(entry)
-    return list(dict.fromkeys(r for r in rules_list if is_unchecked_rule(r)))
+    parsed: list[str] = []
+    for idx, item in enumerate(rules_raw):
+        if not isinstance(item, str) or not item.strip():
+            raise CompareInputError(
+                f"Ungueltiger Eintrag in 'rules'[{idx}] (nicht-leerer String erwartet) "
+                f"fuer Sample {entry.get('name')!r}: {item!r}"
+            )
+        parsed.append(item)
+    return parsed
 
 
 def _is_entry_unchecked(entry: dict[str, Any], matched_rules: list[str]) -> bool:
@@ -641,12 +643,19 @@ def evaluate_fp_only(
 
     enforce_zero_unchecked = curr["engine_profile"] == "static_only" or fail_on_unchecked
     enforce_unchecked_delta = base is not None
-    if (enforce_unchecked_delta and delta_unchecked > 0) or (
-        enforce_zero_unchecked and curr["unchecked"] > 0
-    ):
-        reasons.append(
-            f"unchecked={curr['unchecked']}, delta_unchecked={delta_unchecked:+d} (> 0)"
-        )
+    delta_unchecked_failed = enforce_unchecked_delta and delta_unchecked > 0
+    zero_unchecked_failed = enforce_zero_unchecked and curr["unchecked"] > 0
+    if delta_unchecked_failed or zero_unchecked_failed:
+        if delta_unchecked_failed and zero_unchecked_failed:
+            reasons.append(
+                f"unchecked={curr['unchecked']} (> 0), delta_unchecked={delta_unchecked:+d} (> 0)"
+            )
+        elif delta_unchecked_failed:
+            reasons.append(
+                f"unchecked={curr['unchecked']}, delta_unchecked={delta_unchecked:+d} (> 0)"
+            )
+        else:
+            reasons.append(f"unchecked={curr['unchecked']} (> 0)")
         codes.append("UNCHECKED_INCREASE")
     if delta_missing > 0:
         reasons.append(f"delta_missing={delta_missing:+d} (> 0)")
@@ -974,7 +983,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--fail-on-unchecked",
         action="store_true",
-        help="Enforce unchecked == 0 in standalone --fp-only even for AV profiles",
+        help="Enforce unchecked == 0 in --fp-only even for AV profiles",
     )
     return ap.parse_args(argv)
 

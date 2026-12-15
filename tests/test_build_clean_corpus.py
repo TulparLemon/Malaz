@@ -372,6 +372,8 @@ def test_zip_generators_are_deterministic_across_wall_clock_time(
             for zi in infos:
                 assert zi.date_time == (2026, 1, 1, 0, 0, 0)
                 assert zi.compress_type == zipfile.ZIP_DEFLATED
+                assert zi.create_system == 3
+                assert zi.external_attr == (0o600 << 16)
 
 
 def test_vendor_group_prevents_libs_git_and_numbered_series_leakage() -> None:

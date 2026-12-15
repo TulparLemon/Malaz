@@ -458,8 +458,9 @@ _ZIP_FIXED_DATE_TIME: tuple[int, int, int, int, int, int] = (2026, 1, 1, 0, 0, 0
 
 
 def _zip_writestr(zf: zipfile.ZipFile, name: str, data: str | bytes) -> None:
-    """Write a deterministic ZIP entry with fixed timestamp and DEFLATE compression."""
+    """Write a cross-OS deterministic ZIP entry with fixed timestamp and DEFLATE compression."""
     zinfo = zipfile.ZipInfo(filename=name, date_time=_ZIP_FIXED_DATE_TIME)
+    zinfo.create_system = 3  # UNIX (matches POSIX external_attr across Windows/Linux)
     zinfo.compress_type = zipfile.ZIP_DEFLATED
     zinfo.external_attr = 0o600 << 16
     zf.writestr(zinfo, data, compress_type=zipfile.ZIP_DEFLATED)

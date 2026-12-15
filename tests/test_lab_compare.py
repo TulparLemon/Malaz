@@ -1043,6 +1043,49 @@ def test_fp_only_fail_closed_mixed_av_mismatch_empty_name_and_baseline_order(tmp
     u_strict_doc = json.loads(u_strict_json.read_text(encoding="utf-8"))
     assert u_strict_doc["thresholds"]["enforce_zero_unchecked"] is True
     assert u_strict_doc["thresholds"]["enforce_unchecked_delta"] is True
+    assert u_strict_doc["gate_reasons"] == ["unchecked=1 (> 0)"]
+
+    # Decreasing unchecked (2 -> 1, delta=-1) with --fail-on-unchecked
+    # must not report bogus "delta_unchecked=-1 (> 0)"
+    u2_base = _write_run(
+        tmp_path / "u2_base",
+        [
+            _row("u1.exe", "benign", "unchecked", "YELLOW", split="test", ftype="pe", family="benign"),
+            _row("u2.exe", "benign", "unchecked", "YELLOW", split="test", ftype="pe", family="benign"),
+        ],
+        manifest_sha256=sha1,
+        engine_profile="with_av",
+        av_engines="defender+clamav",
+    )
+    u2_curr = _write_run(
+        tmp_path / "u2_curr",
+        [
+            _row("u1.exe", "benign", "unchecked", "YELLOW", split="test", ftype="pe", family="benign"),
+            _row("u2.exe", "benign", "clean", "GREEN", split="test", ftype="pe", family="benign"),
+        ],
+        manifest_sha256=sha1,
+        engine_profile="with_av",
+        av_engines="defender+clamav",
+    )
+    u2_strict_json = tmp_path / "u2_strict.json"
+    assert (
+        lab_compare.main(
+            [
+                "--fp-only",
+                "--baseline",
+                str(u2_base),
+                "--current",
+                str(u2_curr),
+                "--fail-on-unchecked",
+                "--json",
+                str(u2_strict_json),
+            ]
+        )
+        == 1
+    )
+    u2_strict_doc = json.loads(u2_strict_json.read_text(encoding="utf-8"))
+    assert u2_strict_doc["delta"]["delta_unchecked"] == -1
+    assert u2_strict_doc["gate_reasons"] == ["unchecked=1 (> 0)"]
 
     # 9. Defense-in-depth: render_fp_only_public_summary rejects dryrun=True
     r_dry = _write_run(
@@ -1092,6 +1135,22 @@ def test_fp_only_fail_closed_mixed_av_mismatch_empty_name_and_baseline_order(tmp
     assert lab_compare.main(["--fp-only", "--current", str(r_none_rules), "--json", str(none_json)]) == 0
     none_doc = json.loads(none_json.read_text(encoding="utf-8"))
     assert none_doc["current"]["flagged_samples"][0]["rules"] == []
+
+    # 11. Malformed non-string or blank elements inside a 'rules' list -> fail-closed Exit 2
+    for label, bad_rules, status, verdict in (
+        ("dict_elem_clean", [{"rule": "AV_SKIPPED"}], "clean", "GREEN"),
+        ("int_elem_flagged", [123], "flagged", "YELLOW"),
+        ("none_elem_flagged", [None], "flagged", "YELLOW"),
+        ("blank_elem_flagged", ["   "], "flagged", "YELLOW"),
+    ):
+        bad_row = {
+            **_row(f"{label}.exe", "benign", status, verdict, split="test", ftype="pe", family="benign"),
+            "rules": bad_rules,
+        }
+        r_bad_elem = _write_run(
+            tmp_path / label, [b1, bad_row], manifest_sha256=sha1, engine_profile="static_only"
+        )
+        assert lab_compare.main(["--fp-only", "--current", str(r_bad_elem)]) == 2
 
 
 def test_cli_help_renders_cleanly(capsys: pytest.CaptureFixture[str]) -> None:
