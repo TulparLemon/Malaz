@@ -27,6 +27,7 @@ import _public_tree_policy  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_SECRET_SCAN_BYTES = 4 * 1024 * 1024  # 4 MiB fail-closed ceiling
+MAX_ML_MODEL_BYTES = 3 * 1024 * 1024  # 3 MiB hard cap for bundled .npz ML models
 
 ALLOWED_ROOT_FILES = {
     ".coverage",
@@ -114,6 +115,7 @@ SKIP_BINARY_SUFFIXES = {
     ".ico",
     ".jpeg",
     ".jpg",
+    ".npz",
     ".otf",
     ".pdf",
     ".png",
@@ -214,6 +216,29 @@ def check_branch(repo: Path) -> list[str]:
     return []
 
 
+def _candidate_blob_size(git: str, repo: Path, rel_clean: str, *, staged_only: bool) -> int | None:
+    if staged_only:
+        proc = subprocess.run(
+            [git, "-C", str(repo), "cat-file", "-s", f":{rel_clean}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        try:
+            return int(proc.stdout.strip())
+        except ValueError:
+            return None
+    path = repo / rel_clean
+    try:
+        return path.stat().st_size if path.is_file() else None
+    except OSError:
+        return None
+
+
 def _read_candidate_bytes(
     git: str, repo: Path, rel_clean: str, *, staged_only: bool
 ) -> tuple[bytes | None, str | None]:
@@ -295,6 +320,21 @@ def check_secrets(repo: Path, *, staged_only: bool) -> list[str]:
                 problems.append(f"Verbotene Key-/Env-Datei im Git-Index: '{rel_clean}'")
 
         suffix = Path(rel_clean).suffix.lower()
+        if suffix == ".npz":
+            if not rel_clean.startswith("rules/models/"):
+                problems.append(
+                    f"Unerwartetes .npz-Artefakt ausserhalb rules/models/: '{rel_clean}'"
+                )
+            else:
+                model_size = _candidate_blob_size(git, repo, rel_clean, staged_only=staged_only)
+                if model_size is None:
+                    problems.append(f"Konnte Groesse von '{rel_clean}' nicht bestimmen")
+                elif model_size > MAX_ML_MODEL_BYTES:
+                    problems.append(
+                        f"ML-Modell '{rel_clean}' ueberschreitet das 3-MiB-Limit "
+                        f"({model_size} > {MAX_ML_MODEL_BYTES} Bytes)"
+                    )
+            continue
         if suffix in SKIP_BINARY_SUFFIXES:
             continue
 

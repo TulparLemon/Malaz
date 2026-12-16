@@ -464,3 +464,74 @@ def test_build_clean_corpora_opsec_failure_writes_no_files(tmp_path: Path) -> No
             min_vb100_files=1,
         )
     assert not out_dir.exists()
+
+
+def test_vb100_only_exclude_manifest_and_seed_synthetics(tmp_path: Path) -> None:
+    """Spec 021b: --exclude-manifest, --vb100-only & --seed synthetics yield 0 overlap."""
+    from scripts import build_clean_corpus as bcc
+
+    cands_v1 = bcc._generate_deterministic_clean_candidates(
+        counts_by_cat={"pdf_real": 8, "html_svg": 8},
+        seed="malaz-qa005-v1",
+    )
+    out1 = tmp_path / "run_v1"
+    doc1 = bcc.build_clean_corpora(
+        out1,
+        cands_v1,
+        seed="malaz-qa005-v1",
+        cal_targets={"pdf_real": 2, "html_svg": 2},
+        vb100_targets={"pdf_real": 4, "html_svg": 4},
+        min_cal_files=2,
+        min_vb100_files=4,
+    )
+    m1 = out1 / "build_manifest.json"
+    assert m1.is_file()
+
+    # Second run with new seed + --exclude-manifest + --vb100-only must have 0 overlap
+    cands_v2 = cands_v1 + bcc._generate_deterministic_clean_candidates(
+        counts_by_cat={"pdf_real": 8, "html_svg": 8},
+        seed="malaz-det006b-v2",
+    )
+    out2 = tmp_path / "run_v2"
+    doc2 = bcc.build_clean_corpora(
+        out2,
+        cands_v2,
+        seed="malaz-det006b-v2",
+        vb100_targets={"pdf_real": 6, "html_svg": 6},
+        min_vb100_files=8,
+        exclude_manifests=[m1],
+        vb100_only=True,
+        vb100_name="clean-vb100-v2",
+    )
+    assert not (out2 / "clean-cal-v1").exists()
+    assert (out2 / "clean-vb100-v2").is_dir()
+    v1_hashes = {r["sha256"] for r in doc1["clean_cal_v1"]["files"] + doc1["clean_vb100_v1"]["files"]}
+    v1_vgs = {r["vendor_group"] for r in doc1["clean_cal_v1"]["files"] + doc1["clean_vb100_v1"]["files"]}
+    v2_hashes = {r["sha256"] for r in doc2["clean_vb100_v1"]["files"]}
+    v2_vgs = {r["vendor_group"] for r in doc2["clean_vb100_v1"]["files"]}
+    assert not (v1_hashes & v2_hashes)
+    assert not (v1_vgs & v2_vgs)
+    assert doc2["exclusion_and_unsigned_audit"]["excluded_manifests_count"] == 1
+
+
+def test_verify_unsigned_pe_counts_fails_closed_on_powershell_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec 021b: Authenticode verification failure must fail closed when unsigned quota > 0."""
+    from types import SimpleNamespace
+
+    from scripts import build_clean_corpus as bcc
+
+    pe_dir = tmp_path / "pe_oss_unsigned"
+    pe_dir.mkdir()
+    (pe_dir / "sample.exe").write_bytes(b"MZ" + b"\x00" * 64)
+    records = [{"name": "sample.exe", "category": "pe_oss_unsigned", "tier": "std"}]
+
+    monkeypatch.setattr(bcc.shutil, "which", lambda _name: "powershell.exe")
+    monkeypatch.setattr(
+        bcc.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr="err"),
+    )
+    with pytest.raises(bcc.BuildCorpusError, match="Authenticode"):
+        bcc._verify_unsigned_pe_counts(tmp_path, records, require_verified=True)

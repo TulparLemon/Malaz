@@ -162,7 +162,7 @@ def test_smoke_build_honours_cli_exit_code(tmp_path, monkeypatch, returncode, ex
             return SimpleNamespace(returncode=0, stdout="2.1\n", stderr="")
         return SimpleNamespace(
             returncode=returncode,
-            stdout="PDF_OBJSTM\n",
+            stdout="[GRÜN] PDF_OBJSTM\n",
             stderr="",
         )
 
@@ -251,6 +251,58 @@ def test_smoke_build_accepts_static_only_av_skips_and_rejects_internal_stage_err
     # (g) Ignored --static-only leaking AV_CLEAN on exit 3 -> exit 1
     av_leak = healthy_static_stdout + "    - [Hinweis] AV_CLEAN: sauber\n"
     monkeypatch.setattr(smoke_build.subprocess, "run", make_runner(3, av_leak))
+    assert smoke_build.main(["--exe", str(exe)]) == 1
+
+
+@pytest.mark.parametrize(
+    "bad_rule", ["PE_ML_UNAVAILABLE", "PE_ML_SKIPPED", "PE_ML_HIGH", "PE_ML_SUSPICIOUS"]
+)
+def test_smoke_build_rejects_pe_ml_unavailable_or_fp(tmp_path, monkeypatch, bad_rule):
+    """Spec 021b: smoke_build must fail if benign PE probe or self-scan emits PE-ML error/FP."""
+    exe = tmp_path / "Malaz.exe"
+    exe.write_bytes(b"stub")
+    monkeypatch.setattr(smoke_build, "make_pdf", lambda path: path.write_bytes(b"%PDF-1.7\n"))
+
+    def fake_run(command, **kwargs):
+        if "--version" in command:
+            return SimpleNamespace(returncode=0, stdout="2.1\n", stderr="")
+        target = str(command[-1])
+        if target.endswith("benign_probe.exe"):
+            return SimpleNamespace(returncode=0, stdout=f"[GRÜN] {bad_rule}\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="[GRÜN] PDF_OBJSTM\n", stderr="")
+
+    monkeypatch.setattr(smoke_build.subprocess, "run", fake_run)
+    assert smoke_build.main(["--exe", str(exe)]) == 1
+
+
+def test_smoke_build_rejects_self_scan_crash_or_probe_nonzero_rc(tmp_path, monkeypatch):
+    """Spec 021b: smoke_build must fail if self-scan crashes silently or PE probe exits nonzero."""
+    exe = tmp_path / "Malaz.exe"
+    exe.write_bytes(b"stub")
+    monkeypatch.setattr(smoke_build, "make_pdf", lambda path: path.write_bytes(b"%PDF-1.7\n"))
+
+    # Case 1: Malaz.exe self-scan crashes (RC=-11, empty output)
+    def fake_crash_self(command, **kwargs):
+        if "--version" in command:
+            return SimpleNamespace(returncode=0, stdout="2.1\n", stderr="")
+        target = str(command[-1])
+        if target == str(exe):
+            return SimpleNamespace(returncode=-11, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="[GRÜN] PDF_OBJSTM\n", stderr="")
+
+    monkeypatch.setattr(smoke_build.subprocess, "run", fake_crash_self)
+    assert smoke_build.main(["--exe", str(exe)]) == 1
+
+    # Case 2: benign_probe.exe exits with unexpected RC=2 despite printing [GRÜN]
+    def fake_probe_rc2(command, **kwargs):
+        if "--version" in command:
+            return SimpleNamespace(returncode=0, stdout="2.1\n", stderr="")
+        target = str(command[-1])
+        if target.endswith("benign_probe.exe"):
+            return SimpleNamespace(returncode=2, stdout="[GRÜN]\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="[GRÜN] PDF_OBJSTM\n", stderr="")
+
+    monkeypatch.setattr(smoke_build.subprocess, "run", fake_probe_rc2)
     assert smoke_build.main(["--exe", str(exe)]) == 1
 
 

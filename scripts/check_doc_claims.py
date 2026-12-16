@@ -102,7 +102,11 @@ def _code_text() -> str:
     chunks: list[str] = []
     for pattern in CODE_GLOBS:
         for path in ROOT.glob(pattern):
-            if path.is_file() and "__pycache__" not in path.parts:
+            if (
+                path.is_file()
+                and "__pycache__" not in path.parts
+                and path.suffix.lower() != ".npz"
+            ):
                 try:
                     chunks.append(path.read_text(encoding="utf-8", errors="replace"))
                 except OSError:

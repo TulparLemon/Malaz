@@ -504,3 +504,42 @@ def test_repo_hygiene_gate_allows_code_signing_policy_in_root(tmp_path: Path) ->
         capture_output=True,
     )
     assert hygiene.run_checks(tmp_path, scan_all=True) == []
+
+
+def test_repo_hygiene_enforces_npz_location_and_3mib_cap(tmp_path: Path) -> None:
+    """Spec 021b: .npz allowed only under rules/models/ and strictly <= 3 MiB."""
+    import subprocess
+
+    from scripts import repo_hygiene_gate
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = repo_hygiene_gate._git_exe(repo_hygiene_gate.ROOT)
+    subprocess.run([git, "init", "-q"], cwd=repo, check=True)
+    subprocess.run([git, "config", "user.email", "ci@example.invalid"], cwd=repo, check=True)
+    subprocess.run([git, "config", "user.name", "CI"], cwd=repo, check=True)
+
+    # 1. Valid small .npz under rules/models/ passes
+    models = repo / "rules" / "models"
+    models.mkdir(parents=True)
+    small = models / "ok.npz"
+    small.write_bytes(b"PK\x03\x04" + b"\x00" * 64)
+    subprocess.run([git, "add", "rules/models/ok.npz"], cwd=repo, check=True)
+    assert repo_hygiene_gate.check_secrets(repo, staged_only=True) == []
+
+    # 2. Oversized .npz (> 3 MiB) under rules/models/ is rejected
+    big = models / "big.npz"
+    big.write_bytes(b"\x00" * (repo_hygiene_gate.MAX_ML_MODEL_BYTES + 1))
+    subprocess.run([git, "add", "rules/models/big.npz"], cwd=repo, check=True)
+    problems = repo_hygiene_gate.check_secrets(repo, staged_only=True)
+    assert any("3-MiB-Limit" in p for p in problems)
+    subprocess.run([git, "reset", "-q", "rules/models/big.npz"], cwd=repo, check=True)
+    big.unlink()
+
+    # 3. .npz outside rules/models/ is rejected
+    stray = repo / "src" / "stray.npz"
+    stray.parent.mkdir(parents=True)
+    stray.write_bytes(b"PK\x03\x04")
+    subprocess.run([git, "add", "src/stray.npz"], cwd=repo, check=True)
+    problems2 = repo_hygiene_gate.check_secrets(repo, staged_only=True)
+    assert any("ausserhalb rules/models/" in p for p in problems2)

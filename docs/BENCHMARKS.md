@@ -27,11 +27,11 @@ The block below is generated and verified automatically by `python scripts/run_c
 - **Profile:** `deterministic_static_only` (offline, no external AV/CLI subprocesses)
 - **Active engines:** `static_pipelines`, `yara_builtin`
 - **Intentionally disabled/pinned engines:** `windows_defender`, `clamav`, `7zip`, `die`, `capa`, `user_threat_intel_feeds`
-- **Registered mutation checks:** 55 (verified separately in CI via `scripts/check_tests_bite.py`)
+- **Registered mutation checks:** 60 (verified separately in CI via `scripts/check_tests_bite.py`)
 
 | Synthetic Corpus | Files | RED | YELLOW | GREEN | Crashes | Unexpected Incomplete | Key Rates (denominator = all files) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| Malicious fixtures (`scripts/make_test_corpus_extended.py`) | 69 | 25 | 23 | 21 | 0 | 0 | 69.6% flagged (`RED+YELLOW`), 36.2% `RED` |
+| Malicious fixtures (`scripts/make_test_corpus_extended.py`) | 69 | 25 | 32 | 12 | 0 | 0 | 82.6% flagged (`RED+YELLOW`), 36.2% `RED` |
 | Benign fixtures (`scripts/make_benign_corpus.py`) | 28 | 0 | 0 | 28 | 0 | 0 | 0.0% `RED` FP, 0.0% `YELLOW` |
 | Broad corpus v2 - malicious (`scripts/make_corpus_v2.py`) | 283 | 178 | 105 | 0 | 0 | 0 | 100.0% flagged (`RED+YELLOW`), 62.9% `RED` |
 | Broad corpus v2 - benign (`scripts/make_corpus_v2.py`) | 136 | 0 | 0 | 136 | 0 | 0 | 0.0% `RED` FP, 0.0% `YELLOW` |
@@ -122,3 +122,48 @@ Evaluated on commit `4f941ce` (air-gapped Windows 11 24H2 KVM VM, `scripts/lab_c
 | `clean-vb100-v1` (Blind Single-Shot, aggregated `std` 860 + `hardpe` 150) | `static_only` | **1,010** (`696.2 MiB`, 471; incl. 150 PEs `2-10 MiB`) | **0 / 1,010 (0.00%, `[0.00%, 0.36%]`)** | 23 / 1,010 (2.28%, `[1.45%, 3.40%]`) | **0 (`+0`)** | 25.7 min (`14.9 + 10.8`) |
 
 - **Transparent FP analysis (`clean-vb100-v1`, `static_only`):** Zero `RED` false positives across 1,010 diverse benign files (including 452 Windows/OSS PEs of which 150 are `2-10 MiB` Hard-Benign binaries, 102 PDFs, 66 JS files, 52 HTML files, 37 PowerShell scripts, 21 RTFs, 20 EMLs, 18 ISOs, 16 GZIPs, 16 BATs, and 15 LNKs). The 23 `YELLOW` triage warnings consist primarily of real interactive PDF forms carrying active `/XFA` / `/JS` / `/OpenAction` structures (10 PDFs) and unsigned resource-only/utility PEs (`PE_NO_IMPORTS` + `PE_UNSIGNED`, 8 / 452 PEs = 1.77%), giving an honest pre-hardening baseline against the strict `--fp-only` release target (`0 RED / <= 1 YELLOW`).
+
+### 5.4 Offline PE-ML Engine (`EMBER2024` Pure-NumPy GBDT, `DET-006b`)
+
+The bundled PE-ML model (`rules/models/pe_ember2024_v1.npz`, **2.29 MiB**, 950 trees, `t_med = 0.995464`, `t_high = 0.997757`, SHA-256 `a724b207989019fef69671c4b51a91edfbbdc068223a501291a537af6a40a2a6`) is trained strictly offline on the Apache-2.0 `EMBER2024` PE dataset (`joyce8/EMBER2024` revision `3d23efef7c0f`, feature extractor `FutureComputing4AI/EMBER2024` commit `0ef753e81d98`) over **2,558 leak-free PE features** (`AuthenticodeSignature` and `DataDirectories[SECURITY]` excluded) and executed in Pure-NumPy without LightGBM/SciPy runtime dependencies.
+
+- **Bit-exact feature & inference parity:**
+  - `src/malaz/core/pe_ml_features.py` vs. upstream `thrember` across **1,000 real Windows/OSS PEs**: **`0.000e+00` maximum difference** (`0 / 1,000` divergent files across all 11 feature groups; mean runtime `91.8 ms/PE`).
+  - Pure-NumPy runtime (`src/malaz/core/pe_ml.py`) vs. LightGBM 4.7.0 across **1,000 validation PEs + NaN/boundary/timestamp stress probes**: **`5.55e-16` max abs diff** (`<= 1e-6`).
+  - **Signature-leakage & adversarial audit:** Mixed-benign training with 2x unsigned-benign upweighting outperformed unsigned-only benign training (Val ROC-AUC `0.99573` vs `0.97283`); top-20 gain audit confirms `header.optional.checksum` at `0.98%` and `certificate` absent; adversarial fake-cert + overlay perturbation across 20 malicious PEs yielded `mean_prob_delta = -0.0014` and **`0` `PE_ML_HIGH` -> clean flips**.
+
+**Full Chronological `EMBER2024` Test Evaluation (`scripts/eval_ember2024_benchmark.py`, Pure-NumPy runtime, `2024-09-22` to `2024-12-14`, deduplicated by SHA-256 over 539,940 unique PEs; 540,060 upstream duplicate JSONL rows skipped):**
+
+| Subset | Unique PEs (Benign / Malicious) | ROC-AUC | PR-AUC | `FPR_unsigned` @ `t_high` (95% CP-CI upper) | `FPR_all_raw` @ `t_high` (95% CP-CI upper) | `TPR_unsigned` @ `t_high` (`>= 60%`) | `TPR_unsigned` @ `t_med` (`>= 75%`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Win32` | 359,994 (179,994 / 180,000) | 0.99646 | 0.99677 | 0.0117% (`<= 0.0221%`) | 0.0233% (`<= 0.0315%`) | 76.13% | 79.77% |
+| `Win64` | 119,993 (59,993 / 60,000) | 0.99744 | 0.99775 | 0.0360% (`<= 0.0663%`) | 0.0167% (`<= 0.0307%`) | 80.69% | 84.09% |
+| `Dot_Net` | 59,953 (29,953 / 30,000) | 0.99655 | 0.99669 | 0.0876% (`<= 0.1497%`) | 0.0501% (`<= 0.0826%`) | 72.94% | 78.46% |
+| **Combined Test** | **539,940** (269,940 / 270,000) | **0.99666** | **0.99695** | **0.0267% (`<= 0.0377%`)** | **0.0248% (`<= 0.0315%`)** | **76.81%** | **80.61%** |
+
+- **`EMBER2024` Evasive Challenge Set (`6,315` total / `4,868` PE):** Pure-NumPy PE-ML alone detects **28.97%** of evasive challenge PEs at `t_high` and **31.20%** at `t_med` (unsigned PE subset: 18.29% / 19.24%), before YARA/CAPA/AV engines run.
+- **All 4 release gates passed (`all_passed: true`):** `CP95(FPR_unsigned) = 0.0377% <= 0.05%`, `CP95(FPR_all_raw) = 0.0315% <= 0.05%`, `TPR_unsigned@t_med = 80.61% >= 75%`, `TPR_unsigned@t_high = 76.81% >= 60%`.
+
+### 5.5 Post-PE-ML Real-World Ablation & Unburned Single-Shot `clean-vb100-v2`
+
+Evaluated on the compiled Nuitka standalone bundle (`a60e90f`, PE-ML active) vs. the `4f941ce` baseline on the air-gapped Windows 11 24H2 KVM VM (`VM 202`):
+
+**3-Corpus Real-World Malware Ablation (`145` Malware Samples across 30 File Types, `163` Benign Controls per corpus):**
+
+| Profile | Triage Recall `>= YELLOW` (`4f941ce` -> `a60e90f`) | Strict `RED` Recall (`4f941ce` -> `a60e90f`) | Standalone `pe` Type (`n=10`, `>= YELLOW`) | `RED` FP (`0/163`) | Holdout `--blind-gate --split test` (3 corpora) |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `static_only` | 123/145 (84.8%) -> **125/145 (86.2%, `+1.4 pp`)** | 78/145 (53.8%) -> **80/145 (55.2%, `+1.4 pp`)** | 6/10 (60.0%) -> **7/10 (70.0%, `+10.0 pp`)** | **0 / 163 (0.00%)** | **3/3 PASS** (`mb-bench-v1`: `+6.67 pp` RED, `0.0 pp` FP) |
+| `with_av` | 126/145 (86.9%) -> **127/145 (87.6%, `+0.7 pp`)** | 88/145 (60.7%) -> **90/145 (62.1%, `+1.4 pp`)** | 6/10 (60.0%) -> **7/10 (70.0%, `+10.0 pp`)** | **0 / 163 (0.00%)** | **3/3 PASS** (`mb-bench-v1`: `+6.67 pp` RED, `0.0 pp` FP) |
+| `full_offline` | 126/145 (86.9%) -> **127/145 (87.6%, `+0.7 pp`)** | 91/145 (62.8%) -> **93/145 (64.1%, `+1.4 pp`)** | 6/10 (60.0%) -> **7/10 (70.0%, `+10.0 pp`)** | **0 / 163 (0.00%)** | **3/3 PASS** (`mb-bench-v1`: `+6.67 pp` RED, `0.0 pp` FP) |
+
+- Per-type highlights (`static_only`): `pe` `>= YELLOW` improved `6/10 -> 7/10` (`+10.0 pp`), `7z` `>= YELLOW` improved `4/5 -> 5/5` (`+20.0 pp`), and `zip` `RED` improved `12/31 -> 14/31` (`+6.5 pp`, PE-ML scoring nested PE payloads inside archives), with zero regressions across all 20 malicious file types.
+
+**Unburned Clean-Set Single-Shot Verification (`clean-cal-v1` + fresh vendor-disjoint `clean-vb100-v2`, `scripts/lab_compare.py --fp-only`):**
+
+| Clean Set (Role) | Build (`Profile`) | Files (`MiB`, Fresh Vendors, Verified Unsigned PEs) | `RED` FP (95% Clopper-Pearson CI) | `YELLOW` Warnings (Delta vs `4f941ce`) | Unchecked / Errors | Gate |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| `clean-cal-v1` (Calibration) | `a60e90f` (`static_only`) | 400 (`161.7 MiB`, 197 vendors) | **0 / 400 (0.00%, `[0.00%, 0.92%]`)** | 11 / 400 (`+0.00 pp`, 0 PE-ML FPs) | 0 / 0 | **PASS** |
+| `clean-vb100-v2` (Unburned Single-Shot, `std` 860 + `hardpe` 150) | `4f941ce` Baseline (`static_only`) | **1,010** (`766.7 MiB`, 481 fresh vendors; 449 PEs incl. 296 verified unsigned & 150 `2-10 MiB` Hard-PEs) | **0 / 1,010 (0.00%, `[0.00%, 0.36%]`)** | 5 / 1,010 (0.50%, `[0.16%, 1.15%]`) | 0 / 0 | Baseline |
+| `clean-vb100-v2` (Unburned Single-Shot, `std` 860 + `hardpe` 150) | `a60e90f` PE-ML (`static_only`) | **1,010** (`766.7 MiB`, 481 fresh vendors; 449 PEs incl. 296 verified unsigned & 150 `2-10 MiB` Hard-PEs) | **0 / 1,010 (0.00%, `[0.00%, 0.36%]`)** | **5 / 1,010 (`+0.00 pp`, 0 PE-ML FPs)** | **0 / 0** | **PASS** |
+
+- **Zero PE-ML false positives on unburned real-world software:** `clean-vb100-v2` has `0` SHA-256 overlap and `0` vendor overlap with `clean-cal-v1` and `clean-vb100-v1`, and explicitly includes **150 verified unsigned OSS PEs `<= 2 MiB`** plus **146 verified unsigned Hard-Benign OSS PEs `2-10 MiB`** (`clean-vb100-v2-hardpe`: **150 / 150 clean, 0 RED, 0 YELLOW**). Total runtime overhead of PE-ML across all 1,010 files was `+2.4 min` (`31.1 min` vs. `28.7 min` baseline).

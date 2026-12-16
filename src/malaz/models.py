@@ -221,6 +221,8 @@ _INCOMPLETE_RULES = frozenset(
         "PE_SECTION_PARSE_WARN",
         "PE_TLS_PARSE_WARN",
         "PE_IMPORT_PARSE_WARN",
+        "PE_ML_SKIPPED",
+        "PE_ML_UNAVAILABLE",
         "HEIC_BOX_LIMIT",
         # Office
         "OFFICE_LIB_MISSING",

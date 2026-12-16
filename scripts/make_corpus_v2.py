@@ -458,17 +458,167 @@ def _build_pe() -> list[Fixture]:
         out.append(
             Fixture(
                 f"benign_pe_{index}.exe",
-                ext._import_pe(
-                    ("GetProcAddress", "LoadLibraryA"),
-                    section_name=b".text",
-                    extra_overlay=bytes([index]) * 8,
-                ),
+                _realistic_benign_pe(index, extra_overlay=bytes([index]) * 8),
                 "pe",
                 "green",
                 "benign",
             )
         )
     return out[:45]
+
+
+
+def _realistic_benign_pe(index: int, *, extra_overlay: bytes = b"") -> bytes:
+    """Build a structurally valid benign PE64 console binary (valid headers, CRT imports, relocs).
+
+    Replaces the minimal ``ext._import_pe`` stub for benign PE fixtures so they
+    carry realistic section entropy, valid AddressOfEntryPoint/SizeOfImage, and
+    ordinary KERNEL32 CRT imports instead of packer-stub artifacts.
+    """
+    dos = bytearray(0x100)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<HHHH", dos, 2, 0x90, 3, 0, 4)
+    struct.pack_into("<HH", dos, 10, 0xFFFF, 0)
+    struct.pack_into("<H", dos, 16, 0xB8)
+    struct.pack_into("<H", dos, 24, 0x40)
+    struct.pack_into("<I", dos, 0x3C, 0x100)
+    stub = (
+        b"\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21"
+        b"This program cannot be run in DOS mode.\r\r\n$"
+    )
+    dos[0x40 : 0x40 + len(stub)] = stub
+
+    dll_name = b"KERNEL32.dll\x00"
+    funcs = (
+        b"CloseHandle", b"CreateFileW", b"DeleteCriticalSection", b"EnterCriticalSection",
+        b"ExitProcess", b"FlushFileBuffers", b"FreeEnvironmentStringsW", b"GetCPInfo",
+        b"GetCommandLineA", b"GetCommandLineW", b"GetConsoleMode", b"GetConsoleOutputCP",
+        b"GetCurrentProcess", b"GetCurrentProcessId", b"GetCurrentThreadId",
+        b"GetEnvironmentStringsW", b"GetFileSizeEx", b"GetFileType", b"GetLastError",
+        b"GetModuleFileNameW", b"GetModuleHandleW", b"GetProcessHeap", b"GetStartupInfoW",
+        b"GetStdHandle", b"GetStringTypeW", b"GetSystemTimeAsFileTime", b"HeapAlloc",
+        b"HeapFree", b"HeapReAlloc", b"HeapSize", b"InitializeCriticalSectionAndSpinCount",
+        b"IsProcessorFeaturePresent", b"IsValidCodePage", b"LCMapStringEx",
+        b"LeaveCriticalSection", b"MultiByteToWideChar", b"QueryPerformanceCounter",
+        b"ReadFile", b"RtlCaptureContext", b"RtlLookupFunctionEntry", b"RtlVirtualUnwind",
+        b"SetFilePointerEx", b"SetLastError", b"SetStdHandle", b"SetUnhandledExceptionFilter",
+        b"TerminateProcess", b"TlsAlloc", b"TlsFree", b"TlsGetValue", b"TlsSetValue",
+        b"UnhandledExceptionFilter", b"WideCharToMultiByte", b"WriteConsoleW", b"WriteFile",
+    )
+    rdata_rva = 0x2000
+    rdata = bytearray(0x2000)
+    ilt_off = 0x0040
+    iat_off = 0x0240
+    str_off = 0x0440
+    dll_rva = rdata_rva + str_off
+    rdata[str_off : str_off + len(dll_name)] = dll_name
+    str_off += (len(dll_name) + 1) & ~1
+
+    for i_fn, fn in enumerate(funcs):
+        hn_rva = rdata_rva + str_off
+        struct.pack_into("<Q", rdata, ilt_off + i_fn * 8, hn_rva)
+        struct.pack_into("<Q", rdata, iat_off + i_fn * 8, hn_rva)
+        struct.pack_into("<H", rdata, str_off, i_fn + 1)
+        rdata[str_off + 2 : str_off + 2 + len(fn)] = fn
+        rdata[str_off + 2 + len(fn)] = 0
+        str_off += (2 + len(fn) + 1 + 1) & ~1
+
+    struct.pack_into("<IIIII", rdata, 0, rdata_rva + ilt_off, 0, 0, dll_rva, rdata_rva + iat_off)
+    crt_strings = (
+        f"Malaz Benign Utility Tool v1.0.{index}\x00"
+        "Copyright (c) Example Open Source Contributors\x00"
+        "Usage: tool [--help] [--version] <input-file>\x00"
+        "Processing completed successfully.\x00"
+        "Sunday\x00Monday\x00Tuesday\x00Wednesday\x00Thursday\x00Friday\x00Saturday\x00"
+        "January\x00February\x00March\x00April\x00May\x00June\x00July\x00August\x00"
+        "September\x00October\x00November\x00December\x00"
+        "MM/dd/yy\x00dddd, MMMM dd, yyyy\x00HH:mm:ss\x00"
+        "Microsoft Visual C++ Runtime Library\x00"
+        "bad allocation\x00unknown exception\x00string too long\x00vector too long\x00"
+        "en-US\x00de-DE\x00C.UTF-8\x00"
+        ".?AVexception@std@@\x00.?AVbad_alloc@std@@\x00.?AVtype_info@@\x00"
+    ).encode("ascii")
+    rdata[0x0C00 : 0x0C00 + len(crt_strings)] = crt_strings
+
+    text_sec = bytearray(0x2000)
+    pattern = (
+        b"\x48\x83\xec\x28\x48\x8b\x05\x00\x10\x00\x00\x48\x85\xc0\x74\x0a"
+        b"\x48\x89\x5c\x24\x30\xe8\x10\x00\x00\x00\x33\xc0\x48\x83\xc4\x28\xc3"
+        b"\xcc\xcc\xcc\x40\x53\x48\x83\xec\x20\x48\x8b\xd9\x8b\x41\x08\x85\xc0"
+        b"\x7e\x12\x48\x8d\x4c\x24\x30\xff\x15\x00\x12\x00\x00\x48\x8b\x5c\x24\x30"
+        b"\x48\x83\xc4\x20\x5b\xc3\x90\x90\x90\x90"
+    )
+    pos = 0
+    k = index
+    while pos + len(pattern) <= 0x1E00:
+        blk = bytearray(pattern)
+        blk[7] = (k * 7 + index) & 0x7F
+        blk[22] = (k * 13 + 3) & 0x7F
+        text_sec[pos : pos + len(blk)] = blk
+        pos += len(blk)
+        k += 1
+
+    data_sec = bytearray(0x400)
+    struct.pack_into("<QQQQ", data_sec, 0, 0x2B992DDFA232, 0xFFFFD466D2205DCD, 1, index + 1)
+
+    pdata_sec = bytearray(0x200)
+    struct.pack_into("<III", pdata_sec, 0, 0x1000, 0x1021, 0x2B00)
+
+    reloc_sec = bytearray(0x200)
+    struct.pack_into("<IIHHHH", reloc_sec, 0, 0x1000, 16, 0xA008, 0xA020, 0xA048, 0x0000)
+
+    pe_sig = b"PE\x00\x00"
+    coff = struct.pack(
+        "<HHIIIHH",
+        0x8664,
+        5,
+        1_704_067_200 + index * 3600,
+        0,
+        0,
+        240,
+        0x0022,
+    )
+    opt = bytearray(240)
+    struct.pack_into("<HBB", opt, 0, 0x020B, 14, 38)
+    struct.pack_into("<III", opt, 4, 0x2000, 0x2A00, 0)
+    struct.pack_into("<II", opt, 16, 0x1000, 0x1000)
+    struct.pack_into("<Q", opt, 24, 0x0000000140000000)
+    struct.pack_into("<II", opt, 32, 0x1000, 0x200)
+    struct.pack_into("<HHHHHH", opt, 40, 6, 0, 1, 0, 6, 0)
+    struct.pack_into("<IIII", opt, 56, 0x8000, 0x400, 0, 0)
+    struct.pack_into("<HH", opt, 68, 3, 0x8160)
+    struct.pack_into("<QQQQ", opt, 72, 0x100000, 0x1000, 0x100000, 0x1000)
+    struct.pack_into("<II", opt, 104, 0, 16)
+    struct.pack_into("<II", opt, 112 + 1 * 8, rdata_rva, 40)
+    struct.pack_into("<II", opt, 112 + 3 * 8, 0x6000, 12)
+    struct.pack_into("<II", opt, 112 + 5 * 8, 0x7000, 16)
+    struct.pack_into("<II", opt, 112 + 12 * 8, rdata_rva + iat_off, (len(funcs) + 1) * 8)
+
+    def _sec(name: bytes, vsize: int, rva: int, raw_size: int, raw_ptr: int, chars: int) -> bytes:
+        s = bytearray(40)
+        s[: len(name)] = name
+        struct.pack_into("<IIII", s, 8, vsize, rva, raw_size, raw_ptr)
+        struct.pack_into("<I", s, 36, chars)
+        return bytes(s)
+
+    secs = (
+        _sec(b".text", 0x1E00, 0x1000, 0x2000, 0x0400, 0x60000020)
+        + _sec(b".rdata", 0x1800, 0x2000, 0x2000, 0x2400, 0x40000040)
+        + _sec(b".data", 0x0400, 0x5000, 0x0400, 0x4400, 0xC0000040)
+        + _sec(b".pdata", 0x000C, 0x6000, 0x0200, 0x4800, 0x40000040)
+        + _sec(b".reloc", 0x0010, 0x7000, 0x0200, 0x4A00, 0x42000040)
+    )
+    headers = bytes(dos) + pe_sig + coff + bytes(opt) + secs
+    headers += b"\x00" * (0x400 - len(headers))
+    return (
+        headers
+        + bytes(text_sec)
+        + bytes(rdata)
+        + bytes(data_sec)
+        + bytes(pdata_sec)
+        + bytes(reloc_sec)
+        + extra_overlay
+    )
 
 
 def _build_images() -> list[Fixture]:
@@ -1022,9 +1172,7 @@ def _build_nested_containers() -> list[Fixture]:
     payload = zipped({"note.txt": b"nur ein harmloser Hinweis\n"})
     inner = zipped({"payload.zip": payload})
     outer = zipped({"inner.zip": inner, "readme.txt": b"Paket\n"})
-    installer = ext._import_pe(
-        (ext._NEUTRAL_IMPORT,), section_name=b".text", extra_overlay=inner
-    )
+    installer = _realistic_benign_pe(99, extra_overlay=inner)
     return [
         Fixture("nested_archive.zip", outer, "archives", "flag", "malicious"),
         Fixture("nested_electron_installer.exe", installer, "pe", "green", "benign"),
