@@ -616,9 +616,18 @@ CAPA_MAX_STRING = 120
 # filter): such a note fires on every PE, so including it would turn any engine
 # setting into a large diff and bury the real drift. The ``*_SKIPPED`` family
 # (AV/ClamAV) is excluded by suffix for the same reason.
+# Offline PE-ML (Spec 021b, EMBER2024 Apache-2.0, Pure-NumPy GBDT).
+# PE_ML_MAX_BYTES matches MAX_READ_SIZE (64 MiB) so there is no unexamined
+# 32-64 MiB gap; files > 64 MiB emit CORE_READ_TRUNCATED + PE_ML_SKIPPED.
+PE_ML_ENABLED = True
+PE_ML_SKIP_SIGNED = True
+PE_ML_MAX_BYTES = MAX_READ_SIZE
+PE_ML_MODEL_PATH = RULES_DIR / "models" / "pe_ember2024_v1.npz"
+
 ENGINE_STATUS_RULE_IDS = frozenset(
     {
         "CAPA_UNAVAILABLE",
+        "PE_ML_UNAVAILABLE",
         # Die drei Listen-Marker sind derselbe Fall: sie sagen etwas ueber den
         # IMPORT-STAND dieser Maschine, nicht ueber die Datei. Im
         # Golden-Snapshot wuerden sie in JEDEM Eintrag stehen, sobald eine

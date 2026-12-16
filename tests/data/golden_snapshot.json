@@ -536,9 +536,10 @@
     "risk": "YELLOW",
     "rules": [
       "PE_HIGH_ENTROPY_SECTIONS",
+      "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 20,
+    "score": 45,
     "type": "pe"
   },
   "malicious/import_download_exec.exe": {
@@ -550,9 +551,10 @@
     "risk": "YELLOW",
     "rules": [
       "PE_IMPORT_DOWNLOAD_EXEC",
+      "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 20,
+    "score": 45,
     "type": "pe"
   },
   "malicious/import_injection.exe": {
@@ -561,12 +563,13 @@
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"
     ],
-    "risk": "GREEN",
+    "risk": "YELLOW",
     "rules": [
       "PE_IMPORT_INJECTION",
+      "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 10,
+    "score": 35,
     "type": "pe"
   },
   "malicious/import_keylog.exe": {
@@ -575,12 +578,13 @@
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"
     ],
-    "risk": "GREEN",
+    "risk": "YELLOW",
     "rules": [
       "PE_IMPORT_KEYLOG",
+      "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 10,
+    "score": 35,
     "type": "pe"
   },
   "malicious/import_rva_broken.exe": {
@@ -590,10 +594,11 @@
     ],
     "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_NO_IMPORTS",
       "PE_UNSIGNED"
     ],
-    "score": 20,
+    "score": 45,
     "type": "pe"
   },
   "malicious/js_no_autostart.pdf": {
@@ -748,10 +753,11 @@
     "risk": "RED",
     "rules": [
       "GEN_FORMAT_MISMATCH",
+      "PE_ML_SUSPICIOUS",
       "PE_PARSE_WARN",
       "YARA_Generic_Shellcode_Nopsled"
     ],
-    "score": 50,
+    "score": 65,
     "type": "pe"
   },
   "malicious/no_cfg.exe": {
@@ -760,11 +766,12 @@
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"
     ],
-    "risk": "GREEN",
+    "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 5,
+    "score": 30,
     "type": "pe"
   },
   "malicious/no_imports.exe": {
@@ -819,12 +826,13 @@
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"
     ],
-    "risk": "GREEN",
+    "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_UNSIGNED"
     ],
-    "score": 10,
+    "score": 35,
     "type": "pe"
   },
   "malicious/packed_aspack.exe": {
@@ -835,11 +843,12 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 50,
+    "score": 75,
     "type": "pe"
   },
   "malicious/packed_upx.exe": {
@@ -850,11 +859,12 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 50,
+    "score": 75,
     "type": "pe"
   },
   "malicious/pdf_inside.png": {
@@ -894,6 +904,7 @@
       "MAIL_ATTACH_RISKY_TYPE",
       "MAIL_AUTH_ABSENT",
       "MAIL_BODY_CREDENTIALS",
+      "PE_ML_SUSPICIOUS",
       "PE_PARSE_WARN",
       "YARA_Generic_Shellcode_Nopsled"
     ],
@@ -989,11 +1000,12 @@
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"
     ],
-    "risk": "GREEN",
+    "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 5,
+    "score": 30,
     "type": "pe"
   },
   "malicious/rechnung.pdf.exe": {
@@ -1035,12 +1047,13 @@
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"
     ],
-    "risk": "GREEN",
+    "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_UNSIGNED"
     ],
-    "score": 10,
+    "score": 35,
     "type": "pe"
   },
   "malicious/tls_callbacks.exe": {
@@ -1049,12 +1062,13 @@
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"
     ],
-    "risk": "GREEN",
+    "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_TLS_CALLBACKS",
       "PE_UNSIGNED"
     ],
-    "score": 8,
+    "score": 33,
     "type": "pe"
   },
   "malicious/tls_empty.exe": {
@@ -1064,11 +1078,12 @@
       "PE_MITIGATION_NOTE",
       "PE_TLS_EMPTY"
     ],
-    "risk": "GREEN",
+    "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 5,
+    "score": 30,
     "type": "pe"
   },
   "malicious/trailing_payload.jpg": {
@@ -1105,12 +1120,13 @@
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"
     ],
-    "risk": "GREEN",
+    "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_UNSIGNED",
       "PE_WEAK_MITIGATIONS"
     ],
-    "score": 10,
+    "score": 35,
     "type": "pe"
   },
   "malicious/with_exif.png": {
@@ -4477,12 +4493,13 @@
     "risk": "RED",
     "rules": [
       "PE_IMPORT_DOWNLOAD_EXEC",
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 70,
+    "score": 95,
     "type": "pe"
   },
   "v2/pe_import_0_1.exe": {
@@ -4494,12 +4511,13 @@
     "risk": "RED",
     "rules": [
       "PE_IMPORT_DOWNLOAD_EXEC",
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 70,
+    "score": 95,
     "type": "pe"
   },
   "v2/pe_import_0_2.exe": {
@@ -4511,12 +4529,13 @@
     "risk": "RED",
     "rules": [
       "PE_IMPORT_DOWNLOAD_EXEC",
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 70,
+    "score": 95,
     "type": "pe"
   },
   "v2/pe_import_1_0.exe": {
@@ -4527,12 +4546,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_import_1_1.exe": {
@@ -4543,12 +4563,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_import_1_2.exe": {
@@ -4559,12 +4580,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_import_2_0.exe": {
@@ -4575,12 +4597,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_import_2_1.exe": {
@@ -4591,12 +4614,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_import_2_2.exe": {
@@ -4607,12 +4631,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_import_3_0.exe": {
@@ -4623,12 +4648,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_import_3_1.exe": {
@@ -4639,12 +4665,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_import_3_2.exe": {
@@ -4655,12 +4682,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_import_4_0.exe": {
@@ -4671,12 +4699,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_import_4_1.exe": {
@@ -4687,12 +4716,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_import_4_2.exe": {
@@ -4703,12 +4733,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_import_5_0.exe": {
@@ -4720,12 +4751,13 @@
     "risk": "RED",
     "rules": [
       "PE_IMPORT_DOWNLOAD_EXEC",
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 70,
+    "score": 95,
     "type": "pe"
   },
   "v2/pe_import_5_1.exe": {
@@ -4737,12 +4769,13 @@
     "risk": "RED",
     "rules": [
       "PE_IMPORT_DOWNLOAD_EXEC",
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 70,
+    "score": 95,
     "type": "pe"
   },
   "v2/pe_import_5_2.exe": {
@@ -4754,12 +4787,13 @@
     "risk": "RED",
     "rules": [
       "PE_IMPORT_DOWNLOAD_EXEC",
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 70,
+    "score": 95,
     "type": "pe"
   },
   "v2/pe_overlay_0.exe": {
@@ -4770,10 +4804,11 @@
     ],
     "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_UNSIGNED"
     ],
-    "score": 20,
+    "score": 45,
     "type": "pe"
   },
   "v2/pe_overlay_1.exe": {
@@ -4784,10 +4819,11 @@
     ],
     "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_UNSIGNED"
     ],
-    "score": 20,
+    "score": 45,
     "type": "pe"
   },
   "v2/pe_overlay_2.exe": {
@@ -4798,10 +4834,11 @@
     ],
     "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_UNSIGNED"
     ],
-    "score": 20,
+    "score": 45,
     "type": "pe"
   },
   "v2/pe_overlay_3.exe": {
@@ -4812,10 +4849,11 @@
     ],
     "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_UNSIGNED"
     ],
-    "score": 20,
+    "score": 45,
     "type": "pe"
   },
   "v2/pe_overlay_4.exe": {
@@ -4826,10 +4864,11 @@
     ],
     "risk": "YELLOW",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_UNSIGNED"
     ],
-    "score": 20,
+    "score": 45,
     "type": "pe"
   },
   "v2/pe_packer_0_0.exe": {
@@ -4840,12 +4879,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_packer_0_1.exe": {
@@ -4856,12 +4896,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_packer_1_0.exe": {
@@ -4872,12 +4913,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_packer_1_1.exe": {
@@ -4888,12 +4930,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_packer_2_0.exe": {
@@ -4904,12 +4947,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_packer_2_1.exe": {
@@ -4920,12 +4964,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_packer_3_0.exe": {
@@ -4936,12 +4981,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_packer_3_1.exe": {
@@ -4952,12 +4998,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_packer_4_0.exe": {
@@ -4968,12 +5015,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_packer_4_1.exe": {
@@ -4984,12 +5032,13 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 55,
+    "score": 80,
     "type": "pe"
   },
   "v2/pe_weak_0.exe": {
@@ -5000,13 +5049,14 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "PE_WEAK_MITIGATIONS",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 60,
+    "score": 85,
     "type": "pe"
   },
   "v2/pe_weak_1.exe": {
@@ -5017,13 +5067,14 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "PE_WEAK_MITIGATIONS",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 60,
+    "score": 85,
     "type": "pe"
   },
   "v2/pe_weak_2.exe": {
@@ -5034,13 +5085,14 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "PE_WEAK_MITIGATIONS",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 60,
+    "score": 85,
     "type": "pe"
   },
   "v2/pe_weak_3.exe": {
@@ -5051,13 +5103,14 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "PE_WEAK_MITIGATIONS",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 60,
+    "score": 85,
     "type": "pe"
   },
   "v2/pe_weak_4.exe": {
@@ -5068,13 +5121,14 @@
     ],
     "risk": "RED",
     "rules": [
+      "PE_ML_HIGH",
       "PE_OVERLAY",
       "PE_PACKED",
       "PE_UNSIGNED",
       "PE_WEAK_MITIGATIONS",
       "YARA_PE_Packer_Sections"
     ],
-    "score": 60,
+    "score": 85,
     "type": "pe"
   },
   "v2/png_trailer_0.png": {
@@ -6109,9 +6163,10 @@
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
       "PDF_PARSE_WARN",
+      "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 70,
+    "score": 95,
     "type": "zip"
   },
   "v2/zip_exe_1.zip": {
@@ -6126,9 +6181,10 @@
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
       "PDF_PARSE_WARN",
+      "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 70,
+    "score": 95,
     "type": "zip"
   },
   "v2/zip_exe_2.zip": {
@@ -6143,9 +6199,10 @@
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
       "PDF_PARSE_WARN",
+      "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 70,
+    "score": 95,
     "type": "zip"
   },
   "v2/zip_exe_3.zip": {
@@ -6160,9 +6217,10 @@
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
       "PDF_PARSE_WARN",
+      "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 70,
+    "score": 95,
     "type": "zip"
   },
   "v2/zip_exe_4.zip": {
@@ -6177,9 +6235,10 @@
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
       "PDF_PARSE_WARN",
+      "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 70,
+    "score": 95,
     "type": "zip"
   },
   "v2/zip_many_0.zip": {

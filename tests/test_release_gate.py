@@ -400,3 +400,23 @@ def test_tree_ref_rejects_internal_and_non_ascii_paths(tmp_path):
         check=False,
     )
     assert proc.returncode == 0 and "--tree-ref" in proc.stdout
+
+
+def test_release_gate_validates_bundled_ml_model_and_license(tmp_path):
+    """Spec 021b: rules/models/ must contain exactly 1 <=3MiB .npz + Apache-2.0 license."""
+    root = tmp_path / "pkg"
+    models = root / "rules" / "models"
+    models.mkdir(parents=True)
+    (models / "pe_ember2024_v1.npz").write_bytes(b"PK\x03\x04" + b"\x00" * 32)
+    # Missing license -> blocked
+    findings_no_lic = check_release.scan_directory(root)
+    assert any(f.kind == "ml-model-license-missing" for f in findings_no_lic)
+
+    # With license -> passes
+    (models / "LICENSE-Apache-2.0-EMBER2024.txt").write_text("Apache-2.0", encoding="utf-8")
+    assert check_release.scan_directory(root) == []
+
+    # Second .npz -> blocked
+    (models / "extra.npz").write_bytes(b"PK\x03\x04")
+    findings_two = check_release.scan_directory(root)
+    assert any(f.kind == "ml-model-count" for f in findings_two)

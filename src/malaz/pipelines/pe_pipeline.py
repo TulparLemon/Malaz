@@ -29,6 +29,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
@@ -39,6 +40,8 @@ from .. import config
 from ..analysis.capa import CapaResult, CapaScanner, _capa_disabled_hint
 from ..analysis.die import DieScanner, finding_risk
 from ..core.entropy import shannon_entropy
+from ..core.pe_ml import PeMlModelError, get_pe_ml_model
+from ..core.pe_ml_features import extract_pe_ml_features
 from ..core.strings_extract import SectionSpan, StringsResult, extract_strings
 from ..core.suspicious_tokens import (
     PE_HIGH_SIGNAL_TOKENS,
@@ -846,9 +849,146 @@ class PePipeline(Pipeline):
             die_future = pool.submit(self._die, ctx)
             capa_future = pool.submit(self._capa, ctx)
             indicators.extend(auth_future.result())
+            indicators.extend(self._pe_ml(ctx))
             indicators.extend(die_future.result())
             indicators.extend(capa_future.result())
         return indicators
+
+    # -- stage 4b: offline PE-ML (EMBER2024, Pure-NumPy) -------------------- #
+
+    def _pe_ml(self, ctx: AnalysisContext) -> list[Indicator]:
+        if not config.PE_ML_ENABLED:
+            return []
+
+        auth_state = authenticode_status(ctx)
+        if config.PE_ML_SKIP_SIGNED and auth_state == "Valid":
+            return []
+
+        if len(ctx.data) < ctx.size or len(ctx.data) > config.PE_ML_MAX_BYTES:
+            return [
+                self._indicator(
+                    "PE_ML_SKIPPED",
+                    "Offline-PE-ML übersprungen",
+                    detail=(
+                        "Datei größer als 64 MiB / gekürzt — Offline-PE-ML "
+                        "wurde nicht ausgeführt."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        if ctx.deadline is not None and time.monotonic() > ctx.deadline:
+            return [
+                self._indicator(
+                    "PE_ML_SKIPPED",
+                    "Offline-PE-ML übersprungen",
+                    detail=(
+                        "Komplexe PE-Struktur / Zeitlimit — Zeitbudget "
+                        "überschritten, Offline-PE-ML wurde nicht ausgeführt."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        try:
+            model = get_pe_ml_model()
+        except PeMlModelError as exc:
+            return [
+                self._indicator(
+                    "PE_ML_UNAVAILABLE",
+                    "Offline-PE-ML nicht verfügbar",
+                    detail=(
+                        f"Offline-PE-ML-Modell konnte nicht geladen oder "
+                        f"verifiziert werden ({exc})."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        try:
+            features, skip = extract_pe_ml_features(ctx.data, deadline=ctx.deadline)
+        except Exception as exc:
+            return [
+                self._indicator(
+                    "PE_ML_SKIPPED",
+                    "Offline-PE-ML übersprungen",
+                    detail=(
+                        f"Komplexe PE-Struktur / Zeitlimit ({type(exc).__name__}: {exc}) "
+                        "— Offline-PE-ML wurde nicht ausgeführt."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        if skip is not None or features is None:
+            reason = skip.detail if skip is not None else "Merkmalsextraktion abgebrochen"
+            return [
+                self._indicator(
+                    "PE_ML_SKIPPED",
+                    "Offline-PE-ML übersprungen",
+                    detail=(
+                        f"Komplexe PE-Struktur / Zeitlimit ({reason}) — "
+                        "Offline-PE-ML wurde nicht ausgeführt."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        try:
+            prob = model.predict_proba(features)
+        except (PeMlModelError, ValueError) as exc:
+            return [
+                self._indicator(
+                    "PE_ML_UNAVAILABLE",
+                    "Offline-PE-ML nicht verfügbar",
+                    detail=f"Offline-PE-ML-Auswertung fehlgeschlagen ({exc}).",
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        if prob >= model.t_high:
+            return [
+                self._indicator(
+                    "PE_ML_HIGH",
+                    "Offline-PE-ML: Hoher Malware-Verdacht",
+                    detail=(
+                        f"Offline-PE-ML-Modell (EMBER2024) meldet hohe "
+                        f"Malware-Wahrscheinlichkeit ({prob * 100:.1f} %, "
+                        f"Schwelle {model.t_high * 100:.1f} %)."
+                    ),
+                    severity=Severity.MEDIUM,
+                    category=CAT_STRUCTURE,
+                    weight=25,
+                )
+            ]
+        if prob >= model.t_med:
+            return [
+                self._indicator(
+                    "PE_ML_SUSPICIOUS",
+                    "Offline-PE-ML: Auffälliges PE-Muster",
+                    detail=(
+                        f"Offline-PE-ML-Modell (EMBER2024) meldet auffällige "
+                        f"Struktur-/Import-Merkmale ({prob * 100:.1f} %, "
+                        f"Schwelle {model.t_med * 100:.1f} %)."
+                    ),
+                    severity=Severity.LOW,
+                    category=CAT_STRUCTURE,
+                    weight=15,
+                )
+            ]
+        return []
 
     # -- stage 1: structure ------------------------------------------------- #
 

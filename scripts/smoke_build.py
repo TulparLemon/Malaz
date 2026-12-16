@@ -45,6 +45,16 @@ def make_pdf(path: Path) -> None:
     path.write_bytes(buf.getvalue())
 
 
+def make_unsigned_benign_pe(path: Path) -> None:
+    """Write a realistic unsigned benign PE64 binary to exercise PePipeline + PE-ML."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from make_corpus_v2 import _realistic_benign_pe
+
+    path.write_bytes(_realistic_benign_pe(0))
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         with suppress(Exception):
@@ -154,7 +164,60 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
-        print("OK: PDF-Strukturstufe und Engine-Urteile im gebauten EXE vorhanden.")
+            # 2. Unsigned benign PE probe: bundled PE-ML model must load cleanly
+            #    (PE_ML_UNAVAILABLE must NOT appear).
+            pe_probe = Path(tmp) / "benign_probe.exe"
+            make_unsigned_benign_pe(pe_probe)
+            pe_run = subprocess.run(
+                [str(exe), "--static-only", "--cli", str(pe_probe)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=args.timeout,
+                cwd=tmp,
+            )
+            pe_out = (pe_run.stdout or "") + (pe_run.stderr or "")
+            print(pe_out.strip())
+            if (
+                "[FEHLER]" in pe_out
+                or "[GRÜN]" not in pe_out
+                or "PE_ML_UNAVAILABLE" in pe_out
+                or "PE_ML_HIGH" in pe_out
+                or "PE_ML_SUSPICIOUS" in pe_out
+                or "PE_LIB_MISSING" in pe_out
+            ):
+                print(
+                    "FEHLER: PE-ML-Stufe auf unsigniertem Benign-PE fehlgeschlagen "
+                    "oder meldete Fehlalarm/PE_ML_UNAVAILABLE.",
+                    file=sys.stderr,
+                )
+                return 1
+
+            # 3. Malaz.exe self-scan: must not crash, must not emit PE_ML_UNAVAILABLE or PE-ML FP.
+            self_run = subprocess.run(
+                [str(exe), "--static-only", "--cli", str(exe)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=args.timeout,
+                cwd=tmp,
+            )
+            self_out = (self_run.stdout or "") + (self_run.stderr or "")
+            print(self_out.strip())
+            if (
+                "[FEHLER]" in self_out
+                or "PE_ML_UNAVAILABLE" in self_out
+                or "PE_ML_HIGH" in self_out
+                or "PE_ML_SUSPICIOUS" in self_out
+            ):
+                print(
+                    "FEHLER: Malaz.exe-Selbstscan meldet PE-ML-Fehlalarm oder PE_ML_UNAVAILABLE.",
+                    file=sys.stderr,
+                )
+                return 1
+        print("OK: PDF-Strukturstufe, Offline-PE-ML und Malaz.exe-Selbstscan (0 FP) im gebauten EXE gruen.")
         return 0
     finally:
         _remove_new_logs(exe, before)

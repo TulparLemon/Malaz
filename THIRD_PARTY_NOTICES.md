@@ -82,6 +82,12 @@ The table below matches the machine-readable CycloneDX 1.5 SBOM (`sbom.json`, ge
 
 In Nuitka standalone builds, compiled Python modules and Qt/PySide6 libraries are distributed together in a self-contained folder. Rather than relying on LGPLv3 Section 4 relinking mechanics, Malaz explicitly exercises **LGPLv3 Section 3** (and Qt/PySide6's dual **GPL-3.0** licensing option) to convey the combined work under **GPL-3.0-or-later** (`THIRD_PARTY_LICENSES/pyside6*/licenses/LICENSE.GPLv3`). PySide6, shiboken6, Qt, and `pcodedmp` are used unmodified from their upstream releases (corresponding upstream sources available via PyPI, <https://code.qt.io/>, and <https://github.com/bontchev/pcodedmp>). Redistributors of binary builds must ensure access to both the Malaz source tree and corresponding upstream package sources as required by GPLv3 Section 6.
 
+## Bundled Offline ML Model & Feature Schema
+
+| Component | License | Provenance & Role |
+|---|---|---|
+| `rules/models/pe_ember2024_v1.npz` & `src/malaz/core/pe_ml_features.py` | **Apache-2.0** (`rules/models/LICENSE-Apache-2.0-EMBER2024.txt`; GPLv3-compatible) | Compact Pure-NumPy PE GBDT trained offline on `joyce8/EMBER2024` (revision `3d23efef7c0f0b702c5024400cfff4c3744a3832`) and derived non-signature `thrember` v3 feature schema (`FutureComputing4AI/EMBER2024`, commit `0ef753e81d98bf209f71b03cd331dfc190b5b54d`; Joyce et al., arXiv:2506.05074). Zero additional runtime dependencies (`lightgbm`/`scipy`/`scikit-learn` are training-only in `scripts/requirements-ml-train.txt` and never shipped). |
+
 ## Rules & Optional Threat Feeds
 
 | Source | License | Bundled in Releases? |

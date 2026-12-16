@@ -177,30 +177,100 @@ def _scan_file(path: Path, root: Path, *, source: bool) -> list[Finding]:
     return _scan_bytes(path.read_bytes(), rel, source=source)
 
 
-def scan_directory(root: Path, *, source: bool = False) -> list[Finding]:
+_ML_MODEL_LICENSE_REL = "rules/models/license-apache-2.0-ember2024.txt"
+_ML_MODEL_MAX_BYTES = 3 * 1024 * 1024
+
+
+def _check_ml_model_entries(
+    entries: list[tuple[str, int]],
+    *,
+    require_model: bool = False,
+) -> list[Finding]:
+    """Verify bundled ML model license and single-NPZ invariant when present/required."""
+    normalized: list[tuple[str, str, int]] = []
+    for raw_name, size in entries:
+        low = raw_name.replace("\\", "/").lower()
+        rel = low[low.index("rules/models/"):] if "/rules/models/" in low else low
+        normalized.append((raw_name, rel, size))
+
+    model_entries = [(orig, rel, sz) for orig, rel, sz in normalized if rel.startswith("rules/models/")]
+    npz_everywhere = [(orig, rel, sz) for orig, rel, sz in normalized if rel.endswith(".npz")]
+    if not model_entries and not npz_everywhere and not require_model:
+        return []
+
     findings: list[Finding] = []
-    if not root.is_dir():
-        return [Finding(str(root), "invalid-target", "target must be an existing directory")]
-    for path in sorted(p for p in root.rglob("*") if p.is_file()):
-        findings.extend(_scan_file(path, root, source=source))
+    for orig, rel, _sz in npz_everywhere:
+        if not rel.startswith("rules/models/"):
+            findings.append(
+                Finding(orig, "unexpected-ml-model", "NPZ model outside rules/models/")
+            )
+
+    model_npzs = [(orig, rel, sz) for orig, rel, sz in model_entries if rel.endswith(".npz")]
+    if len(model_npzs) != 1:
+        findings.append(
+            Finding(
+                "rules/models",
+                "ml-model-count",
+                f"expected exactly 1 .npz model under rules/models/, found {len(model_npzs)}",
+            )
+        )
+    else:
+        orig, _rel, sz = model_npzs[0]
+        if sz > _ML_MODEL_MAX_BYTES:
+            findings.append(
+                Finding(
+                    orig,
+                    "ml-model-size",
+                    f"bundled ML model exceeds 3 MiB cap ({sz} > {_ML_MODEL_MAX_BYTES})",
+                )
+            )
+
+    if not any(rel == _ML_MODEL_LICENSE_REL for _orig, rel, _sz in model_entries):
+        findings.append(
+            Finding(
+                "rules/models/LICENSE-Apache-2.0-EMBER2024.txt",
+                "ml-model-license-missing",
+                "required Apache-2.0 license file for bundled EMBER2024 model is missing",
+            )
+        )
     return findings
 
 
-def scan_archive(path: Path, *, source: bool = False) -> list[Finding]:
+def scan_directory(
+    root: Path, *, source: bool = False, require_ml_model: bool = False
+) -> list[Finding]:
+    findings: list[Finding] = []
+    if not root.is_dir():
+        return [Finding(str(root), "invalid-target", "target must be an existing directory")]
+    entries: list[tuple[str, int]] = []
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        rel = path.relative_to(root).as_posix()
+        entries.append((rel, path.stat().st_size))
+        findings.extend(_scan_file(path, root, source=source))
+    findings.extend(_check_ml_model_entries(entries, require_model=require_ml_model))
+    return findings
+
+
+def scan_archive(
+    path: Path, *, source: bool = False, require_ml_model: bool = False
+) -> list[Finding]:
     findings: list[Finding] = []
     if not path.is_file():
         return [Finding(str(path), "invalid-target", "target must be an existing archive")]
+    entries: list[tuple[str, int]] = []
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
             if info.is_dir():
                 continue
             name = info.filename.replace("\\", "/")
+            entries.append((name, info.file_size))
             if _is_forbidden(name, source=source):
                 findings.append(Finding(name, "forbidden-runtime-file", "must not ship"))
                 continue
             if Path(name).suffix.lower() not in _TEXT_SUFFIXES:
                 continue
             findings.extend(_scan_bytes(archive.read(info), name, source=source))
+    findings.extend(_check_ml_model_entries(entries, require_model=require_ml_model))
     return findings
 
 

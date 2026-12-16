@@ -172,6 +172,8 @@ def test_jede_stufenmeldung_ist_entweder_gemeldet_oder_bewusst_ausgenommen():
         "PE_SECTION_PARSE_WARN",
         "PE_TLS_PARSE_WARN",
         "PE_IMPORT_PARSE_WARN",
+        "PE_ML_SKIPPED",
+        "PE_ML_UNAVAILABLE",
         "HEIC_BOX_LIMIT",
         "OFFICE_XLM_PRESENT",
         "OFFICE_XLM_TIMEOUT",

@@ -850,6 +850,61 @@ MUTATIONS: tuple[Mutation, ...] = (
             "entgehen Vollbild-Phishing-Widgets, die nicht in page /Annots stehen."
         ),
     ),
+    Mutation(
+        name="pe-ml-high-aus",
+        file="src/malaz/pipelines/pe_pipeline.py",
+        old="        if prob >= model.t_high:",
+        new="        if False and prob >= model.t_high:",
+        test="tests/test_pe_ml.py::test_pe_ml_pipeline_high_and_scoring",
+        why=(
+            "Spec 021b (#56): ohne PE_ML_HIGH-Emission verliert das Offline-PE-ML-"
+            "Modell seinen Triage-Beitrag auf unbekannten/gepackten unsignierten PEs."
+        ),
+    ),
+    Mutation(
+        name="pe-ml-signed-guard-aus",
+        file="src/malaz/pipelines/pe_pipeline.py",
+        old='        if config.PE_ML_SKIP_SIGNED and auth_state == "Valid":',
+        new='        if False and config.PE_ML_SKIP_SIGNED and auth_state == "Valid":',
+        test="tests/test_pe_ml.py::test_pe_ml_signed_valid_is_skipped",
+        why=(
+            "Spec 021b (#57): ohne Valid-Authenticode-Guard wuerde PE-ML auch auf "
+            "gueltig signierten Windows-/Hersteller-PEs laufen und FP/Latenz verursachen."
+        ),
+    ),
+    Mutation(
+        name="pe-ml-sha256-pin-aus",
+        file="src/malaz/core/pe_ml.py",
+        old="    if not hmac.compare_digest(actual_sha, pin):",
+        new="    if False and not hmac.compare_digest(actual_sha, pin):",
+        test="tests/test_pe_ml.py::test_pe_ml_tampered_sha256_returns_unavailable",
+        why=(
+            "Spec 021b (#58): ohne SHA-256-Pinning koennte ein manipuliertes "
+            "pe_ember2024_v1.npz-Modell still geladen werden statt PE_ML_UNAVAILABLE."
+        ),
+    ),
+    Mutation(
+        name="pe-ml-truncated-skip-aus",
+        file="src/malaz/pipelines/pe_pipeline.py",
+        old="        if len(ctx.data) < ctx.size or len(ctx.data) > config.PE_ML_MAX_BYTES:",
+        new="        if False and (len(ctx.data) < ctx.size or len(ctx.data) > config.PE_ML_MAX_BYTES):",
+        test="tests/test_pe_ml.py::test_pe_ml_truncated_and_oversize_emit_skipped",
+        why=(
+            "Spec 021b (#59): ohne Groessen-/Kuerzungs-Guard wuerden >64-MiB-PEs "
+            "still unvollstaendig statt mit PE_ML_SKIPPED (§3.1) bewertet."
+        ),
+    ),
+    Mutation(
+        name="pe-ml-security-dir-excluded-aus",
+        file="src/malaz/core/pe_ml_features.py",
+        old='    "EXCEPTION",\n    "BASERELOC",',
+        new='    "EXCEPTION",\n    "SECURITY",\n    "BASERELOC",',
+        test="tests/test_pe_ml.py::test_pe_ml_feature_dim_and_security_dir_excluded",
+        why=(
+            "Spec 021b (#60): DataDirectories[SECURITY] darf niemals in den "
+            "2.558-Feature-Vektor gelangen (Anti-Signatur-Leakage-Invariante)."
+        ),
+    ),
 )
 
 
@@ -919,6 +974,13 @@ def make_copy() -> Path:
             shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
         else:
             shutil.copy2(source, target)
+    models_src = ROOT / "rules" / "models"
+    if models_src.is_dir():
+        shutil.copytree(
+            models_src,
+            tmp / "rules" / "models",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
     return tmp
 
 

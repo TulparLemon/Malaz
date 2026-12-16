@@ -30,6 +30,7 @@ import re
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tarfile
 import zipfile
@@ -234,7 +235,7 @@ def _has_valid_clean_header(path: Path, ext: str) -> bool:
 def _derive_vendor_group(base_tag: str, rel_parts: tuple[str, ...], stem: str) -> str:
     """Derive a stable vendor/project group so sibling files never split across cal/vb100."""
     stem_low = _vendor_slug(stem)
-    if base_tag in ("ms_sys32", "ms_dotnet"):
+    if base_tag in ("ms_sys32", "ms_syswow64", "ms_dotnet"):
         # Group Windows system binaries by 3-char subsystem prefix (e.g. api, d3d, wmi, net)
         prefix = re.sub(r"[^a-z0-9]", "", stem_low)[:3] or "sys"
         return f"{base_tag}:{prefix}"
@@ -270,6 +271,9 @@ def _derive_vendor_group(base_tag: str, rel_parts: tuple[str, ...], stem: str) -
         parts = stem_low.split("_")
         grp = "_".join(parts[:2]) if len(parts) >= 2 else stem_low
         return f"{base_tag}:{grp}"
+    if base_tag.startswith("oss_ext_"):
+        proj = _vendor_slug(rel_parts[0]) if rel_parts else stem_low
+        return f"oss_ext:{proj}"
     return _vendor_slug(base_tag)
 
 
@@ -793,74 +797,91 @@ def _build_clean_jar(idx: int) -> bytes:
 def _generate_deterministic_clean_candidates(
     *,
     counts_by_cat: dict[str, int],
+    seed: str = "malaz-qa005-v1",
 ) -> list[Candidate]:
     """Generate clean, vendor-grouped synthetic candidates to top up underrepresented categories."""
     out: list[Candidate] = []
+    if seed == "malaz-qa005-v1":
+        idx_offset = 0
+        vg_pfx = "synth_"
+    else:
+        idx_offset = 10_000 + (int(hashlib.sha256(seed.encode("utf-8")).hexdigest()[:6], 16) % 800_000)
+        seed_slug = re.sub(r"[^a-z0-9]+", "_", seed.lower()).strip("_")[:20] or "s"
+        vg_pfx = f"synth_{seed_slug}_"
 
     for i in range(counts_by_cat.get("pdf_real", 0)):
-        raw = _build_clean_pdf(i, with_form=(i % 3 == 1), with_link=(i % 3 == 2))
-        out.append(_make_candidate(raw, ext=".pdf", category="pdf_real", vendor_group=f"synth_pdf:{i // 4}"))
+        idx = idx_offset + i
+        raw = _build_clean_pdf(idx, with_form=(i % 3 == 1), with_link=(i % 3 == 2))
+        out.append(
+            _make_candidate(raw, ext=".pdf", category="pdf_real", vendor_group=f"{vg_pfx}pdf:{i // 4}")
+        )
 
     for i in range(counts_by_cat.get("office_real", 0)):
+        idx = idx_offset + i
         mod = i % 3
         if mod == 0:
-            raw, ext = _build_clean_docx(i), ".docx"
+            raw, ext = _build_clean_docx(idx), ".docx"
         elif mod == 1:
-            raw, ext = _build_clean_xlsx(i), ".xlsx"
+            raw, ext = _build_clean_xlsx(idx), ".xlsx"
         else:
-            raw, ext = _build_clean_rtf(i), ".rtf"
+            raw, ext = _build_clean_rtf(idx), ".rtf"
         out.append(
-            _make_candidate(raw, ext=ext, category="office_real", vendor_group=f"synth_office:{i // 4}")
+            _make_candidate(raw, ext=ext, category="office_real", vendor_group=f"{vg_pfx}office:{i // 4}")
         )
 
     for i in range(counts_by_cat.get("js_and_scripts", 0)):
+        idx = idx_offset + i
         mod = i % 5
         if mod in (0, 1, 2):
-            raw, ext = _build_clean_js(i), ".js"
+            raw, ext = _build_clean_js(idx), ".js"
         elif mod == 3:
-            raw, ext = _build_clean_ps1(i), ".ps1"
+            raw, ext = _build_clean_ps1(idx), ".ps1"
         else:
-            raw, ext = _build_clean_bat(i), ".bat"
+            raw, ext = _build_clean_bat(idx), ".bat"
         out.append(
-            _make_candidate(raw, ext=ext, category="js_and_scripts", vendor_group=f"synth_script:{i // 4}")
+            _make_candidate(raw, ext=ext, category="js_and_scripts", vendor_group=f"{vg_pfx}script:{i // 4}")
         )
 
     for i in range(counts_by_cat.get("html_svg", 0)):
+        idx = idx_offset + i
         if i % 2 == 0:
-            raw, ext = _build_clean_html(i), ".html"
+            raw, ext = _build_clean_html(idx), ".html"
         else:
-            raw, ext = _build_clean_svg(i), ".svg"
-        out.append(_make_candidate(raw, ext=ext, category="html_svg", vendor_group=f"synth_web:{i // 4}"))
+            raw, ext = _build_clean_svg(idx), ".svg"
+        out.append(_make_candidate(raw, ext=ext, category="html_svg", vendor_group=f"{vg_pfx}web:{i // 4}"))
 
     for i in range(counts_by_cat.get("archives_images", 0)):
+        idx = idx_offset + i
         mod = i % 3
         if mod == 0:
-            raw, ext = _build_clean_zip(i), ".zip"
+            raw, ext = _build_clean_zip(idx), ".zip"
         elif mod == 1:
-            raw, ext = _build_clean_targz(i), ".gz"
+            raw, ext = _build_clean_targz(idx), ".gz"
         else:
-            raw, ext = _build_clean_iso(i), ".iso"
+            raw, ext = _build_clean_iso(idx), ".iso"
         out.append(
-            _make_candidate(raw, ext=ext, category="archives_images", vendor_group=f"synth_arch:{i // 3}")
+            _make_candidate(raw, ext=ext, category="archives_images", vendor_group=f"{vg_pfx}arch:{i // 3}")
         )
 
     for i in range(counts_by_cat.get("email_shortcuts", 0)):
+        idx = idx_offset + i
         mod = i % 3
         if mod == 0:
-            raw, ext = _build_clean_eml(i), ".eml"
+            raw, ext = _build_clean_eml(idx), ".eml"
         elif mod == 1:
-            raw, ext = _build_clean_url(i), ".url"
+            raw, ext = _build_clean_url(idx), ".url"
         else:
-            raw, ext = _build_clean_lnk(i), ".lnk"
+            raw, ext = _build_clean_lnk(idx), ".lnk"
         out.append(
-            _make_candidate(raw, ext=ext, category="email_shortcuts", vendor_group=f"synth_mail:{i // 3}")
+            _make_candidate(raw, ext=ext, category="email_shortcuts", vendor_group=f"{vg_pfx}mail:{i // 3}")
         )
 
     for i in range(counts_by_cat.get("benign_frozen_misc", 0)):
-        raw = _build_clean_jar(i)
+        idx = idx_offset + i
+        raw = _build_clean_jar(idx)
         out.append(
             _make_candidate(
-                raw, ext=".jar", category="benign_frozen_misc", vendor_group=f"synth_jar:{i // 3}"
+                raw, ext=".jar", category="benign_frozen_misc", vendor_group=f"{vg_pfx}jar:{i // 3}"
             )
         )
 
@@ -946,7 +967,12 @@ def _collect_benign_frozen() -> list[Candidate]:
     return out
 
 
-def collect_default_windows_candidates(*, include_synthetic_fill: bool = True) -> list[Candidate]:
+def collect_default_windows_candidates(
+    *,
+    include_synthetic_fill: bool = True,
+    seed: str = "malaz-qa005-v1",
+    extra_oss_dirs: tuple[Path, ...] | list[Path] = (),
+) -> list[Candidate]:
     """Collect clean real-world files from safe Windows/OSS/fp_korpus locations (offline)."""
     candidates: list[Candidate] = []
     local_app = Path(os.environ.get("LOCALAPPDATA", ""))
@@ -960,6 +986,17 @@ def collect_default_windows_candidates(*, include_synthetic_fill: bool = True) -
             "pe_signed_sys",
             "std",
             "ms_sys32",
+            frozenset({".exe", ".dll"}),
+            4096,
+            STD_MAX_BYTES,
+            False,
+            500,
+        ),
+        (
+            Path(r"C:\Windows\SysWOW64"),
+            "pe_signed_sys",
+            "std",
+            "ms_syswow64",
             frozenset({".exe", ".dll"}),
             4096,
             STD_MAX_BYTES,
@@ -1340,6 +1377,35 @@ def collect_default_windows_candidates(*, include_synthetic_fill: bool = True) -
         ),
     ]
 
+    for idx_oss, extra_dir in enumerate(extra_oss_dirs):
+        oss_tag = f"oss_ext_{idx_oss}"
+        specs.append(
+            (
+                Path(extra_dir),
+                "pe_oss_unsigned",
+                "std",
+                oss_tag,
+                frozenset({".exe", ".dll", ".pyd", ".ocx"}),
+                4096,
+                STD_MAX_BYTES,
+                True,
+                1000,
+            )
+        )
+        specs.append(
+            (
+                Path(extra_dir),
+                "hard_benign_pe",
+                "hard_pe",
+                oss_tag,
+                frozenset({".exe", ".dll", ".pyd", ".ocx"}),
+                HARDPE_MIN_BYTES,
+                HARDPE_MAX_BYTES,
+                True,
+                600,
+            )
+        )
+
     for (
         rdir,
         cat,
@@ -1377,8 +1443,9 @@ def collect_default_windows_candidates(*, include_synthetic_fill: bool = True) -
                     "html_svg": 100,
                     "archives_images": 100,
                     "email_shortcuts": 80,
-                    "benign_frozen_misc": 30,
-                }
+                    "benign_frozen_misc": 30 if seed == "malaz-qa005-v1" else 60,
+                },
+                seed=seed,
             )
         )
 
@@ -1467,6 +1534,7 @@ def _select_for_split(
     targets: dict[str, int],
     max_total_bytes: int,
     seed: str,
+    prefer_oss_ext_pe: bool = False,
 ) -> list[Candidate]:
     """Select candidates per category respecting exact byte budget and diversity."""
     by_cat: dict[str, list[Candidate]] = defaultdict(list)
@@ -1503,29 +1571,47 @@ def _select_for_split(
                 )
             )
 
-        vg_keys = sorted(
-            by_vg.keys(),
-            key=lambda g: hashlib.sha256(f"rr:{seed}:{cat}:{g}".encode()).hexdigest(),
-        )
+        def _vg_sort_key(g: str, _cat: str = cat) -> tuple[int, str]:
+            prio = (
+                0
+                if (
+                    prefer_oss_ext_pe
+                    and _cat in ("pe_oss_unsigned", "hard_benign_pe")
+                    and g.startswith("oss_ext:")
+                )
+                else 1
+            )
+            return (prio, hashlib.sha256(f"rr:{seed}:{_cat}:{g}".encode()).hexdigest())
+
+        vg_keys = sorted(by_vg.keys(), key=_vg_sort_key)
         picked = 0
         idx_map = {g: 0 for g in vg_keys}
-        while picked < goal:
-            progressed = False
-            for vg in vg_keys:
-                if picked >= goal:
-                    break
-                items = by_vg[vg]
-                while idx_map[vg] < len(items):
-                    cand = items[idx_map[vg]]
-                    idx_map[vg] += 1
-                    if used_bytes + cand.size_bytes <= max_total_bytes:
-                        selected.append(cand)
-                        used_bytes += cand.size_bytes
-                        picked += 1
-                        progressed = True
+        vg_phases = (
+            [
+                [g for g in vg_keys if g.startswith("oss_ext:")],
+                [g for g in vg_keys if not g.startswith("oss_ext:")],
+            ]
+            if (prefer_oss_ext_pe and cat in ("pe_oss_unsigned", "hard_benign_pe"))
+            else [vg_keys]
+        )
+        for phase_vgs in vg_phases:
+            while picked < goal and phase_vgs:
+                progressed = False
+                for vg in phase_vgs:
+                    if picked >= goal:
                         break
-            if not progressed:
-                break
+                    items = by_vg[vg]
+                    while idx_map[vg] < len(items):
+                        cand = items[idx_map[vg]]
+                        idx_map[vg] += 1
+                        if used_bytes + cand.size_bytes <= max_total_bytes:
+                            selected.append(cand)
+                            used_bytes += cand.size_bytes
+                            picked += 1
+                            progressed = True
+                            break
+                if not progressed:
+                    break
 
     return selected
 
@@ -1564,6 +1650,97 @@ def _write_candidate_set(dest_dir: Path, items: list[Candidate]) -> list[dict[st
     return records
 
 
+def _load_excluded_manifests(
+    manifest_paths: tuple[Path, ...] | list[Path],
+) -> tuple[set[str], set[str]]:
+    """Load SHA-256 hashes and vendor_groups from prior build_manifest.json files."""
+    excl_hashes: set[str] = set()
+    excl_vgs: set[str] = set()
+    for mpath in manifest_paths:
+        p = Path(mpath)
+        if not p.is_file():
+            raise BuildCorpusError(f"--exclude-manifest nicht gefunden: {p}")
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise BuildCorpusError(f"--exclude-manifest unlesbar ({p}): {exc}") from exc
+        if not isinstance(doc, dict):
+            raise BuildCorpusError(f"--exclude-manifest ist kein JSON-Objekt: {p}")
+        for val in doc.values():
+            if isinstance(val, dict) and isinstance(val.get("files"), list):
+                for rec in val["files"]:
+                    if isinstance(rec, dict):
+                        h = rec.get("sha256")
+                        vg = rec.get("vendor_group")
+                        if isinstance(h, str) and h:
+                            excl_hashes.add(h.lower())
+                        if isinstance(vg, str) and vg:
+                            excl_vgs.add(vg)
+    return excl_hashes, excl_vgs
+
+
+def _verify_unsigned_pe_counts(
+    dest_dir: Path,
+    records: list[dict[str, Any]],
+) -> tuple[int, int]:
+    """Count selected PEs in std (<=2 MiB) & hard_pe (2-10 MiB) with Authenticode != Valid."""
+    pe_exts = {".exe", ".dll", ".pyd", ".ocx", ".sys", ".sfx"}
+    std_paths: list[Path] = []
+    hard_paths: list[Path] = []
+    for rec in records:
+        name = str(rec.get("name", ""))
+        ext = Path(name).suffix.lower()
+        if ext not in pe_exts:
+            continue
+        fpath = dest_dir / str(rec["category"]) / name
+        if rec.get("tier") == "hard_pe":
+            hard_paths.append(fpath)
+        elif rec.get("category") == "pe_oss_unsigned":
+            std_paths.append(fpath)
+
+    all_paths = std_paths + hard_paths
+    if not all_paths:
+        return 0, 0
+
+    valid_set: set[str] = set()
+    if os.name == "nt":
+        pwsh = shutil.which("powershell.exe") or shutil.which("powershell")
+        if pwsh:
+            # Batch Get-AuthenticodeSignature via stdin paths to avoid 300+ process spawns.
+            ps_script = (
+                "$input | ForEach-Object { "
+                "$p = $_.Trim(); "
+                "if ($p) { "
+                "$s = (Get-AuthenticodeSignature -LiteralPath $p -ErrorAction SilentlyContinue).Status; "
+                "Write-Output ($p + '|' + [string]$s) "
+                "} }"
+            )
+            proc = subprocess.run(
+                [pwsh, "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                input="\n".join(str(p) for p in all_paths),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if "|" in line:
+                        p_str, st_str = line.rsplit("|", 1)
+                        if st_str.strip() == "Valid":
+                            valid_set.add(os.path.normcase(os.path.abspath(p_str.strip())))
+
+    uns_std = sum(
+        1 for p in std_paths if os.path.normcase(os.path.abspath(str(p))) not in valid_set
+    )
+    uns_hard = sum(
+        1 for p in hard_paths if os.path.normcase(os.path.abspath(str(p))) not in valid_set
+    )
+    return uns_std, uns_hard
+
+
 def build_clean_corpora(
     out_dir: Path,
     candidates: list[Candidate],
@@ -1576,6 +1753,11 @@ def build_clean_corpora(
     min_cal_files: int = 1,
     min_vb100_files: int = 1,
     emit_vb100_splits: bool = True,
+    exclude_manifests: tuple[Path, ...] | list[Path] = (),
+    vb100_only: bool = False,
+    vb100_name: str = "clean-vb100-v1",
+    min_unsigned_pe_std: int = 0,
+    min_unsigned_pe_hard: int = 0,
 ) -> dict[str, Any]:
     """Deterministically partition candidates into vendor-disjoint cal & vb100 sets."""
     out_abs = Path(os.path.abspath(str(out_dir)))
@@ -1599,12 +1781,27 @@ def build_clean_corpora(
     if min_cal_files < 0 or min_vb100_files < 0:
         raise BuildCorpusError("--min-cal-files und --min-vb100-files muessen >= 0 sein.")
 
+    excl_hashes, excl_vgs = _load_excluded_manifests(exclude_manifests)
+
     # Ensure clean target directories
     cal_dir = out_abs / "clean-cal-v1"
-    vb_dir = out_abs / "clean-vb100-v1"
-    vb_std_dir = out_abs / "clean-vb100-std"
-    vb_hard_dir = out_abs / "clean-vb100-hardpe"
-    for d in (cal_dir, vb_dir, vb_std_dir, vb_hard_dir):
+    vb_dir = out_abs / vb100_name
+    vb_std_dir = (
+        out_abs / f"{vb100_name}-std"
+        if vb100_name != "clean-vb100-v1"
+        else out_abs / "clean-vb100-std"
+    )
+    vb_hard_dir = (
+        out_abs / f"{vb100_name}-hardpe"
+        if vb100_name != "clean-vb100-v1"
+        else out_abs / "clean-vb100-hardpe"
+    )
+    check_dirs = (
+        (vb_dir, vb_std_dir, vb_hard_dir)
+        if vb100_only
+        else (cal_dir, vb_dir, vb_std_dir, vb_hard_dir)
+    )
+    for d in check_dirs:
         if os.path.lexists(str(d)):
             if _is_reparse_or_symlink(d):
                 raise BuildCorpusError(f"Zielverzeichnis ist ein Symlink: {d}")
@@ -1614,17 +1811,28 @@ def build_clean_corpora(
     cal_t = dict(cal_targets or DEFAULT_CAL_TARGETS)
     vb_t = dict(vb100_targets or DEFAULT_VB100_TARGETS)
 
-    deduped = _deduplicate_candidates(candidates)
-    vg_assign = _assign_vendor_groups(deduped, seed=seed, cal_targets=cal_t, vb100_targets=vb_t)
+    deduped = [
+        c
+        for c in _deduplicate_candidates(candidates)
+        if c.sha256.lower() not in excl_hashes and c.vendor_group not in excl_vgs
+    ]
+    if vb100_only:
+        cal_sel: list[Candidate] = []
+        vb_pool = deduped
+    else:
+        vg_assign = _assign_vendor_groups(deduped, seed=seed, cal_targets=cal_t, vb100_targets=vb_t)
+        cal_pool = [c for c in deduped if vg_assign[c.vendor_group] == "cal"]
+        vb_pool = [c for c in deduped if vg_assign[c.vendor_group] == "vb100"]
+        cal_sel = _select_for_split(
+            cal_pool, targets=cal_t, max_total_bytes=cal_max_mb * 1024 * 1024, seed=f"{seed}:cal"
+        )
 
-    cal_pool = [c for c in deduped if vg_assign[c.vendor_group] == "cal"]
-    vb_pool = [c for c in deduped if vg_assign[c.vendor_group] == "vb100"]
-
-    cal_sel = _select_for_split(
-        cal_pool, targets=cal_t, max_total_bytes=cal_max_mb * 1024 * 1024, seed=f"{seed}:cal"
-    )
     vb_sel = _select_for_split(
-        vb_pool, targets=vb_t, max_total_bytes=vb100_max_mb * 1024 * 1024, seed=f"{seed}:vb100"
+        vb_pool,
+        targets=vb_t,
+        max_total_bytes=vb100_max_mb * 1024 * 1024,
+        seed=f"{seed}:vb100",
+        prefer_oss_ext_pe=(min_unsigned_pe_std > 0 or min_unsigned_pe_hard > 0),
     )
 
     # Hard fail-closed post-conditions (AMTSO & anti-leakage guarantees)
@@ -1632,6 +1840,8 @@ def build_clean_corpora(
     vb_hashes = {c.sha256 for c in vb_sel}
     if cal_hashes & vb_hashes:
         raise BuildCorpusError("SHA-256-Ueberlappung zwischen clean-cal-v1 und clean-vb100-v1!")
+    if (cal_hashes | vb_hashes) & excl_hashes:
+        raise BuildCorpusError("SHA-256-Ueberlappung mit --exclude-manifest!")
 
     cal_vgs = {c.vendor_group for c in cal_sel}
     vb_vgs = {c.vendor_group for c in vb_sel}
@@ -1639,17 +1849,19 @@ def build_clean_corpora(
         raise BuildCorpusError(
             f"Vendor-Group-Leakage zwischen clean-cal-v1 und clean-vb100-v1: {cal_vgs & vb_vgs}"
         )
+    if (cal_vgs | vb_vgs) & excl_vgs:
+        raise BuildCorpusError("Vendor-Group-Ueberlappung mit --exclude-manifest!")
 
     vb_total_bytes = sum(c.size_bytes for c in vb_sel)
     if vb_total_bytes > vb100_max_mb * 1024 * 1024:
-        raise BuildCorpusError(f"clean-vb100-v1 ueberschreitet {vb100_max_mb} MiB: {vb_total_bytes} Bytes")
-    if len(cal_sel) < min_cal_files:
+        raise BuildCorpusError(f"{vb100_name} ueberschreitet {vb100_max_mb} MiB: {vb_total_bytes} Bytes")
+    if not vb100_only and len(cal_sel) < min_cal_files:
         raise BuildCorpusError(
             f"clean-cal-v1 hat nur {len(cal_sel)} Dateien (< min_cal_files={min_cal_files})."
         )
     if len(vb_sel) < min_vb100_files:
         raise BuildCorpusError(
-            f"clean-vb100-v1 hat nur {len(vb_sel)} Dateien (< min_vb100_files={min_vb100_files})."
+            f"{vb100_name} hat nur {len(vb_sel)} Dateien (< min_vb100_files={min_vb100_files})."
         )
 
     pre_opsec_view = {
@@ -1664,8 +1876,18 @@ def build_clean_corpora(
         )
 
     out_abs.mkdir(parents=True, exist_ok=True)
-    cal_records = _write_candidate_set(cal_dir, cal_sel)
+    cal_records = [] if vb100_only else _write_candidate_set(cal_dir, cal_sel)
     vb_records = _write_candidate_set(vb_dir, vb_sel)
+
+    uns_std_cnt, uns_hard_cnt = _verify_unsigned_pe_counts(vb_dir, vb_records)
+    if uns_std_cnt < min_unsigned_pe_std:
+        raise BuildCorpusError(
+            f"{vb100_name} hat nur {uns_std_cnt} unsignierte Standard-PEs (< {min_unsigned_pe_std})."
+        )
+    if uns_hard_cnt < min_unsigned_pe_hard:
+        raise BuildCorpusError(
+            f"{vb100_name} hat nur {uns_hard_cnt} unsignierte Hard-Benign-PEs (< {min_unsigned_pe_hard})."
+        )
 
     vb_std_items = [c for c in vb_sel if c.tier == "std"]
     vb_hard_items = [c for c in vb_sel if c.tier == "hard_pe"]
@@ -1701,6 +1923,13 @@ def build_clean_corpora(
             "sha256_overlap": 0,
             "vendor_group_overlap": 0,
             "vb100_within_900_mib": vb_total_bytes <= 900 * 1024 * 1024,
+        },
+        "exclusion_and_unsigned_audit": {
+            "excluded_manifests_count": len(exclude_manifests),
+            "excluded_sha256_overlap": 0,
+            "excluded_vendor_group_overlap": 0,
+            "unsigned_pe_std_verified": uns_std_cnt,
+            "unsigned_pe_hard_verified": uns_hard_cnt,
         },
         "clean_cal_v1": {
             "summary": _summarize(cal_records),
@@ -1758,13 +1987,23 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--min-vb100-files", type=int, default=1000)
     ap.add_argument("--no-vb100-splits", action="store_true")
     ap.add_argument("--no-synthetic-fill", action="store_true")
+    ap.add_argument("--vb100-only", action="store_true")
+    ap.add_argument("--vb100-name", default="clean-vb100-v1")
+    ap.add_argument("--exclude-manifest", type=Path, action="append", default=[])
+    ap.add_argument("--extra-oss-dir", type=Path, action="append", default=[])
+    ap.add_argument("--min-unsigned-pe-std", type=int, default=0)
+    ap.add_argument("--min-unsigned-pe-hard", type=int, default=0)
     return ap.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     try:
-        candidates = collect_default_windows_candidates(include_synthetic_fill=(not args.no_synthetic_fill))
+        candidates = collect_default_windows_candidates(
+            include_synthetic_fill=(not args.no_synthetic_fill),
+            seed=args.seed,
+            extra_oss_dirs=args.extra_oss_dir,
+        )
         doc = build_clean_corpora(
             args.out_dir,
             candidates,
@@ -1774,6 +2013,11 @@ def main(argv: list[str] | None = None) -> int:
             min_cal_files=args.min_cal_files,
             min_vb100_files=args.min_vb100_files,
             emit_vb100_splits=(not args.no_vb100_splits),
+            exclude_manifests=args.exclude_manifest,
+            vb100_only=args.vb100_only,
+            vb100_name=args.vb100_name,
+            min_unsigned_pe_std=args.min_unsigned_pe_std,
+            min_unsigned_pe_hard=args.min_unsigned_pe_hard,
         )
     except BuildCorpusError as exc:
         print(f"FEHLER: {exc}", file=sys.stderr)

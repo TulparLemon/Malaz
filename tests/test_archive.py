@@ -546,10 +546,10 @@ def test_nested_zip_verdict_flips_to_yellow(dispatcher, tmp_path):
 def test_pe_with_embedded_zip_stays_green(dispatcher, tmp_path):
     """Der harmlose Go-/Electron-Installer: PE mit eingebettetem App-ZIP."""
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-    from make_test_corpus_extended import _NEUTRAL_IMPORT, _import_pe
+    from make_corpus_v2 import _realistic_benign_pe
 
     inner = _make_zip({"app.txt": b"resources"})
-    installer = _import_pe((_NEUTRAL_IMPORT,), extra_overlay=inner)
+    installer = _realistic_benign_pe(99, extra_overlay=inner)
     result = _scan_file(dispatcher, installer, tmp_path / "installer.exe")
     assert result.detected_type == "pe"
     assert result.risk_level == RiskLevel.GREEN
