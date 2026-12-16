@@ -46,6 +46,9 @@ from .display import clamp_dialog_to_screen
 from .sanitize import masked_widget_text
 
 _DIALOG_CLOSE_WAIT_MS = 3000
+# Workers that timed out during close/reject stay referenced here so Python GC
+# cannot destroy a setAutoDelete(False) QRunnable while QThreadPool unwinds.
+_RETAINED_WORKERS: list[_PackInstallWorker] = []
 
 
 class _PackWorkerSignals(QObject):
@@ -322,7 +325,14 @@ class OfflinePacksDialog(QDialog):
         if self._running or not selected:
             return
         if self._worker is not None:
-            self._pool.waitForDone(_DIALOG_CLOSE_WAIT_MS)
+            if not self._pool.waitForDone(_DIALOG_CLOSE_WAIT_MS):
+                return
+            with suppress(Exception):
+                self._worker.signals.line.disconnect(self._on_log_line)
+            with suppress(Exception):
+                self._worker.signals.progress.disconnect(self._on_progress)
+            with suppress(Exception):
+                self._worker.signals.finished.disconnect(self._on_finished)
             self._worker = None
         self._running = True
         self._cancel_event.clear()
@@ -437,13 +447,19 @@ class OfflinePacksDialog(QDialog):
                 self._cancel_event.set()
             # Always wait for the dedicated pool to finish unwinding run()
             # before dropping the last Python reference to self._worker.
-            self._pool.waitForDone(_DIALOG_CLOSE_WAIT_MS)
+            drained = self._pool.waitForDone(_DIALOG_CLOSE_WAIT_MS)
             self._running = False
+            if not drained:
+                _RETAINED_WORKERS.append(self._worker)
             self._worker = None
         elif self._running:
             self._cancel_event.set()
             self._pool.waitForDone(_DIALOG_CLOSE_WAIT_MS)
             self._running = False
+
+    def accept(self) -> None:
+        self._cancel_and_drain()
+        super().accept()
 
     def reject(self) -> None:
         self._cancel_and_drain()

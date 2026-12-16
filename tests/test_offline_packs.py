@@ -356,3 +356,54 @@ def test_offline_packs_dialog_drains_pool_even_after_on_finished(
 
     assert events == ["wait(3000)"]
     assert dlg._worker is None
+
+
+def test_offline_packs_dialog_retains_worker_on_timeout_and_blocks_restart(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3: waitForDone timeout retains QRunnable ref and refuses overlapping restart."""
+    from malaz.gui import offline_packs_dialog as dlg_mod
+
+    retained_before = len(dlg_mod._RETAINED_WORKERS)
+    dlg = OfflinePacksDialog(
+        status_provider=lambda: [
+            offline_packs.OfflinePackInfo(offline_packs.PACK_ID_DIE, "MIT", 31.4, False),
+            offline_packs.OfflinePackInfo(offline_packs.PACK_ID_YARA_RL, "MIT", 4.0, True),
+            offline_packs.OfflinePackInfo(offline_packs.PACK_ID_YARA_SB, "DRL-1.1", 14.0, True),
+        ],
+    )
+
+    class _DummySignals:
+        class _Sig:
+            def disconnect(self, _slot) -> None:
+                pass
+
+        line = _Sig()
+        progress = _Sig()
+        finished = _Sig()
+
+    class _DummyWorker:
+        signals = _DummySignals()
+
+    started: list[object] = []
+    monkeypatch.setattr(dlg._pool, "waitForDone", lambda _ms: False)
+    monkeypatch.setattr(dlg._pool, "start", lambda w: started.append(w))
+
+    dummy = _DummyWorker()
+    dlg._worker = dummy  # type: ignore[assignment]
+    dlg._running = False
+    dlg._cancel_event.set()
+
+    # Clicking Install while previous worker fails to drain must NOT clear cancel or start a 2nd run
+    dlg._on_install_clicked()
+    assert started == []
+    assert dlg._cancel_event.is_set() is True
+    assert dlg._worker is dummy
+
+    # accept() also drains and retains the timed-out worker so GC cannot UAF QRunnable
+    dlg.accept()
+    assert dlg._worker is None
+    assert len(dlg_mod._RETAINED_WORKERS) == retained_before + 1
+    assert dlg_mod._RETAINED_WORKERS[-1] is dummy
+    # Clean up global test artifact
+    dlg_mod._RETAINED_WORKERS.pop()

@@ -543,3 +543,170 @@ def test_quick_scan_popup_close_event_drains_pool_even_after_on_finished(
 
     assert events == ["pool.wait(2000)"]
     assert popup._worker is None
+
+
+def test_quick_scan_popup_retains_worker_on_timeout_and_drains_on_restart(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3: closeEvent retains timed-out worker; start_scan drains before restarting."""
+    from malaz import procio
+    from malaz.gui import quick_scan_popup as popup_mod
+
+    retained_before = len(popup_mod._RETAINED_WORKERS)
+    popup = QuickScanPopup(["dummy.pdf"], auto_start=False)
+
+    class _DummySignals:
+        class _Sig:
+            def disconnect(self, _slot) -> None:
+                pass
+
+        progress = _Sig()
+        status = _Sig()
+        finished = _Sig()
+
+    class _DummyWorker:
+        signals = _DummySignals()
+
+        def cancel(self) -> None:
+            pass
+
+    started: list[object] = []
+    hard_shutdowns: list[bool] = []
+    monkeypatch.setattr(popup._pool, "waitForDone", lambda _ms: False)
+    monkeypatch.setattr(popup._pool, "start", lambda w: started.append(w))
+    monkeypatch.setattr(procio, "request_hard_shutdown", lambda: hard_shutdowns.append(True))
+
+    dummy = _DummyWorker()
+    popup._worker = dummy  # type: ignore[assignment]
+    popup._running = False
+
+    # Re-entering start_scan when prior worker hasn't drained must abort cleanly
+    popup.start_scan()
+    assert started == []
+    assert popup._worker is dummy
+
+    # Closing when both waitForDone calls time out retains the worker against premature GC
+    popup.close()
+    assert hard_shutdowns == [True]
+    assert popup._worker is None
+    assert len(popup_mod._RETAINED_WORKERS) == retained_before + 1
+    assert popup_mod._RETAINED_WORKERS[-1] is dummy
+    popup_mod._RETAINED_WORKERS.pop()
+
+
+def test_quick_scan_worker_real_ntfs_junctions_intact_and_broken(
+    tmp_path: Path,
+) -> None:
+    """Real Windows NTFS junctions (intact + broken) are skipped & surfaced via skipped_links."""
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Windows-only real NTFS junction test")
+
+    from malaz.core import toolpath
+
+    outside = tmp_path / "outside_target"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("must not descend", encoding="utf-8")
+
+    vanishing = tmp_path / "vanishing_target"
+    vanishing.mkdir()
+
+    scan_dir = tmp_path / "scan_dir"
+    scan_dir.mkdir()
+    (scan_dir / "normal.txt").write_text("regular file", encoding="utf-8")
+
+    junc_intact = scan_dir / "junc_intact"
+    junc_broken = scan_dir / "junc_broken"
+    try:
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junc_intact), str(outside)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junc_broken), str(vanishing)],
+            check=True,
+            capture_output=True,
+        )
+        vanishing.rmdir()  # Make junc_broken a real dangling NTFS junction
+
+        assert toolpath.is_symlink_or_junction(junc_intact) is True
+        assert toolpath.is_symlink_or_junction(junc_broken) is True
+        assert toolpath.is_symlink_or_junction(scan_dir / "normal.txt") is False
+
+        worker = QuickScanWorker([str(scan_dir)])
+        files, kind, truncated, io_errors, missing, total, skipped = worker._discover_files()
+        assert kind == "dir"
+        assert [Path(f).name for f in files] == ["normal.txt"]
+        assert truncated is False
+        assert io_errors == 0
+        assert missing == []
+        assert total == 1
+        assert skipped == 2
+    finally:
+        for j in (junc_intact, junc_broken):
+            subprocess.run(["cmd", "/c", "rmdir", str(j)], capture_output=True)
+
+
+def test_quick_scan_worker_unreadable_cloud_file_surfaces_core_error(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offline OneDrive placeholder that fails open() must surface CORE_ERROR (never GRÜN)."""
+    import builtins
+    import errno
+    import os
+    import stat
+    from types import SimpleNamespace
+
+    folder = tmp_path / "cloud_offline"
+    folder.mkdir()
+    offline_file = folder / "offline_doc.pdf"
+    offline_file.write_bytes(b"%PDF-1.4\n%%EOF\n")
+
+    real_lstat = os.lstat
+    real_open = builtins.open
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    target_key = os.path.normcase(str(offline_file))
+
+    def _mock_lstat(p):
+        if os.path.normcase(str(p)) == target_key:
+            return SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644,
+                st_file_attributes=reparse_attr,
+                st_reparse_tag=0x9000101A,  # IO_REPARSE_TAG_CLOUD_1
+            )
+        return real_lstat(p)
+
+    def _mock_open(file, *args, **kwargs):
+        if os.path.normcase(str(file)) == target_key:
+            raise OSError(errno.EACCES, "Cloud file provider is not running")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", _mock_lstat)
+    monkeypatch.setattr(builtins, "open", _mock_open)
+
+    disp = Dispatcher(
+        av_scanner=WindowsDefenderScanner(enabled=False),
+        clam_scanner=ClamAVScanner(enabled=False),
+    )
+    worker = QuickScanWorker([str(folder)], dispatcher=disp)
+    collected: list[QuickScanResult] = []
+    worker.signals.finished.connect(collected.append)
+    worker.run()
+
+    assert len(collected) == 1
+    qr = collected[0]
+    assert qr.skipped_links == 0
+    assert len(qr.results) == 1
+    res = qr.results[0]
+    assert any(ind.rule_id == "CORE_ERROR" for ind in res.all_indicators())
+
+    popup = QuickScanPopup([str(folder)], auto_start=False)
+    try:
+        popup.show_quick_result(qr)
+        assert "GRÜN" not in popup.verdict_label.text()
+        assert "GREEN" not in popup.verdict_label.text()
+    finally:
+        popup.close()

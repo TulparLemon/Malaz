@@ -50,6 +50,9 @@ _POPUP_MIN_HEIGHT = 260
 _POPUP_MAX_HEIGHT = 360
 _SCREEN_MARGIN_PX = 16
 _CLOSE_WAIT_MS = 2000
+# Workers that timed out during closeEvent stay referenced here so Python GC
+# cannot destroy a setAutoDelete(False) QRunnable while QThreadPool unwinds.
+_RETAINED_WORKERS: list[QuickScanWorker] = []
 
 
 def _extract_drl_author(ind: Indicator) -> str:
@@ -377,6 +380,16 @@ class QuickScanPopup(QWidget):
     def start_scan(self) -> None:
         if self._running:
             return
+        if self._worker is not None:
+            if not self._pool.waitForDone(_CLOSE_WAIT_MS):
+                return
+            with suppress(Exception):
+                self._worker.signals.progress.disconnect(self._on_progress)
+            with suppress(Exception):
+                self._worker.signals.status.disconnect(self._on_status)
+            with suppress(Exception):
+                self._worker.signals.finished.disconnect(self._on_finished)
+            self._worker = None
         self._running = True
         self._worker = QuickScanWorker(
             self._targets,
@@ -693,11 +706,14 @@ class QuickScanPopup(QWidget):
             # Always drain the dedicated pool before dropping self._worker:
             # finished is delivered via QueuedConnection, so _on_finished can
             # flip _running=False moments before the worker thread exits run().
-            if not self._pool.waitForDone(_CLOSE_WAIT_MS):
+            drained = self._pool.waitForDone(_CLOSE_WAIT_MS)
+            if not drained:
                 from ..procio import request_hard_shutdown
 
                 request_hard_shutdown()
-                self._pool.waitForDone(_CLOSE_WAIT_MS)
+                drained = self._pool.waitForDone(_CLOSE_WAIT_MS)
             self._running = False
+            if not drained:
+                _RETAINED_WORKERS.append(self._worker)
             self._worker = None
         super().closeEvent(event)

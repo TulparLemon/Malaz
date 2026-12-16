@@ -114,9 +114,9 @@ class _WinRegBackend:
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ) as key:
                 val, vtype = winreg.QueryValueEx(key, value_name)
-                if vtype != winreg.REG_SZ:
+                if vtype != winreg.REG_SZ or not isinstance(val, str):
                     return _INVALID_VALUE_TYPE_SENTINEL
-                return str(val) if val is not None else None
+                return val
         except FileNotFoundError:
             return None
         except OSError:
@@ -369,6 +369,8 @@ def get_explorer_menu_status(*, backend: RegistryBackend | None = None) -> Explo
         expected_icon = f"{chosen_exe},0" if chosen_exe else ""
         if file_icon != expected_icon or dir_icon != expected_icon:
             inconsistent = True
+        if not file_label or not dir_label:
+            inconsistent = True
 
     stale = True
     if chosen_exe:
@@ -440,7 +442,7 @@ def refresh_explorer_menu_label(
     """Update the localized context-menu label in both HKCU keys if registered."""
     be = backend or get_registry_backend()
     status = get_explorer_menu_status(backend=be)
-    if not status.supported or not status.registered:
+    if not status.supported or not status.registered or status.inconsistent or status.stale_path:
         return False
     label = localized_menu_label(lang=lang)
     be.write_sz(FILE_SHELL_SUBKEY, "", label)

@@ -233,3 +233,55 @@ def test_winreg_backend_rejects_reg_expand_sz(monkeypatch: pytest.MonkeyPatch) -
         be.read_value(explorer_menu.FILE_COMMAND_SUBKEY, "")
         == explorer_menu._INVALID_VALUE_TYPE_SENTINEL
     )
+
+
+def test_refresh_label_skips_inconsistent_and_stale_entries(tmp_path: Path) -> None:
+    exe = _make_fake_exe(tmp_path / "Malaz.exe")
+    backend = explorer_menu.InMemoryRegistryBackend(supported=True)
+    explorer_menu.register_explorer_menu(exe, lang="de", backend=backend)
+
+    # Tamper (Default) label to REG_EXPAND_SZ -> refresh MUST NOT overwrite or clear inconsistency
+    label_key = backend._norm(explorer_menu.FILE_SHELL_SUBKEY, "")
+    backend.value_types[label_key] = "REG_EXPAND_SZ"
+    assert explorer_menu.refresh_explorer_menu_label(lang="en", backend=backend) is False
+    st_tampered = explorer_menu.get_explorer_menu_status(backend=backend)
+    assert st_tampered.inconsistent is True
+    assert backend.value_types[label_key] == "REG_EXPAND_SZ"
+
+    # Restore clean entry, then delete dir label -> missing label is inconsistent & refresh refuses
+    explorer_menu.register_explorer_menu(exe, lang="de", backend=backend)
+    dir_label_key = backend._norm(explorer_menu.DIR_SHELL_SUBKEY, "")
+    backend.values.pop(dir_label_key, None)
+    st_missing_lbl = explorer_menu.get_explorer_menu_status(backend=backend)
+    assert st_missing_lbl.inconsistent is True
+    assert explorer_menu.refresh_explorer_menu_label(lang="en", backend=backend) is False
+
+    # Restore clean entry, then move/delete Malaz.exe -> stale_path=True & refresh refuses
+    explorer_menu.register_explorer_menu(exe, lang="de", backend=backend)
+    exe.unlink()
+    st_stale = explorer_menu.get_explorer_menu_status(backend=backend)
+    assert st_stale.stale_path is True
+    assert explorer_menu.refresh_explorer_menu_label(lang="en", backend=backend) is False
+
+
+def test_winreg_backend_rejects_reg_dword(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Windows-only winreg test")
+    import winreg
+
+    class _FakeKey:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(winreg, "OpenKey", lambda *_a, **_kw: _FakeKey())
+    monkeypatch.setattr(winreg, "QueryValueEx", lambda _k, _v: (42, winreg.REG_DWORD))
+    be = explorer_menu._WinRegBackend()
+    assert (
+        be.read_value(explorer_menu.FILE_COMMAND_SUBKEY, "")
+        == explorer_menu._INVALID_VALUE_TYPE_SENTINEL
+    )
