@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 from pathlib import Path
 
 
@@ -41,3 +42,64 @@ def which_absolute(name: str) -> Path | None:
         return None
     candidate = Path(found)
     return candidate if candidate.is_absolute() else None
+
+
+def is_unc_or_device_path(raw: str | Path) -> bool:
+    r"""True for UNC shares (\server\share) or Windows device paths (\\?\, \\.\)."""
+    s = str(raw or "").strip()
+    return s.startswith(("\\\\", "//", "\\/", "/\\"))
+
+
+# Windows reparse tags representing filesystem redirections only (symlinks &
+# NTFS junctions/mount points). Storage/sync reparse points such as OneDrive
+# Files On-Demand (IO_REPARSE_TAG_CLOUD*) are excluded so scanned user folders
+# work normally.
+_IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+_IO_REPARSE_TAG_SYMLINK = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+_SYMLINK_OR_JUNCTION_TAGS = frozenset({_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK})
+
+
+def is_path_reparse_or_symlink(path: Path) -> bool:
+    """True when ``path`` is a symlink or a Windows reparse point (junction/symlink)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attrs & reparse_flag)
+
+
+def is_symlink_or_junction(path: Path) -> bool:
+    """True when ``path`` is a symlink or a Windows NTFS junction/mount point.
+
+    Unlike :func:`is_path_reparse_or_symlink`, non-redirection Windows reparse
+    points such as OneDrive Files On-Demand cloud placeholders
+    (``IO_REPARSE_TAG_CLOUD*``) return ``False`` so scanned user folders are
+    not silently skipped.
+    """
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_tag = getattr(st, "st_reparse_tag", 0)
+    return bool(reparse_tag and reparse_tag in _SYMLINK_OR_JUNCTION_TAGS)
+
+
+def has_reparse_point_in_ancestry(path: Path, *, stop_at: Path | None = None) -> bool:
+    """True if ``path`` or any existing ancestor (up to ``stop_at``) is a symlink/reparse point."""
+    cur = Path(os.path.abspath(str(path)))
+    stop_norm = os.path.normcase(os.path.abspath(str(stop_at))) if stop_at is not None else None
+    while True:
+        if is_path_reparse_or_symlink(cur):
+            return True
+        if stop_norm is not None and os.path.normcase(str(cur)) == stop_norm:
+            return False
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent

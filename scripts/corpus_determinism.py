@@ -257,6 +257,8 @@ def pin_user_threat_intel():
         config.DOMAIN_BLOCKLIST_FILE,
         config.IP_BLOCKLIST_FILE,
         config.YARA_FEED_DIRS,
+        config.DIE_USER_DIR,
+        config.USER_YARA_FEEDS_DIR,
     )
     with tempfile.TemporaryDirectory(prefix="malaz_no_user_threat_intel_") as empty:
         # Never created: the loaders then see a fresh install ("missing").
@@ -265,6 +267,8 @@ def pin_user_threat_intel():
         config.DOMAIN_BLOCKLIST_FILE = Path(empty) / "domains.txt"
         config.IP_BLOCKLIST_FILE = Path(empty) / "netze.txt"
         config.YARA_FEED_DIRS = ()
+        config.DIE_USER_DIR = Path(empty) / "tools" / "die"
+        config.USER_YARA_FEEDS_DIR = Path(empty) / "rules" / "yara"
         try:
             yield
         finally:
@@ -274,4 +278,6 @@ def pin_user_threat_intel():
                 config.DOMAIN_BLOCKLIST_FILE,
                 config.IP_BLOCKLIST_FILE,
                 config.YARA_FEED_DIRS,
+                config.DIE_USER_DIR,
+                config.USER_YARA_FEEDS_DIR,
             ) = saved

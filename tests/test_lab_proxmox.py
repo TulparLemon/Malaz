@@ -2759,3 +2759,60 @@ def test_agent_file_read_retries_transient_qga_timeout(monkeypatch) -> None:
     with pytest.raises(run_lab_proxmox.ProxmoxApiError):
         client.agent_file_read_bytes(202, r"C:\lab_out\DONE.json")
     assert calls_err["n"] == 1
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell isolation check runs on Windows")
+def test_ux001_sandbox_inner_isolation_detects_user_die_and_yara_feeds(tmp_path: Path) -> None:
+    """Spec 022 Paket C: Test-OfflineExtrasIsolation catches user DIE and YARA fallback paths."""
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    lad_clean = tmp_path / "lad_clean"
+    lad_clean.mkdir()
+    lad_dirty_die = tmp_path / "lad_dirty_die"
+    (lad_dirty_die / "Malaz" / "tools" / "die").mkdir(parents=True)
+    (lad_dirty_die / "Malaz" / "tools" / "die" / "diec.exe").write_bytes(b"MZ-diec")
+    lad_dirty_yara = tmp_path / "lad_dirty_yara"
+    (lad_dirty_yara / "Malaz" / "rules" / "yara" / "signature_base").mkdir(parents=True)
+    (lad_dirty_yara / "Malaz" / "rules" / "yara" / "signature_base" / "bundle.yarc").write_bytes(
+        b"YARA"
+    )
+
+    script_src = (ROOT / "scripts" / "sandbox_inner.ps1").read_text(encoding="utf-8")
+    start = script_src.index("function Test-OfflineExtrasIsolation")
+    end = script_src.index("\nfunction Write-LabLog")
+    func_def = script_src[start:end]
+
+    ps_harness = tmp_path / "probe_iso.ps1"
+    ps_harness.write_text(
+        func_def
+        + "\n"
+        + f"$env:LOCALAPPDATA = '{lad_clean}'\n"
+        + "$env:PATH = ''\n"
+        + f"$b = '{bundle_dir}'\n"
+        + (
+            f"$rClean = Test-OfflineExtrasIsolation -MalazBundleDir $b "
+            f"-DieCandidates @() -LocalAppDataDirs @('{lad_clean}')\n"
+        )
+        + (
+            f"$rDie = Test-OfflineExtrasIsolation -MalazBundleDir $b "
+            f"-DieCandidates @() -LocalAppDataDirs @('{lad_dirty_die}')\n"
+        )
+        + (
+            f"$rYara = Test-OfflineExtrasIsolation -MalazBundleDir $b "
+            f"-DieCandidates @() -LocalAppDataDirs @('{lad_dirty_yara}')\n"
+        )
+        + "@{ clean = $rClean; die = $rDie; yara = $rYara } | ConvertTo-Json -Depth 4\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_harness)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    data = json.loads(proc.stdout)
+    assert data["clean"]["die"] is False
+    assert data["clean"]["yara_ext"] is False
+    assert data["die"]["die"] is True
+    assert data["die"]["yara_ext"] is False
+    assert data["yara"]["die"] is False
+    assert data["yara"]["yara_ext"] is True

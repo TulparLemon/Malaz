@@ -165,6 +165,21 @@ function Test-OfflineExtrasIsolation {
                 }
             }
         }
+        $userDieExe = Join-Path $ladRoot 'Malaz\tools\die\diec.exe'
+        if (Test-Path -LiteralPath $userDieExe -PathType Leaf) {
+            [void]$dieHits.Add($userDieExe)
+        }
+        $userYaraRoot = Join-Path $ladRoot 'Malaz\rules\yara'
+        foreach ($feedSub in @('external', 'signature_base')) {
+            $userFeedDir = Join-Path $userYaraRoot $feedSub
+            if (Test-Path -LiteralPath $userFeedDir -PathType Container) {
+                $foundUser = @(Get-ChildItem -LiteralPath $userFeedDir -File -Recurse -Force -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Extension.ToLowerInvariant() -in @('.yarc', '.yar', '.yara') })
+                foreach ($uf in $foundUser) {
+                    [void]$yaraExtHits.Add($uf.FullName)
+                }
+            }
+        }
     }
 
     $reasons = New-Object System.Collections.ArrayList

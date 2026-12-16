@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..core.mail_view import MAX_DISPLAY_CHARS
+from ..core.toolpath import is_unc_or_device_path
 from ..design_tokens import MAIL_TYPES
 from ..security.escaping import mask_invisible
 
@@ -60,12 +61,6 @@ def defang_ioc(value: str | None) -> str:
     if low.startswith("ftp://"):
         return "fxp://" + text[6:]
     return text
-
-
-def is_unc_or_device_path(raw: str | Path) -> bool:
-    r"""True for UNC shares (\server\share) or Windows device paths (\\?\, \\.\)."""
-    s = str(raw or "").strip()
-    return s.startswith(("\\\\", "//", "\\/", "/\\"))
 
 
 def reveal_in_explorer(raw_path: str | Path | None) -> bool:

@@ -16,11 +16,14 @@ Every network capability in the codebase is **disabled by default** and restrict
 | **Public Blocklist Refresh** | `src/malaz/core/feeds.py` | Downloads public hash/URL/domain/CIDR lists over allowlisted `https://` URLs (URL feeds hashed on the fly in 64 KB chunks without writing live URLs to disk) | Manual *"Datenbanken nachladen"* dialog or startup toggle | **Off** |
 | **`--clamav-update-check`** | `src/malaz/analysis/clamav_status.py` | Single 64-byte HTTP Range request to `database.clamav.net` | Explicit `--clamav-update-check` CLI flag only | **Off** |
 | **ReversingLabs YARA Update** | `src/malaz/core/yara_update.py` | Downloads rule ZIP from `codeload.github.com` | Manual GUI update button only | **Off** |
-| **`signature-base` YARA Update** | `src/malaz/core/yara_signature_base.py` | Downloads rule ZIP from `codeload.github.com` | Manual `scripts/update_signature_base.bat` / `.py` run | **Off** |
+| **`signature-base` YARA Update** | `src/malaz/core/yara_signature_base.py` | Downloads rule ZIP from `codeload.github.com` | Manual *Offline Packs* wizard or `scripts/update_signature_base.bat` / `.py` run | **Off** |
+| **Detect It Easy 4.0.0 Update** | `src/malaz/core/die_update.py` | Downloads SHA-256-pinned `die_win64_4.0.0.zip` (MIT) over allowlisted HTTPS-only opener (zero user file data) into `%LocalAppData%\Malaz\tools\die` | Manual 1-click *Offline Packs* wizard in Options only | **Off** |
 | **Mail URL Reputation** | `src/malaz/core/url_reputation.py` | **SHA-256 hash of URL only** (fragments stripped; private/loopback/link-local/intranet hosts never queried) to a user-configured `https://` endpoint | Only when user configures an endpoint **and** enables `URL_REPUTATION_ENABLED` | **Off** |
 | **Mail DNS SPF/DMARC** | `src/malaz/core/dns_auth.py` | Queries system DNS resolver (`Resolve-DnsName`) for sender domain SPF/DMARC/DKIM TXT records (no mail body/attachments; DNSSEC/DKIM crypto signatures not verified) | Only when *"SPF/DMARC über DNS prüfen"* toggle is enabled | **Off** |
 
 *(Note: Local URL blocklist matching against `%LocalAppData%\Malaz\hashes\urls.sha256` is 100% offline and independent of `URL_REPUTATION_ENABLED`.)*
+
+*(Note on user-installed `diec.exe` TOCTOU residual risk: `src/malaz/analysis/die.py` verifies `%LocalAppData%\Malaz\tools\die\diec.exe` against the pinned `DIE_DIEC_EXE_SHA256` with a process-local `(path, size, mtime_ns)` cache, rejects symlinks/reparse points, and executes with `cwd=DIE_USER_DIR` to prevent DLL hijacking. Because `%LocalAppData%` is writable by the current user account, a malicious process already running as the same Windows user could theoretically race file replacement between verification and execution — full same-user OS isolation is outside the threat model of a user-mode desktop tool.)*
 
 ---
 

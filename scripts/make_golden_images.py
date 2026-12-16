@@ -178,6 +178,30 @@ def erzeuge(ziel: Path | None = None) -> dict[str, Path]:
     tmp = Path(app.property("malaz_tmp") or _tmp_dir())
     tmp.mkdir(parents=True, exist_ok=True)
 
+    from malaz import config as _cfg
+    from malaz.core import explorer_menu as _exp_menu
+
+    _saved_die = _cfg.DIE_USER_DIR
+    _saved_yara = _cfg.USER_YARA_FEEDS_DIR
+    _saved_reg = _exp_menu._active_backend
+    _cfg.DIE_USER_DIR = tmp / "_no_die"
+    _cfg.USER_YARA_FEEDS_DIR = tmp / "_no_yara"
+    _exp_menu.set_registry_backend(_exp_menu.InMemoryRegistryBackend(supported=True))
+    try:
+        return _erzeuge_inner(
+            app, ordner, tmp, Dispatcher, WindowsDefenderScanner, ClamAVScanner,
+            CapabilityPanel, MailViewerDialog, MainWindow, OptionsDialog, RiskLevel,
+        )
+    finally:
+        _cfg.DIE_USER_DIR = _saved_die
+        _cfg.USER_YARA_FEEDS_DIR = _saved_yara
+        _exp_menu.set_registry_backend(_saved_reg)
+
+
+def _erzeuge_inner(
+    app, ordner, tmp, Dispatcher, WindowsDefenderScanner, ClamAVScanner,
+    CapabilityPanel, MailViewerDialog, MainWindow, OptionsDialog, RiskLevel,
+) -> dict[str, Path]:
     disp = Dispatcher(
         av_scanner=WindowsDefenderScanner(enabled=False),
         clam_scanner=ClamAVScanner(enabled=False),

@@ -8,6 +8,7 @@ top-level scanned files.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -215,6 +216,7 @@ class BatchSummary(QWidget):
         self._last_results: list[ScanResult] = []
         self._last_source_paths: list[str] | None = None
         self._last_truncated: bool = False
+        self._last_incomplete_notes: list[str] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -324,11 +326,12 @@ class BatchSummary(QWidget):
 
     def retranslate(self) -> None:
         self._apply_static_texts()
-        if self._last_results or self._last_truncated:
+        if self._last_results or self._last_truncated or self._last_incomplete_notes:
             self.update_results(
                 self._last_results,
                 source_paths=self._last_source_paths,
                 truncated=self._last_truncated,
+                incomplete_notes=self._last_incomplete_notes,
             )
 
     @property
@@ -341,10 +344,12 @@ class BatchSummary(QWidget):
         *,
         source_paths: list[str] | None = None,
         truncated: bool = False,
+        incomplete_notes: Sequence[str] | None = None,
     ) -> None:
         self._last_results = list(results)
         self._last_source_paths = list(source_paths) if source_paths is not None else None
         self._last_truncated = bool(truncated)
+        self._last_incomplete_notes = [str(n) for n in (incomplete_notes or ()) if n]
         self._apply_static_texts()
 
         lang = get_language()
@@ -411,7 +416,10 @@ class BatchSummary(QWidget):
         )
         self._size_lbl.setText(f"{len(results)} {files_word} · {format_size(total_bytes, lang=lang)}")
 
-        if truncated:
+        if self._last_incomplete_notes:
+            self._trunc_lbl.setText(" · ".join(self._last_incomplete_notes))
+            self._trunc_banner.show()
+        elif truncated:
             self._trunc_lbl.setText(
                 pick(
                     f"Batch-Limit erreicht (max. {config.MAX_BATCH_FILES} Dateien) — "

@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Securit
 
 ## [Unreleased]
 
+### Added
+- **Explorer Right-Click Quick-Scan (`UX-001`, Spec `022`):**
+  - Added admin-free 1-click HKCU context-menu toggle in Options (`src/malaz/core/explorer_menu.py`, `REG_SZ`, unquoted `Icon`, `MultiSelectModel=Single`, hard `--` separator, automatic DE/EN/TR label sync, stale/inconsistent repair, synced `scripts/register_explorer_menu.bat`).
+  - Added strict `--quick-scan` CLI mode (`src/malaz/__main__.py`) with drive-root quote normalizer (`E:"` -> `E:\`), `QLockFile` single-instance guard, off-GUI `QuickScanWorker` (`src/malaz/workers/quick_scan_worker.py`, `QUICK_SCAN_MAX_FILES = 250`, no symlink/junction following), compact corner `QuickScanPopup` (`src/malaz/gui/quick_scan_popup.py`) with 4-state counters and §3.1 completeness banners, and zero-rescan `MainWindow.load_precomputed_results(QuickScanResult)` handoff.
+- **1-Click Offline Expansion Packs (`UX-001`, Spec `022`):**
+  - Added hardened SHA-256-pinned **Detect It Easy 4.0.0** (MIT) downloader/extractor (`src/malaz/core/die_update.py`, allowlisted HTTPS-only `OpenerDirector`, CLI-only allowlist without GUI binaries, fail-closed `DIE_DIEC_EXE_SHA256` verification + process-local cache + safe `cwd` in `src/malaz/analysis/die.py`).
+  - Added admin-free `%LocalAppData%\Malaz` fallback (`config.USER_DATA_DIR`, `config.USER_YARA_FEEDS_DIR`) with strict single-source YARA feed precedence (`resolve_active_yara_feed_dir`), immediate chunk-level cancel across all 3 packs, `OfflinePacksDialog` (`src/malaz/gui/offline_packs_dialog.py`), scan-race deferred YARA reload in `MainWindow`, and Proxmox lab isolation checks (`scripts/sandbox_inner.ps1`).
+- **Verification:** Expanded mutation testing suite from 60/60 to **64/64 mutations** (`scripts/check_tests_bite.py`: `#61`–`#64`).
+
 ## [1.3.0] - 2026-11-27
 
 ### Added

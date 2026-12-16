@@ -113,6 +113,8 @@ When a user downloads `signature-base` locally via `scripts/update_signature_bas
 
 ClamAV (`clamscan.exe` / `clamdscan.exe`), Windows Defender (`MpCmdRun.exe`), 7-Zip (`7z.exe`), Detect It Easy (`diec.exe`), and `capa` are invoked strictly via command-line execution (`shell=False`) as separate operating-system processes and are **neither linked with nor distributed alongside Malaz**. Their respective upstream licenses apply to the user's local installation.
 
+- **Detect It Easy (`diec.exe` 4.0.0 — MIT License, upstream <https://github.com/horsicq/DIE-engine>):** Optional explicit opt-in download via Malaz's 1-click *Offline Packs* wizard (`src/malaz/core/die_update.py`). SHA-256-pinned archive and binary are extracted into `%LocalAppData%\Malaz\tools\die\` (admin-free) and are **never bundled** in Malaz release archives.
+
 ## Development & Test Tooling (Not Distributed in Releases)
 
 Packages listed in `requirements-dev.txt` and `requirements-fuzz.txt` (`pytest`, `pytest-cov`, `pytest-qt`, `ruff`, `mypy`, `bandit`, `coverage`, `pip-audit`, `hypothesis`, `pyzipper`, `PyYAML`, `setuptools`, `yara-x`, `atheris`, and optional `Nuitka`) are used exclusively for development, static analysis, and testing. They are excluded from runtime packages and `THIRD_PARTY_LICENSES/`.

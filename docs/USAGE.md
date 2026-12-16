@@ -12,6 +12,22 @@ Launch the desktop interface via `Malaz.exe`, `start.bat`, or `python -m malaz`:
 3. **Safe Email Preview:** For `.eml` and `.msg` files, open the dedicated plain-text mail panel (`src/malaz/gui/mail_panel.py`) to inspect sender/reply-to mismatches, authentication headers, defanged URLs (`hxxp://`), and recursively scanned attachments without rendering untrusted HTML or remote images.
 4. **Export Reports:** Save self-contained HTML5 or PDF triage reports, or export batch results as sanitized CSV/JSON.
 
+### Windows Explorer Right-Click Quick-Scan (`--quick-scan`)
+
+Enable **Windows Explorer Right-Click** in **Options** (`src/malaz/gui/options_view.py`) with one click (zero administrator rights — registers only under `HKCU\Software\Classes\*\shell\MalazScan` and `Directory\shell\MalazScan` with `MultiSelectModel=Single`).
+
+- Right-clicking any file or folder and choosing **Mit Malaz prüfen / Scan with Malaz / Malaz ile tara** (on Windows 11 under *Show more options* or `Shift + Right-click`) launches `Malaz.exe --quick-scan -- "<path>"` and opens a compact **Mini-Ampel-Popup** (`src/malaz/gui/quick_scan_popup.py`) in the bottom-right corner without opening the full window.
+- Folder quick-scans cap at `config.QUICK_SCAN_MAX_FILES` (250 files) without following symlinks/junctions, display canonical 4-state counters (`Red · Yellow · Incomplete · Green`), and flag truncation, I/O errors, missing paths, or cancellations prominently.
+- Click **Open details in Malaz** to transfer the finished `QuickScanResult` directly into the full window without re-scanning.
+
+### 1-Click Offline Expansion Packs (*Offline Packs…*)
+
+Open **Options -> Offline Packs…** (`src/malaz/gui/offline_packs_dialog.py`) to download up to three optional third-party packs once — without administrator rights (falls back to `%LocalAppData%\Malaz` when installed in a read-only folder) and with zero file uploads. Afterwards Malaz continues running **100% offline**:
+
+- **Detect It Easy 4.0.0** (`diec.exe`, MIT, ~31.4 MB, SHA-256-pinned archive and CLI binary),
+- **ReversingLabs YARA rules** (MIT, ~4 MB),
+- **Neo23x0 `signature-base` YARA rules** (DRL-1.1, ~14 MB, author attribution preserved).
+
 ### The *"Optionen…"* Dialog
 
 All opt-in switches live behind the **Optionen…** button in the bottom status bar (`src/malaz/gui/options_dialog.py`) and apply consistently to both GUI and `--cli` runs:
@@ -51,6 +67,9 @@ python -m malaz --cli C:\Samples\suspect.docm --static-only --report static.html
 python -m malaz --cli C:\Samples\invoice.pdf --lang en --report report_en.html
 python -m malaz --cli C:\Samples\invoice.pdf --lang tr --report report_tr.pdf
 python -m malaz --lang tr
+
+:: Explorer right-click quick-scan popup (strictly compatible only with files + optional --lang)
+python -m malaz --quick-scan -- C:\Samples\invoice.pdf
 
 :: Show local engine, Defender, and privilege status (offline)
 python -m malaz --status

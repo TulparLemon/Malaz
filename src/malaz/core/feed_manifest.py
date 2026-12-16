@@ -306,10 +306,13 @@ def directory_age(path: Path | str, now: datetime | None = None) -> int | None:
 
 def yara_rules_age(now: datetime | None = None) -> AgeEntry:
     """Age of the externally downloaded YARA rules (filesystem only)."""
+    from .yara_engine import resolve_active_yara_feed_dir
+
     moment = (now or datetime.now(UTC)).astimezone(UTC)
+    active_dir = resolve_active_yara_feed_dir("external")
     files: list[Path] = []
     try:
-        for path in config.YARA_EXTERNAL_DIR.rglob("*"):
+        for path in active_dir.rglob("*"):
             if path.is_file() and path.suffix.lower() in {".yar", ".yara", ".yarc"}:
                 files.append(path)
     except OSError:

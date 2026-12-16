@@ -20,16 +20,30 @@ Security notes (see docs/SECURITY_MODEL.md):
 from __future__ import annotations
 
 import json
-import logging
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from .. import config
+from ..core.die_update import (
+    clear_user_diec_cache,
+    locate_diec_binary,
+)
+from ..core.die_update import (
+    is_in_user_die_dir as _is_in_user_die_dir,
+)
+from ..core.die_update import (
+    verify_user_diec as _verify_user_diec,
+)
 from ..core.toolpath import which_absolute
 from ..procio import decode_tool_output, run_tool, tool_output_truncated
 
-log = logging.getLogger(__name__)
+__all__ = [
+    "DieResult",
+    "DieScanner",
+    "clear_user_diec_cache",
+    "finding_risk",
+]
 
 
 @dataclass
@@ -58,15 +72,7 @@ class DieScanner:
         return self.enabled and self.binary is not None
 
     def _locate(self) -> Path | None:
-        for candidate in config.DIE_CANDIDATES:
-            path = Path(candidate)
-            if path.is_file():
-                return path
-        for name in ("diec", "diec.exe"):
-            found = which_absolute(name)
-            if found:
-                return Path(found)
-        return None
+        return locate_diec_binary(which_fn=which_absolute)
 
     def scan_path(self, path: Path | str) -> DieResult:
         """Run DIE on an existing file; returns structured findings."""
@@ -84,9 +90,14 @@ class DieScanner:
     def _run(self, target: str) -> DieResult:
         if self.binary is None:  # callers check .available; stay defensive
             return DieResult(skipped_reason="diec nicht gefunden")
+        if _is_in_user_die_dir(self.binary) and not _verify_user_diec(self.binary):
+            return DieResult(
+                skipped_reason="DIE-Prüfsumme ungültig — Ausführung abgelehnt (fail-closed)"
+            )
         args = [str(self.binary), "-j", target]
+        run_cwd = str(self.binary.parent) if self.binary.parent.is_dir() else None
         try:
-            proc = run_tool(args, timeout=self.timeout)
+            proc = run_tool(args, timeout=self.timeout, cwd=run_cwd)
         except subprocess.TimeoutExpired:
             return DieResult(
                 skipped_reason=f"DIE-Scan abgebrochen (Timeout > {self.timeout}s)"

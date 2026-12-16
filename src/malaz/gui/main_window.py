@@ -51,7 +51,7 @@ from ..i18n import (
     t,
     unregister_language_listener,
 )
-from ..models import ScanResult
+from ..models import QuickScanResult, ScanResult
 from ..workers.scan_worker import ScanWorker
 from .batch_summary import BatchSummary
 from .detail_view import FileDetailView, build_footer_summary
@@ -103,7 +103,9 @@ from .legacy_format import (
 from .legacy_format import (
     _verdict_cell as _verdict_cell,
 )
+from .offline_packs_dialog import OfflinePacksDialog
 from .options_view import OptionsView
+from .quick_scan_popup import build_completeness_notes
 from .sanitize import (
     clip_text,
     escape_tooltip,
@@ -310,12 +312,15 @@ class MainWindow(QMainWindow):
         self._export_running = False
         self._results: list[ScanResult] = []
         self._batch_truncated = False
+        self._batch_incomplete_notes: list[str] = []
+        self._last_quick_result: QuickScanResult | None = None
         self._startup_timers: list[QTimer] = []
         self._status_filter = "all"
         self._last_page_before_options = _PAGE_EMPTY
         self._engine_badges_data: list[tuple[str, str, str]] = []
         self._current_reveal_path: str | None = None
         self._options_dialog = None
+        self._pending_yara_reload = False
 
         self._build_switches()
         self._build_ui()
@@ -790,6 +795,7 @@ class MainWindow(QMainWindow):
         self.options_view.update_clamav_requested.connect(self._on_update_clamav)
         self.options_view.update_yara_requested.connect(self._on_update_yara)
         self.options_view.feeds_requested.connect(self._on_feeds)
+        self.options_view.offline_packs_requested.connect(self._on_offline_packs)
         self.options_view.refresh_engines_requested.connect(self._refresh_engine_status)
         self._pages.addWidget(self.options_view)
 
@@ -1121,6 +1127,8 @@ class MainWindow(QMainWindow):
             for p in paths:
                 self.table.add_pending_path(p)
 
+        self._batch_incomplete_notes = []
+        self._last_quick_result = None
         self._clear_result_panes()
         self._scan_cancelled = False
         self.table.mark_pending_as_scanning()
@@ -1173,6 +1181,7 @@ class MainWindow(QMainWindow):
             self._results,
             source_paths=self.table.all_top_level_paths(),
             truncated=self._batch_truncated,
+            incomplete_notes=self._batch_incomplete_notes,
         )
         self._update_filter_counts()
         self._apply_filter()
@@ -1196,6 +1205,7 @@ class MainWindow(QMainWindow):
             self._results,
             source_paths=self.table.all_top_level_paths(),
             truncated=self._batch_truncated,
+            incomplete_notes=self._batch_incomplete_notes,
         )
 
         if self._scan_cancelled:
@@ -1217,6 +1227,10 @@ class MainWindow(QMainWindow):
 
         if self._results and self.table.currentItem() is None:
             self.table.setCurrentItem(self.table.topLevelItem(0))
+
+        if self._pending_yara_reload:
+            self._pending_yara_reload = False
+            self._apply_yara_and_packs_reload()
 
     def _on_cancel(self) -> None:
         if self._worker is not None:
@@ -1277,6 +1291,8 @@ class MainWindow(QMainWindow):
     def _reset_result_view(self) -> None:
         self._results = []
         self._batch_truncated = False
+        self._batch_incomplete_notes = []
+        self._last_quick_result = None
         self._truncation_banner.hide()
         self.table.clear()
         self.summary.update_results([])
@@ -1472,12 +1488,13 @@ class MainWindow(QMainWindow):
             self._btn_opts_done.hide()
 
     def _show_batch_overview(self) -> None:
-        if not self._results:
+        if not self._results and not self._batch_incomplete_notes:
             return
         self.summary.update_results(
             self._results,
             source_paths=self.table.all_top_level_paths(),
             truncated=self._batch_truncated,
+            incomplete_notes=self._batch_incomplete_notes,
         )
         self._set_page(_PAGE_BATCH)
 
@@ -1492,7 +1509,9 @@ class MainWindow(QMainWindow):
     def _leave_options(self) -> None:
         if self._pages.currentIndex() != _PAGE_OPTIONS:
             return
-        if self._last_page_before_options == _PAGE_BATCH and self._results:
+        if self._last_page_before_options == _PAGE_BATCH and (
+            self._results or self._batch_incomplete_notes
+        ):
             self._show_batch_overview()
         elif self.table.currentItem() is not None:
             self._on_selection_changed(self.table.currentItem())
@@ -1663,6 +1682,11 @@ class MainWindow(QMainWindow):
         self._refresh_sidebar_actions()
         self._update_filter_counts()
         self.table.retranslate()
+        if self._last_quick_result is not None:
+            self._batch_incomplete_notes = build_completeness_notes(
+                self._last_quick_result, lang=lang
+            )
+            self.summary._last_incomplete_notes = list(self._batch_incomplete_notes)
         self.summary.retranslate()
         self.detail_view.retranslate()
         self.options_view.retranslate()
@@ -1841,10 +1865,76 @@ class MainWindow(QMainWindow):
         dlg.updated.connect(self._reload_yara_rules)
         dlg.show()
 
+    def _on_offline_packs(self) -> None:
+        dlg = OfflinePacksDialog(self)
+        dlg.updated.connect(self._reload_yara_rules)
+        dlg.exec()
+
     def _reload_yara_rules(self) -> None:
+        # Scan-race guard: never reload YaraEngine while a scan worker is active.
+        if self._scan_active or self._worker is not None:
+            self._pending_yara_reload = True
+            return
+        self._apply_yara_and_packs_reload()
+
+    def _apply_yara_and_packs_reload(self) -> None:
         with suppress(Exception):
             self.dispatcher.yara.reload()
+        self._refresh_feed_state()
         self._refresh_engine_status()
+        with suppress(Exception):
+            self.options_view.refresh_offline_packs_status()
+
+    def load_precomputed_results(self, quick_result: QuickScanResult) -> None:
+        """Populate MainWindow from a finished ``QuickScanResult`` without re-scanning.
+
+        Preserves ``self._injected_dispatcher`` and surfaces every completeness
+        signal (``truncated``, ``io_errors``, ``missing_paths``, ``cancelled``).
+        """
+        self.table.clear()
+        self._results = []
+        self._scan_cancelled = bool(quick_result.cancelled)
+        self._batch_truncated = bool(quick_result.truncated)
+        self._last_quick_result = quick_result
+        self._truncation_banner.hide()
+        self._clear_result_panes()
+
+        for res in quick_result.results:
+            self._results.append(res)
+            self.table.upsert_result(res)
+
+        lang = get_language()
+        notes = build_completeness_notes(quick_result, lang=lang)
+        self._batch_incomplete_notes = list(notes)
+        self.summary.update_results(
+            self._results,
+            source_paths=self.table.all_top_level_paths(),
+            truncated=quick_result.truncated,
+            incomplete_notes=self._batch_incomplete_notes,
+        )
+        self._update_filter_counts()
+        self._apply_filter()
+        self._sync_report_enabled()
+        self._refresh_sidebar_actions()
+
+        if len(self._results) == 1 and quick_result.target_kind == "file" and not notes:
+            first = self.table.topLevelItem(0)
+            if first is not None:
+                self.table.setCurrentItem(first)
+        elif self._results or notes:
+            self._show_batch_overview()
+
+        if notes:
+            self.statusBar().showMessage(" · ".join(notes))
+        elif self._results:
+            self.statusBar().showMessage(
+                pick(
+                    f"Schnellscan übernommen: {len(self._results)} Datei(en).",
+                    f"Loaded quick scan: {len(self._results)} file(s).",
+                    f"Hızlı tarama yüklendi: {len(self._results)} dosya.",
+                    lang=lang,
+                )
+            )
 
     def _start_clamd_if_needed(self) -> None:
         if self._injected_dispatcher or not getattr(self.dispatcher.clam_scanner, "enabled", True):

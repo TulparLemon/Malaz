@@ -104,12 +104,12 @@ python -m pytest -q --basetemp=.pytest-tmp\local
 | [docs/USAGE.md](docs/USAGE.md) | GUI workflow, opt-in settings, CLI & batch flags, exit codes, custom YARA rules, optional feed & blocklist imports |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Reproducible static corpus coverage (550+ fixtures), latency benchmarks, mutation checks, and local reproduction commands |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 7-layer architecture, static pipelines, 2 GB streaming model, multi-layer risk scoring, benchmark summary |
-| [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) | Threat model, all 7 opt-in network paths, completeness invariant weights, parser/archive resource limits, log privacy |
+| [docs/SECURITY_MODEL.md](docs/SECURITY_MODEL.md) | Threat model, all 8 opt-in network paths, completeness invariant weights, parser/archive resource limits, log privacy |
 | [docs/VERIFYING_RELEASES.md](docs/VERIFYING_RELEASES.md) | Verifying OpenPGP release signatures (`SHA256SUMS`), CycloneDX SBOMs, and SmartScreen / SignPath status |
 | [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) | Windows Authenticode signing policy, team roles, artifact scope (`Malaz.exe`), and privacy declaration (SignPath Foundation) |
 | [docs/RELEASING.md](docs/RELEASING.md) | Maintainer release pipeline: locked GitHub Actions tag builds, tag-tree parity gates, and OpenPGP signing |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and security hardening summary starting at `v1.0.0` |
-| [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | Developer workflow, architecture gates, 560-file golden snapshot, 60/60 mutations, and fuzzing |
+| [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | Developer workflow, architecture gates, 560-file golden snapshot, 64/64 mutations, and fuzzing |
 
 ---
 

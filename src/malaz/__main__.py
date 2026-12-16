@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from contextlib import suppress
 from pathlib import Path
@@ -244,26 +245,46 @@ def _gui_app_icon():
     return icon if isinstance(icon, QIcon) else QIcon()
 
 
-def run_gui(initial_paths: list[str] | None = None, *, lang_override: str | None = None) -> int:
+_EXPLORER_DRIVE_QUOTE_RE = re.compile(r'^([A-Za-z]:)\s*"$')
+
+
+def normalize_explorer_paths(paths: list[str]) -> list[str]:
+    """Repair Windows Explorer drive-root quoting artifacts (e.g. ``E:"`` -> ``E:\\``).
+
+    When Windows Explorer invokes ``"%V"`` on a drive root ``E:\\``, Windows CRT
+    argv parsing interprets ``\\"`` as an escaped literal quote, delivering
+    ``E:"`` (or ``E: "``). Only that exact drive-root pattern is normalized;
+    ordinary paths are returned unchanged.
+    """
+    normalized: list[str] = []
+    for raw in paths:
+        m = _EXPLORER_DRIVE_QUOTE_RE.match(raw)
+        if m:
+            normalized.append(m.group(1) + "\\")
+        else:
+            normalized.append(raw)
+    return normalized
+
+
+def _init_qt_app(lang_override: str | None = None):
     # Imported here so CLI mode never requires a Qt platform / display.
-    from PySide6.QtCore import Qt, QThreadPool
+    from PySide6.QtCore import Qt
     from PySide6.QtGui import QGuiApplication
     from PySide6.QtWidgets import QApplication
 
-    from .gui.main_window import MainWindow
     from .gui.settings import apply_language, saved_language_preference
     from .gui.theme import apply_theme
 
-    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
-        Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
-    )
-    app = QApplication(sys.argv)
+    app = QApplication.instance()
+    if not isinstance(app, QApplication):
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
+        )
+        app = QApplication(sys.argv)
     app.setApplicationName(config.APP_NAME)
     app.setApplicationVersion(__version__)
     app.setWindowIcon(_gui_app_icon())
     if sys.platform == "win32":
-        # Explicit AppUserModelID: without it the taskbar may group/label the
-        # window under the Python/Qt default identity instead of Malaz.
         import ctypes
 
         with suppress(Exception):
@@ -275,22 +296,105 @@ def run_gui(initial_paths: list[str] | None = None, *, lang_override: str | None
         apply_language(lang_override, persist=False)
     else:
         apply_language(saved_language_preference(), persist=False)
+    return app
+
+
+def _drain_background_pools() -> None:
+    with suppress(Exception):
+        from PySide6.QtCore import QThreadPool
+
+        from .procio import request_hard_shutdown
+
+        request_hard_shutdown()
+        drained = QThreadPool.globalInstance().waitForDone(60_000)
+        if not drained:
+            QThreadPool.globalInstance().waitForDone(-1)
+
+
+def run_quick_scan(
+    targets: list[str],
+    *,
+    lang_override: str | None = None,
+) -> int:
+    """Run the compact Explorer right-click Mini-Ampel-Popup without MainWindow."""
+    from PySide6.QtCore import QLockFile
+    from PySide6.QtWidgets import QMessageBox
+
+    from .gui.display import show_message_box
+    from .gui.main_window import MainWindow
+    from .gui.quick_scan_popup import QuickScanPopup
+    from .i18n import get_language, pick
+
+    app = _init_qt_app(lang_override=lang_override)
+    normalized = normalize_explorer_paths(targets)
+
+    # Second line of defense against Explorer multi-select fork storms
+    # (complementing MultiSelectModel=Single in HKCU).
+    config.USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    lock = QLockFile(str(config.USER_DATA_DIR / "quick_scan.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(0):
+        lang = get_language()
+        show_message_box(
+            None,
+            f"{config.APP_NAME} — "
+            + pick("Schnellscan", "Quick Scan", "Hızlı Tarama", lang=lang),
+            pick(
+                "Ein Malaz-Schnellscan läuft bereits — bitte kurz warten.",
+                "A Malaz quick scan is already running — please wait a moment.",
+                "Bir Malaz hızlı taraması zaten çalışıyor — lütfen biraz bekleyin.",
+                lang=lang,
+            ),
+            icon=QMessageBox.Icon.Information,
+        )
+        return 0
+
+    # Keep strong references to handed-off MainWindow instances across app.exec()
+    # so closing QuickScanPopup never triggers GC or premature app exit.
+    handoff_windows: list[MainWindow] = []
+    lock_released = False
+
+    def _release_lock() -> None:
+        nonlocal lock_released
+        if not lock_released:
+            lock_released = True
+            with suppress(Exception):
+                lock.unlock()
+
+    popup_ref: list[QuickScanPopup] = []
+
+    def _handle_open_details(quick_result) -> None:
+        _release_lock()
+        main_window = MainWindow()
+        main_window.load_precomputed_results(quick_result)
+        handoff_windows.append(main_window)
+        # Show MainWindow BEFORE closing popup to guard against quitOnLastWindowClosed.
+        main_window.show()
+        if popup_ref:
+            popup_ref[0].close()
+
+    try:
+        popup = QuickScanPopup(normalized, on_open_details=_handle_open_details)
+        popup_ref.append(popup)
+        popup.show()
+        code = app.exec()
+    finally:
+        _release_lock()
+        _drain_background_pools()
+    return code
+
+
+def run_gui(initial_paths: list[str] | None = None, *, lang_override: str | None = None) -> int:
+    from .gui.main_window import MainWindow
+
+    app = _init_qt_app(lang_override=lang_override)
     window = MainWindow(initial_paths=initial_paths)
     window.show()
     code = app.exec()
     # A scan cancelled at window close stops after the file it is on; engine
     # subprocesses still running get killed outright (see procio.run_tool) so
     # the process never lingers as a zombie for up to ~2 minutes.
-    with suppress(Exception):
-        from .procio import request_hard_shutdown
-
-        request_hard_shutdown()
-        drained = QThreadPool.globalInstance().waitForDone(60_000)
-        if not drained:
-            # A long PDF export (>60 s for a 5000-file batch) must not tear
-            # down Qt mid-render (process abort): rendering always
-            # terminates, so an unbounded second wait is the safe choice.
-            QThreadPool.globalInstance().waitForDone(-1)
+    _drain_background_pools()
     return code
 
 
@@ -367,6 +471,27 @@ def _warn_ignored_options(args: argparse.Namespace, modus: str) -> None:
     glaubte, die Option sei aktiv. Eine Warnung auf stderr aendert das
     Ergebnis nicht, macht die Wirkungslosigkeit aber sichtbar (BUG-045).
     """
+    if modus == "quick_scan":
+        ignored = [
+            flag
+            for flag, active in (
+                ("--report", bool(getattr(args, "report", None))),
+                ("--csv", bool(getattr(args, "csv", None))),
+                ("--json", bool(getattr(args, "json", None))),
+                ("--static-only", bool(getattr(args, "static_only", False))),
+                ("--with-av", bool(getattr(args, "with_av", False))),
+                ("--no-remediate", bool(getattr(args, "no_remediate", False))),
+            )
+            if active
+        ]
+        if ignored:
+            print(
+                "Hinweis: Im --quick-scan-Modus werden folgende Optionen ignoriert: "
+                + ", ".join(ignored)
+                + " (nur DATEI-Argumente und optional --lang werden ausgewertet).",
+                file=sys.stderr,
+            )
+        return
     if modus not in ("cli", "evaluate") and args.report:
         print(
             "Hinweis: --report gilt nur im --cli/--evaluate-Modus und wird "
@@ -484,6 +609,14 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--quick-scan",
+        action="store_true",
+        help=(
+            "kompaktes Schnellscan-Popup ohne Hauptfenster (Explorer-Rechtsklick; "
+            "nur mit DATEI-Argumenten und optional --lang kombinierbar)"
+        ),
+    )
+    parser.add_argument(
         "--lang",
         choices=("system", "de", "en", "tr"),
         default=None,
@@ -504,7 +637,32 @@ def main(argv: list[str] | None = None) -> int:
 
     config.ensure_dirs()
 
-    if args.status:
+    if args.quick_scan:
+        conflicting = [
+            flag
+            for flag, active in (
+                ("--cli", bool(args.cli)),
+                ("--evaluate", bool(args.evaluate)),
+                ("--status", bool(args.status)),
+                ("--clamav-status", bool(args.clamav_status)),
+                ("--clamav-update-check", bool(args.clamav_update_check)),
+                ("--report", bool(args.report)),
+                ("--csv", bool(args.csv)),
+                ("--json", bool(args.json)),
+                ("--static-only", bool(args.static_only)),
+                ("--with-av", bool(args.with_av)),
+                ("--no-remediate", bool(args.no_remediate)),
+            )
+            if active
+        ]
+        if conflicting:
+            parser.error(
+                "--quick-scan ist nicht kombinierbar mit: " + ", ".join(conflicting)
+            )
+        if not args.files:
+            parser.error("--quick-scan erfordert mindestens eine Datei oder einen Ordner.")
+        modus = "quick_scan"
+    elif args.status:
         modus = "status"
     elif args.clamav_status or args.clamav_update_check:
         modus = "clamav"
@@ -517,7 +675,7 @@ def main(argv: list[str] | None = None) -> int:
     _warn_ignored_options(args, modus)
     # Headless CLI/status/evaluate modes never read/write QSettings("ui/language"):
     # explicit --lang applies ephemerally; omitted stays deterministic "de".
-    if modus != "gui" and args.lang is not None:
+    if modus not in ("gui", "quick_scan") and args.lang is not None:
         from .i18n import set_language
 
         set_language(args.lang)
@@ -577,6 +735,9 @@ def main(argv: list[str] | None = None) -> int:
             disable_remediation=disable_remediation,
             json_path=Path(args.json) if args.json else None,
         )
+
+    if modus == "quick_scan":
+        return run_quick_scan(args.files, lang_override=args.lang)
 
     if modus == "cli":
         if args.static_only:
