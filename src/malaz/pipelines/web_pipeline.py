@@ -626,6 +626,10 @@ class _WebTagCollector(HTMLParser):
 
         # Paket C: Static JS XOR / CharCode loop detection & decoding
         xor_f = detect_js_xor_decoder(chunk, budget=self._js_budget)
+        if xor_f.limit_hit:
+            self.xor_limit_hit = True
+            if not self.xor_limit_reason:
+                self.xor_limit_reason = xor_f.limit_reason
         if not xor_f.detected and res.changed:
             xor_f = detect_js_xor_decoder(pre, budget=self._js_budget)
         if xor_f.detected:

@@ -808,7 +808,9 @@ def walk_action_graph(
                     annot_items = []
                 except Exception:
                     annot_items = []
-                for annot in annot_items[:_MAX_PAGE_LINK_ANNOTS]:
+                for annot in annot_items[:ACROFORM_MAX_NODES]:
+                    if len(page_link_annots) >= _MAX_PAGE_LINK_ANNOTS:
+                        break
                     if not isinstance(annot, pikepdf.Dictionary):
                         continue
                     try:

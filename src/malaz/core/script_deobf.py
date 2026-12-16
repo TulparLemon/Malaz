@@ -1464,7 +1464,9 @@ def _decode_ps_string_joins(
                                     break
                                 if items is not None and len(items) >= 2:
                                     k = _skip_ps_ws(text, after_list)
-                                    if k < n and text[k] == ")":
+                                    if k < n and text[k] == ")" and not (
+                                        sep == "." and all(x.isdigit() for x in items)
+                                    ):
                                         proj = sum(len(x) for x in items) + len(sep) * (len(items) - 1)
                                         if not _check_proj(proj, i - pos):
                                             break
@@ -1618,7 +1620,11 @@ def _decode_ps_string_joins(
                             exhausted_quotes.add(text[sep_pos])
                             i = after_sep
                             continue
-                        if sep is not None and len(sep) <= 4:
+                        if (
+                            sep is not None
+                            and len(sep) <= 4
+                            and not (sep == "." and all(x.isdigit() for x in items))
+                        ):
                             proj = sum(len(x) for x in items) + len(sep) * (len(items) - 1)
                             if not _check_proj(proj, i - pos):
                                 break
@@ -1638,6 +1644,11 @@ def _decode_ps_string_joins(
         else:
             out.append(tail)
     return "".join(out), changed, False, limit_hit
+
+
+def _sub_literal(pat_re: re.Pattern[str], rep: str, text: str) -> str:
+    """Case-insensitive literal regex substitution without backslash expansion."""
+    return pat_re.sub(lambda _m: rep, text)
 
 
 def _decode_ps_replace(
@@ -1759,7 +1770,7 @@ def _decode_ps_replace(
                 raw = (
                     raw.replace(lit_pat, rep_val)
                     if case_sensitive
-                    else pat_re.sub(rep_val.replace("\\", "\\\\"), raw)
+                    else _sub_literal(pat_re, rep_val, raw)
                 )
                 expr_end = next_end
                 steps_applied += 1
@@ -1924,6 +1935,45 @@ def _expand_ps_static_vars(
             return None, start
         return joined, cur
 
+    def _should_subst_in_dq(
+        dq_start_pos: int,
+        var_start: int,
+        var_end: int,
+        val: str,
+        prev_sub: bool,
+    ) -> bool:
+        if prev_sub:
+            return True
+        if var_start > dq_start_pos:
+            prev_ch = text[var_start - 1]
+            if prev_ch.isalnum() or prev_ch == "_":
+                return True
+            if (
+                prev_ch == "-"
+                and var_start - 2 >= dq_start_pos
+                and text[var_start - 2].isalpha()
+                and val.isalpha()
+            ):
+                return True
+        if var_end < n:
+            nxt_ch = text[var_end]
+            if nxt_ch == "$" or nxt_ch.isalnum() or nxt_ch == "_":
+                return True
+            if (
+                nxt_ch == "-"
+                and var_end + 1 < n
+                and (text[var_end + 1].isalpha() or text[var_end + 1] == "$")
+                and val.isalpha()
+            ):
+                return True
+        return bool(
+            len(val) >= 24
+            and not any(c.isspace() for c in val)
+            and not val.lower().startswith(("http://", "https://"))
+            and "/" not in val
+            and "\\" not in val
+        )
+
     i = 0
     while i < n:
         ch = text[i]
@@ -1984,19 +2034,28 @@ def _expand_ps_static_vars(
             continue
 
         # 6. Double-quoted string "..." — substitute $var/${var} outside $(...)
+        # ONLY for token-splicing ("$a$b", "Inv$b", "${a}loadString", "Invoke-$b")
+        # or long non-URL payload values so normal admin interpolations like
+        # "$major.$minor.$patch.$build", "https://$host/path", or "-WindowStyle $s"
+        # do not false-positive as obfuscation.
         if ch == '"':
             if not _append('"'):
                 break
             i += 1
+            dq_start = i
+            prev_was_var_sub = False
+
             while i < n:
                 dc = text[i]
                 if dc == "`" and i + 1 < n:
+                    prev_was_var_sub = False
                     if not _append(text[i : i + 2]):
                         break
                     i += 2
                     continue
                 if dc == '"':
                     if i + 1 < n and text[i + 1] == '"':
+                        prev_was_var_sub = False
                         if not _append('""'):
                             break
                         i += 2
@@ -2006,7 +2065,8 @@ def _expand_ps_static_vars(
                     i += 1
                     break
                 if dc == "$" and i + 1 < n and text[i + 1] == "(":
-                    # Subexpression $(...) — copy verbatim with balanced parens
+                    # Subexpression $(...) — copy verbatim with balanced parens & quotes
+                    prev_was_var_sub = False
                     sub_start = i
                     depth = 1
                     j = i + 2
@@ -2026,6 +2086,20 @@ def _expand_ps_static_vars(
                                     break
                                 j += 1
                             continue
+                        if sc == '"':
+                            j += 1
+                            while j < n:
+                                if text[j] == "`" and j + 1 < n:
+                                    j += 2
+                                    continue
+                                if text[j] == '"':
+                                    if j + 1 < n and text[j + 1] == '"':
+                                        j += 2
+                                        continue
+                                    j += 1
+                                    break
+                                j += 1
+                            continue
                         if sc == "(":
                             depth += 1
                         elif sc == ")":
@@ -2039,11 +2113,14 @@ def _expand_ps_static_vars(
                     bm = _PS_VAR_BRACED_RE.match(text, i)
                     if bm:
                         vkey = bm.group(1).lower()
-                        if vkey in vars_map:
+                        if vkey in vars_map and _should_subst_in_dq(
+                            dq_start, i, bm.end(), vars_map[vkey], prev_was_var_sub
+                        ):
                             ins = vars_map[vkey].replace('"', '`"')
                             if not _append(ins):
                                 break
                             changed = True
+                            prev_was_var_sub = True
                             i = bm.end()
                             continue
                     vm = _PS_VAR_IDENT_RE.match(text, i)
@@ -2053,13 +2130,17 @@ def _expand_ps_static_vars(
                             text[after].isalnum() or text[after] in "_:"
                         ):
                             vkey = vm.group(1).lower()
-                            if vkey in vars_map:
+                            if vkey in vars_map and _should_subst_in_dq(
+                                dq_start, i, after, vars_map[vkey], prev_was_var_sub
+                            ):
                                 ins = vars_map[vkey].replace('"', '`"')
                                 if not _append(ins):
                                     break
                                 changed = True
+                                prev_was_var_sub = True
                                 i = after
                                 continue
+                prev_was_var_sub = False
                 if not _append(dc):
                     break
                 i += 1

@@ -931,8 +931,17 @@ class GenericPipeline(Pipeline):
                             ctx.detected_type in _SCRIPT_CONTEXT_TYPES
                             or Path(ctx.path).suffix.lower() in _SCRIPT_CONTEXT_SUFFIXES
                         )
+                        only_ps_var_expansion = (
+                            "ps_static_vars" in deobf.techniques
+                            and set(deobf.techniques) <= {"ps_static_vars", "ps_concat"}
+                        )
                         uncovered = self._deobf_uncovered_hidden(
-                            text, sample, eval_text, eval_bytes, is_script=is_script
+                            text,
+                            sample,
+                            eval_text,
+                            eval_bytes,
+                            is_script=is_script,
+                            include_iocs=not only_ps_var_expansion,
                         )
                         if deobf.techniques and uncovered:
                             out.append(
@@ -1027,6 +1036,8 @@ class GenericPipeline(Pipeline):
                         js_limit_reason = obf_f.limit_reason
 
                     xor_f = detect_js_xor_decoder(text, budget=deobf_budget)
+                    if xor_f.limit_hit and not js_limit_reason:
+                        js_limit_reason = xor_f.limit_reason
                     if (
                         not xor_f.detected
                         and deobf is not None
@@ -1381,6 +1392,7 @@ class GenericPipeline(Pipeline):
         comb_bytes: bytes,
         *,
         is_script: bool = False,
+        include_iocs: bool = True,
     ) -> bool:
         r_tok, r_cradle, r_lol, r_enc, r_ioc = cls._scan_signal_sets(
             raw_text, raw_bytes, is_script=is_script
@@ -1393,7 +1405,7 @@ class GenericPipeline(Pipeline):
             or (c_cradle and not r_cradle)
             or (c_lol - r_lol)
             or (c_enc - r_enc)
-            or (c_ioc - r_ioc)
+            or (include_iocs and bool(c_ioc - r_ioc))
         )
 
     def _rtf_analysis(self, ctx: AnalysisContext) -> list[Indicator]:

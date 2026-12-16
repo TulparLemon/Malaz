@@ -1557,16 +1557,20 @@ def _has_obf_rotation_iife(text: str) -> bool:
     """Detect S1: ``while``/``for`` + ``X.push(X.shift())`` anchored on shift."""
     n = len(text)
     anchor_positions: list[int] = []
-    for needle in _OBF_SHIFT_ANCHOR_NEEDLES:
+    for needle_idx, needle in enumerate(_OBF_SHIFT_ANCHOR_NEEDLES):
+        per_cap = 24 if needle_idx == 0 else 8
+        found_for_needle = 0
         start = 0
-        while len(anchor_positions) < _OBF_MAX_SHIFT_ANCHORS:
+        while (
+            found_for_needle < per_cap
+            and len(anchor_positions) < _OBF_MAX_SHIFT_ANCHORS
+        ):
             idx = text.find(needle, start)
             if idx == -1:
                 break
             anchor_positions.append(idx)
+            found_for_needle += 1
             start = idx + len(needle)
-        if len(anchor_positions) >= _OBF_MAX_SHIFT_ANCHORS:
-            break
 
     if not anchor_positions:
         return False
@@ -2254,16 +2258,17 @@ def detect_js_xor_decoder(
 
     # Condition 2: XOR + CharCode/Byte reconstruction loop anchored on rare primitives
     anchors: list[tuple[int, str]] = []
+    per_needle_cap = _XOR_MAX_ANCHORS // 2
     for needle in ("fromcharcode", "textdecoder"):
         pos = 0
-        while len(anchors) < _XOR_MAX_ANCHORS:
+        found_for_needle = 0
+        while found_for_needle < per_needle_cap and len(anchors) < _XOR_MAX_ANCHORS:
             idx = low_scan.find(needle, pos)
             if idx == -1:
                 break
             anchors.append((idx, needle))
+            found_for_needle += 1
             pos = idx + len(needle)
-        if len(anchors) >= _XOR_MAX_ANCHORS:
-            break
 
     confirmed_anchors: list[tuple[int, str, str]] = []
     n = len(scan_text)
