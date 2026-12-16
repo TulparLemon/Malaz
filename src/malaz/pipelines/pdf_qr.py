@@ -18,7 +18,7 @@ from typing import Any
 
 from ..core import qr_scan
 from ..models import Indicator
-from .pdf_streams import read_stream_bounded
+from .pdf_streams import ACROFORM_MAX_DEPTH, read_stream_bounded
 
 # Hard PDF QR bounds (Spec 015 §5.1)
 MAX_PDF_QR_PAGES = 20
@@ -741,6 +741,147 @@ def _walk_page_annots(
                         )
 
 
+
+MAX_ACROFORM_QR_NODES = 1_024
+
+
+def _walk_acroform_widgets(pdf: Any, pikepdf: Any, state: _PdfQrState) -> None:
+    """Cycle-safe ``/AcroForm /Fields -> /Kids`` widget ``/AP`` QR scan (Spec 021a E.1)."""
+    if state.engine_missing_shortcircuit:
+        return
+    read_errs = (pikepdf.PdfError, RuntimeError, ValueError, OSError)
+    try:
+        root = pdf.Root
+    except Exception:
+        return
+    if not isinstance(root, pikepdf.Dictionary):
+        return
+    try:
+        acroform = root.get("/AcroForm")
+    except read_errs:
+        state.outcome.add_incomplete("PDF-/AcroForm für QR-Scan nicht lesbar")
+        return
+    except Exception:
+        return
+    if not isinstance(acroform, pikepdf.Dictionary):
+        return
+    try:
+        fields = acroform.get("/Fields")
+    except read_errs:
+        state.outcome.add_incomplete("PDF-/AcroForm-/Fields für QR-Scan nicht lesbar")
+        return
+    except Exception:
+        return
+    if not isinstance(fields, pikepdf.Array):
+        return
+
+    active_objgens: set[tuple[int, int]] = set()
+    active_py_ids: set[int] = set()
+    done_objgens: set[tuple[int, int]] = set()
+    nodes = [0]
+
+    def _walk_node(node: Any, depth: int) -> None:
+        if state.engine_missing_shortcircuit:
+            return
+        if depth > ACROFORM_MAX_DEPTH:
+            state.outcome.add_incomplete("PDF-/AcroForm-Tiefe für QR-Scan überschritten")
+            return
+        nodes[0] += 1
+        if nodes[0] > MAX_ACROFORM_QR_NODES:
+            state.outcome.add_incomplete("PDF-/AcroForm-Objektlimit für QR-Scan erreicht")
+            return
+        if not isinstance(node, pikepdf.Dictionary):
+            return
+
+        og = _objgen_key(node)
+        if og == (0, 0):
+            og = None
+        py_id = id(node)
+        if (og is not None and og in active_objgens) or py_id in active_py_ids:
+            state.outcome.add_incomplete("Zyklus im PDF-/AcroForm-/Kids-Baum erkannt")
+            return
+        if og is not None and og in done_objgens:
+            # Benign DAG sharing (already fully walked) — no incomplete warning
+            return
+
+        if og is not None:
+            active_objgens.add(og)
+        active_py_ids.add(py_id)
+        try:
+            try:
+                ap = node.get("/AP")
+            except read_errs:
+                state.outcome.add_incomplete("PDF-Widget-/AP für QR-Scan nicht lesbar")
+                ap = None
+            except Exception:
+                ap = None
+            if isinstance(ap, pikepdf.Dictionary):
+                for ap_key in ("/N", "/R", "/D"):
+                    try:
+                        entry = ap.get(ap_key)
+                    except read_errs:
+                        state.outcome.add_incomplete("PDF-Widget-/AP-Eintrag nicht lesbar")
+                        continue
+                    except Exception:
+                        continue
+                    if isinstance(entry, pikepdf.Stream):
+                        _walk_form_stream(
+                            entry, pikepdf, state, page_label="pdf:acroform", depth=0
+                        )
+                    elif isinstance(entry, pikepdf.Dictionary):
+                        sub_keys = list(entry.keys())
+                        if len(sub_keys) > 32:
+                            state.outcome.add_incomplete(
+                                "PDF-Widget-Statuswörterbuch überschreitet Limit"
+                            )
+                        for sub_key in sub_keys[:32]:
+                            try:
+                                sub_stream = entry[sub_key]
+                            except Exception:
+                                continue
+                            if isinstance(sub_stream, pikepdf.Stream):
+                                _walk_form_stream(
+                                    sub_stream,
+                                    pikepdf,
+                                    state,
+                                    page_label="pdf:acroform",
+                                    depth=0,
+                                )
+            try:
+                kids = node.get("/Kids")
+            except read_errs:
+                state.outcome.add_incomplete("PDF-/AcroForm-/Kids nicht lesbar")
+                kids = None
+            except Exception:
+                kids = None
+            if isinstance(kids, pikepdf.Array):
+                try:
+                    kid_items = list(kids)
+                except read_errs:
+                    state.outcome.add_incomplete("PDF-/AcroForm-/Kids-Array nicht lesbar")
+                    kid_items = []
+                except Exception:
+                    kid_items = []
+                for kid in kid_items:
+                    _walk_node(kid, depth + 1)
+        finally:
+            if og is not None:
+                active_objgens.discard(og)
+            active_py_ids.discard(py_id)
+
+        if og is not None:
+            done_objgens.add(og)
+
+    try:
+        top_items = list(fields)
+    except read_errs:
+        state.outcome.add_incomplete("PDF-/AcroForm-/Fields-Array nicht lesbar")
+        return
+    except Exception:
+        return
+    for item in top_items:
+        _walk_node(item, 0)
+
 def scan_pdf_qr(pdf: Any) -> list[Indicator]:
     """Scan embedded raster images in ``pdf`` for QR / MicroQR codes."""
     import pikepdf
@@ -784,5 +925,8 @@ def scan_pdf_qr(pdf: Any) -> list[Indicator]:
 
         # 3. Walk /Annots[*]/AP/{N,R,D}.
         _walk_page_annots(page_obj, pikepdf, state, page_label=page_label)
+
+    # 4. Walk /AcroForm /Fields -> /Kids widget /AP/{N,R,D} streams (Spec 021a E.1).
+    _walk_acroform_widgets(pdf, pikepdf, state)
 
     return qr_scan.build_qr_indicators("pdf", state.outcome)

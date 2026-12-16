@@ -46,6 +46,7 @@ SUSPICIOUS_COMMAND_TOKENS: tuple[str, ...] = (
 # AV/AMSI heuristics do not misclassify Malaz's own detection table.
 _AMSI_UTILS = "amsi" + "utils"
 _AMSI_INIT = "amsi" + "initfailed"
+_ETW_EVENT_WRITE = "etw" + "eventwrite"
 
 SCRIPT_MALWARE_TOKENS: tuple[str, ...] = (
     "wscript.shell",
@@ -77,6 +78,13 @@ SCRIPT_MALWARE_TOKENS: tuple[str, ...] = (
     'getobject("script:',
     "getobject('script:",
     "wscript.createobject",
+    "virtualprotect",
+    "createthread",
+    "writeprocessmemory",
+    "getdelegateforfunctionpointer",
+    _ETW_EVENT_WRITE,
+    "-win hidden",
+    "downloaddata",
 )
 
 # Unambiguous abuse/evasion tokens for PE string calibration (subset of
@@ -129,6 +137,11 @@ SCRIPT_HIGH_SIGNAL_TOKENS: frozenset[str] = PE_HIGH_SIGNAL_TOKENS | frozenset(
         'getobject("script:',
         "getobject('script:",
         "wscript.createobject",
+        "virtualprotect",
+        "createthread",
+        "writeprocessmemory",
+        "getdelegateforfunctionpointer",
+        _ETW_EVENT_WRITE,
     }
 )
 
@@ -152,5 +165,6 @@ SCRIPT_REMOTE_ACTION_TOKENS: frozenset[str] = frozenset(
         "cmd /c",
         "wscript",
         "cscript",
+        "downloaddata",
     }
 )

@@ -2724,3 +2724,38 @@ def test_proxmox_coordinated_timeout_and_sample_cap_defaults() -> None:
     )
     assert args.timeout_minutes == 35
     assert args.max_samples_per_run == 1500
+
+
+
+def test_agent_file_read_retries_transient_qga_timeout(monkeypatch) -> None:
+    """agent_file_read_bytes retries up to 3 transient HTTP 500 QGA timeouts."""
+    import base64
+
+    client = object.__new__(run_lab_proxmox.ProxmoxClient)
+    client.node = "tulpar2"
+    monkeypatch.setattr(run_lab_proxmox.time, "sleep", lambda _s: None)
+
+    calls = {"n": 0}
+
+    def _req_recover(method: str, path: str, **_kw: object) -> dict[str, object]:
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise run_lab_proxmox.ProxmoxApiError(
+                "HTTP 500: guest-file-close failed - got timeout", status_code=500
+            )
+        return {"content": base64.b64encode(b"ok-payload").decode("ascii"), "truncated": 0}
+
+    monkeypatch.setattr(client, "request_json", _req_recover)
+    assert client.agent_file_read_bytes(202, r"C:\lab_out\DONE.json") == b"ok-payload"
+    assert calls["n"] == 3
+
+    calls_err = {"n": 0}
+
+    def _req_not_found(method: str, path: str, **_kw: object) -> dict[str, object]:
+        calls_err["n"] += 1
+        raise run_lab_proxmox.ProxmoxApiError("HTTP 500: No such file", status_code=500)
+
+    monkeypatch.setattr(client, "request_json", _req_not_found)
+    with pytest.raises(run_lab_proxmox.ProxmoxApiError):
+        client.agent_file_read_bytes(202, r"C:\lab_out\DONE.json")
+    assert calls_err["n"] == 1

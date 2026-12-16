@@ -898,7 +898,20 @@ class ProxmoxClient:
             f"/api2/json/nodes/{self.node}/qemu/{vmid}/agent/file-read"
             f"?file={encoded_path}&decode=0"
         )
-        data = self.request_json("GET", url_path)
+        data = None
+        for attempt in range(4):
+            try:
+                data = self.request_json("GET", url_path)
+                break
+            except ProxmoxApiError as exc:
+                if (
+                    exc.status_code == 500
+                    and "timeout" in str(exc).lower()
+                    and attempt < 3
+                ):
+                    time.sleep(2.0)
+                    continue
+                raise
         if not isinstance(data, dict) or not isinstance(data.get("content"), str):
             raise IntegrityError(
                 f"agent/file-read returned invalid envelope for {guest_path}"

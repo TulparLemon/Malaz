@@ -783,6 +783,73 @@ MUTATIONS: tuple[Mutation, ...] = (
             "duerfen nicht auf Gewicht 5 abgestuft werden."
         ),
     ),
+    Mutation(
+        name="js-obfuscator-structure-aus",
+        file="src/malaz/core/js_deobf.py",
+        old=(
+            '    findings.has_rotation_iife = _has_obf_rotation_iife(scan_text)\n'
+            '    findings.has_offset_resolver = _has_obf_offset_resolver(scan_text)'
+        ),
+        new='    findings.has_rotation_iife = False\n    findings.has_offset_resolver = False',
+        test="tests/test_detection_hardening_v3.py::test_js_obfuscator_structure_rotation_and_mangled_resolver",
+        why=(
+            "Spec 021a (Paket A): ohne S1/S2-Obfuskator-Strukturerkennung bleiben "
+            "obfuscator.io-Dropper und mangled String-Array-Resolver unerkannt."
+        ),
+    ),
+    Mutation(
+        name="html-iframe-srcdoc-aus",
+        file="src/malaz/pipelines/web_pipeline.py",
+        old='            if "srcdoc" in attr_map:',
+        new='            if False and "srcdoc" in attr_map:',
+        test="tests/test_detection_hardening_v3.py::test_iframe_srcdoc_unpacked_and_nested_limit_reported",
+        why=(
+            "Spec 021a (Paket B): ohne <iframe srcdoc>-Entpackung entkommen "
+            "in srcdoc gekapselte Phishing-Formulare und Redirects still."
+        ),
+    ),
+    Mutation(
+        name="js-xor-decoder-aus",
+        file="src/malaz/core/js_deobf.py",
+        old=(
+            '    if "fromcharcode" not in low_scan and "textdecoder" not in low_scan:\n'
+            '        return findings'
+        ),
+        new='    return findings',
+        test="tests/test_detection_hardening_v3.py::test_js_xor_decoder_detected_and_crc32_benign_clean",
+        why=(
+            "Spec 021a (Paket C): ohne statische XOR-/CharCode-Schleifen-Erkennung "
+            "bleiben XOR-verschleierte HTML-/JS-Phishing-Payloads unsichtbar."
+        ),
+    ),
+    Mutation(
+        name="ps-replace-deobf-aus",
+        file="src/malaz/core/script_deobf.py",
+        old='    low = text.lower()\n    if "replace" not in low:\n        return text, False, False, False',
+        new='    return text, False, False, False',
+        test="tests/test_detection_hardening_v3.py::test_ps_replace_and_static_var_deobf_uncovers_cradle",
+        why=(
+            "Spec 021a (Paket D): ohne -replace/.Replace()-Faltung bleiben "
+            "literal-zerrissene PowerShell-Loader-Tokens unsichtbar."
+        ),
+    ),
+    Mutation(
+        name="pdf-acroform-kids-fullpage-aus",
+        file="src/malaz/pipelines/pdf_links.py",
+        old=(
+            '    # 1. Dedicated /AcroForm /Fields -> /Kids traversal BEFORE pages/Root\n'
+            '    walk_acroform_fields('
+        ),
+        new=(
+            '    # 1. Dedicated /AcroForm /Fields -> /Kids traversal BEFORE pages/Root\n'
+            '    if False: walk_acroform_fields('
+        ),
+        test="tests/test_detection_hardening_v3.py::test_pdf_acroform_kids_cycle_safe_and_fullpage_phishing",
+        why=(
+            "Spec 021a (Paket E): ohne /AcroForm-/Fields->/Kids-Traversierung "
+            "entgehen Vollbild-Phishing-Widgets, die nicht in page /Annots stehen."
+        ),
+    ),
 )
 
 
