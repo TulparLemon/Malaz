@@ -127,13 +127,17 @@ def _stream_eval_zip(
     model: PeMlModel,
     *,
     allowed_file_types: set[str] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
+    seen_sha256: set[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str], int]:
     x_buf = np.empty((BATCH_ROWS, PE_ML_FEATURE_DIM), dtype=np.float32)
     buf_n = 0
     probs_parts: list[np.ndarray] = []
     y_list: list[int] = []
     uns_list: list[int] = []
     ft_list: list[str] = []
+    dups_skipped = 0
+    if seen_sha256 is None:
+        seen_sha256 = set()
 
     def _flush() -> None:
         nonlocal buf_n
@@ -147,6 +151,12 @@ def _stream_eval_zip(
             with zf.open(member, "r") as fh:
                 for raw_line in fh:
                     obj = json.loads(raw_line)
+                    sha = str(obj.get("sha256") or "")
+                    if sha:
+                        if sha in seen_sha256:
+                            dups_skipped += 1
+                            continue
+                        seen_sha256.add(sha)
                     ft = str(obj.get("file_type") or "")
                     if allowed_file_types is not None and ft not in allowed_file_types:
                         continue
@@ -165,7 +175,13 @@ def _stream_eval_zip(
         _flush()
 
     probs = np.concatenate(probs_parts) if probs_parts else np.empty(0, dtype=np.float64)
-    return probs, np.asarray(y_list, dtype=np.int8), np.asarray(uns_list, dtype=np.int8), ft_list
+    return (
+        probs,
+        np.asarray(y_list, dtype=np.int8),
+        np.asarray(uns_list, dtype=np.int8),
+        ft_list,
+        dups_skipped,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -196,10 +212,16 @@ def main(argv: list[str] | None = None) -> int:
     all_uns: list[np.ndarray] = []
     per_type: dict[str, Any] = {}
 
+    seen_test_sha: set[str] = set()
+    total_dups_skipped = 0
     for zname, ft_label in TEST_ZIPS:
         tz = time.time()
-        probs, y, uns, _ = _stream_eval_zip(args.data_dir / zname, model)
+        probs, y, uns, _, dups = _stream_eval_zip(
+            args.data_dir / zname, model, seen_sha256=seen_test_sha
+        )
+        total_dups_skipped += dups
         per_type[ft_label] = _eval_split_stats(probs, y, uns, model.t_med, model.t_high)
+        per_type[ft_label]["upstream_duplicates_skipped"] = dups
         all_probs.append(probs)
         all_y.append(y)
         all_uns.append(uns)
@@ -220,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Challenge set (all 6,315 records + PE-only 4,868 subset)
     tc = time.time()
-    ch_probs, _ch_y, ch_uns, ch_fts = _stream_eval_zip(args.data_dir / "challenge.zip", model)
+    ch_probs, _ch_y, ch_uns, ch_fts, ch_dups = _stream_eval_zip(args.data_dir / "challenge.zip", model)
     pe_mask = np.asarray([ft in ("Win32", "Win64", "Dot_Net") for ft in ch_fts], dtype=bool)
     ch_pe_probs = ch_probs[pe_mask]
     ch_pe_uns = ch_uns[pe_mask]
@@ -266,6 +288,8 @@ def main(argv: list[str] | None = None) -> int:
         "t_med": model.t_med,
         "t_high": model.t_high,
         "total_seconds": round(time.time() - t0, 1),
+        "test_upstream_duplicates_skipped": total_dups_skipped,
+        "challenge_upstream_duplicates_skipped": ch_dups,
         "gates": {
             "cp95_fpr_unsigned_le_0_05pct": gate_uns_fpr_ok,
             "cp95_fpr_overall_raw_le_0_05pct": gate_all_fpr_ok,
