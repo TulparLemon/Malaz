@@ -44,7 +44,11 @@ from ..core.entropy import (
 )
 from ..core.filename_iocs import match_filename_iocs
 from ..core.hashlist import is_listed_with_status, matched_source
-from ..core.js_deobf import deobfuscate_js_detailed
+from ..core.js_deobf import (
+    deobfuscate_js_detailed,
+    detect_js_obfuscator_structure,
+    detect_js_xor_decoder,
+)
 from ..core.lnk import parse_lnk
 from ..core.magic import expected_type_for_extension
 from ..core.rtf_extract import inspect_rtf_exploits
@@ -110,6 +114,21 @@ _PS_CRADLE_EXEC = (
     "invoke-item",
     "[scriptblock]::create",
 )
+_PS_IEX_WORD_RE = re.compile(r"(?<![.$\\/\-])\biex\b(?![./\-])", re.IGNORECASE)
+_JS_SCRIPT_SUFFIXES = frozenset({".js", ".mjs", ".cjs", ".jse", ".hta", ".wsf"})
+
+
+def _find_ps_cradle(lowered: str) -> tuple[str, str] | None:
+    """Detect a PowerShell download-and-execute cradle (shared by cradle & deobf checks)."""
+    dl = next((k for k in _PS_CRADLE_DOWNLOAD if k in lowered), None)
+    if dl is None:
+        return None
+    ex = next((k for k in _PS_CRADLE_EXEC if k in lowered), None)
+    if ex is None and _PS_IEX_WORD_RE.search(lowered):
+        ex = "iex"
+    if ex is None:
+        return None
+    return dl, ex
 _WSH_ACTIVEX_TRIGGERS = ("activexobject", "createobject")
 _WSH_ACTIVEX_METHODS = (
     ".run(",
@@ -886,8 +905,12 @@ class GenericPipeline(Pipeline):
                     len(ctx.data) > config.MAX_CONTENT_SCAN_SIZE
                     or ctx.size > len(ctx.data)
                 )
+                deobf_budget = DeobfBudget()
                 deobf = self._run_script_deobf(
-                    ctx, text, sample_truncated=sample_truncated
+                    ctx,
+                    text,
+                    sample_truncated=sample_truncated,
+                    budget=deobf_budget,
                 )
                 eval_text = text
                 eval_bytes = sample
@@ -957,6 +980,92 @@ class GenericPipeline(Pipeline):
                                 weight=20,
                             )
                         )
+                is_js_script = (
+                    ctx.detected_type == "js"
+                    or Path(ctx.path).suffix.lower() in _JS_SCRIPT_SUFFIXES
+                )
+                if is_js_script:
+                    extra_js_parts: list[str] = []
+                    js_limit_reason = ""
+
+                    obf_f = detect_js_obfuscator_structure(text, budget=deobf_budget)
+                    if (
+                        not obf_f.is_obfuscator_structure
+                        and deobf is not None
+                        and deobf.changed
+                    ):
+                        obf_f = detect_js_obfuscator_structure(
+                            deobf.text, budget=deobf_budget
+                        )
+                    if obf_f.is_obfuscator_structure and obf_f.matched_sinks:
+                        sigs = "+".join(
+                            s
+                            for s, flag in (
+                                ("S1", obf_f.has_rotation_iife),
+                                ("S2", obf_f.has_offset_resolver),
+                            )
+                            if flag
+                        )
+                        sinks_str = ", ".join(obf_f.matched_sinks[:6])
+                        out.append(
+                            self._indicator(
+                                "JS_OBFUSCATOR_STRUCTURE",
+                                "JS-Obfuskator-Struktur mit dynamischem Sink",
+                                detail=(
+                                    f"JavaScript nutzt eine Obfuskator-Struktur ({sigs}; "
+                                    f"Array-Einträge: {obf_f.array_item_count}) gekoppelt mit "
+                                    f"dynamischem Sink/Phishing-Kontext ({sinks_str})."
+                                ),
+                                severity=Severity.MEDIUM,
+                                category=CAT_SCRIPT,
+                                weight=25,
+                            )
+                        )
+                        if obf_f.decoded_array_strings:
+                            extra_js_parts.append("\n".join(obf_f.decoded_array_strings))
+                    if obf_f.limit_hit and not js_limit_reason:
+                        js_limit_reason = obf_f.limit_reason
+
+                    xor_f = detect_js_xor_decoder(text, budget=deobf_budget)
+                    if (
+                        not xor_f.detected
+                        and deobf is not None
+                        and deobf.changed
+                    ):
+                        xor_f = detect_js_xor_decoder(deobf.text, budget=deobf_budget)
+                    if xor_f.detected:
+                        sinks_str = ", ".join(xor_f.matched_sinks[:6])
+                        out.append(
+                            self._indicator(
+                                "JS_XOR_DECODER",
+                                "Statische XOR-/CharCode-Entschlüsselungsschleife mit Sink",
+                                detail=(
+                                    "JavaScript kombiniert ein langes kodiertes Payload-Literal "
+                                    "mit einer statischen XOR-/CharCode-Schleife und einem "
+                                    f"dynamischen Sink ({sinks_str})."
+                                ),
+                                severity=Severity.MEDIUM,
+                                category=CAT_SCRIPT,
+                                weight=25,
+                            )
+                        )
+                        if xor_f.decoded_payloads:
+                            extra_js_parts.append("\n".join(xor_f.decoded_payloads))
+                    if xor_f.limit_hit and not js_limit_reason:
+                        js_limit_reason = xor_f.limit_reason
+
+                    if extra_js_parts:
+                        joined_extra = "\n".join(extra_js_parts)
+                        eval_text = eval_text + "\n" + joined_extra
+                        eval_bytes = (
+                            eval_bytes
+                            + b"\n"
+                            + joined_extra.encode("utf-8", errors="ignore")
+                        )
+
+                    if js_limit_reason and not (deobf is not None and deobf.limit_hit):
+                        out.append(self._make_deobf_limit_indicator(js_limit_reason))
+
                 is_script_ctx = (
                     ctx.detected_type in _SCRIPT_CONTEXT_TYPES
                     or Path(ctx.path).suffix.lower() in _SCRIPT_CONTEXT_SUFFIXES
@@ -1113,12 +1222,32 @@ class GenericPipeline(Pipeline):
                 merged.decoded_blobs.append(blob)
         return merged
 
+    def _make_deobf_limit_indicator(self, reason: str) -> Indicator:
+        return self._indicator(
+            "GEN_DEOBF_LIMIT",
+            "Skript-Deobfuskation am Limit gestoppt",
+            detail=(
+                "Die statische Skript-Deobfuskation wurde am "
+                f"Sicherheitslimit gestoppt ({reason}). "
+                "Verbleibender verschleierter Inhalt wurde nicht geprüft — "
+                "das Ergebnis ist unvollständig und nicht als 'sauber' zu werten."
+            ),
+            severity=Severity.MEDIUM,
+            category=CAT_SCRIPT,
+            weight=20,
+        )
+
     def _run_script_deobf(
-        self, ctx: AnalysisContext, text: str, *, sample_truncated: bool
+        self,
+        ctx: AnalysisContext,
+        text: str,
+        *,
+        sample_truncated: bool,
+        budget: DeobfBudget | None = None,
     ) -> ScriptDeobfResult | None:
         ext = Path(ctx.path).suffix.lower()
         dtype = ctx.detected_type
-        budget = DeobfBudget()
+        budget = budget if budget is not None else DeobfBudget()
         explicit = False
         res: ScriptDeobfResult | None = None
 
@@ -1205,9 +1334,7 @@ class GenericPipeline(Pipeline):
             else _SUSPICIOUS_TOKENS
         )
         tokens = {tok for tok in vocab if tok in lowered}
-        cradle = any(k in lowered for k in _PS_CRADLE_DOWNLOAD) and any(
-            k in lowered for k in _PS_CRADLE_EXEC
-        )
+        cradle = _find_ps_cradle(lowered) is not None
         lolbins: set[str] = set()
         for binary, args in _LOLBIN_ABUSE:
             if binary in lowered and any(a in lowered for a in args):
@@ -1401,9 +1528,9 @@ class GenericPipeline(Pipeline):
             )
 
         # 2) Download cradle: fetch & run chain.
-        dl = next((k for k in _PS_CRADLE_DOWNLOAD if k in lowered), None)
-        ex = next((k for k in _PS_CRADLE_EXEC if k in lowered), None)
-        if dl and ex:
+        cradle_hit = _find_ps_cradle(lowered)
+        if cradle_hit is not None:
+            dl, ex = cradle_hit
             out.append(
                 self._indicator(
                     "GEN_PS_CRADLE",

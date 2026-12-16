@@ -25,7 +25,12 @@ from urllib.parse import urlsplit
 
 from ..core import magic, qr_scan
 from ..core.eml_parser import classify_url
-from ..core.js_deobf import deobfuscate_js_detailed, merge_js_array_joins
+from ..core.js_deobf import (
+    deobfuscate_js_detailed,
+    detect_js_obfuscator_structure,
+    detect_js_xor_decoder,
+    merge_js_array_joins,
+)
 from ..core.risky_types import RISKY_SUFFIXES
 from ..core.script_deobf import DeobfBudget
 from ..models import (
@@ -158,6 +163,9 @@ _MAX_DEOBF_SNIPPET_PAIRS = 16
 _MAX_DEOBF_SNIPPET_TOTAL_CHARS = 256 * 1024
 _MAX_REPARSE_SNIPPETS = 4
 _MAX_REPARSE_SNIPPET_CHARS = 65_536
+_MAX_SRCDOC_SNIPPETS = 8
+_MAX_SRCDOC_SNIPPET_CHARS = 65_536
+_MAX_SRCDOC_TOTAL_CHARS = 256 * 1024
 _VISIBLE_TEXT_CAP = 1024
 _REDIRECT_STUB_TEXT_MAX = 200
 
@@ -426,6 +434,29 @@ class _WebTagCollector(HTMLParser):
 
         self.data_uri_attrs: list[tuple[str, str]] = []
 
+        # Paket A: JS obfuscator structural signals (Phase 1 -> Phase 2)
+        self.obf_structure_hits: list[str] = []
+        self.obf_array_count: int = 0
+        self.obf_decoded_strings: list[str] = []
+        self._obf_decoded_chars: int = 0
+        self.obf_chunk_sinks: list[str] = []
+        self.obf_strong_sinks: list[str] = []
+        self.obf_dom_markers: list[str] = []
+        self.obf_limit_hit: bool = False
+        self.obf_limit_reason: str = ""
+
+        # Paket C: Static JS XOR / CharCode loop findings
+        self.xor_decoder_hits: list[str] = []
+        self.xor_decoded_payloads: list[str] = []
+        self._xor_decoded_chars: int = 0
+        self.xor_limit_hit: bool = False
+        self.xor_limit_reason: str = ""
+
+        # Paket B: <iframe srcdoc="..."> unpacking (strict depth=1)
+        self.srcdoc_snippets: list[tuple[str, bool]] = []
+        self.srcdoc_truncated: bool = False
+        self._srcdoc_total_chars: int = 0
+
     def _local_name(self, tag: str) -> str:
         return tag.rsplit(":", 1)[-1].lower() if self.xml_mode else tag.lower()
 
@@ -563,6 +594,52 @@ class _WebTagCollector(HTMLParser):
             )
         ):
             self.has_js_chunk_exfil_with_url = True
+
+        # Paket A: obfuscator.io / JS obfuscator structure (Phase 1 collection)
+        obf_f = detect_js_obfuscator_structure(chunk, budget=self._js_budget)
+        if not obf_f.is_obfuscator_structure and res.changed:
+            obf_f = detect_js_obfuscator_structure(pre, budget=self._js_budget)
+        if obf_f.is_obfuscator_structure:
+            if obf_f.has_rotation_iife and "S1" not in self.obf_structure_hits:
+                self.obf_structure_hits.append("S1")
+            if obf_f.has_offset_resolver and "S2" not in self.obf_structure_hits:
+                self.obf_structure_hits.append("S2")
+            if obf_f.array_item_count > self.obf_array_count:
+                self.obf_array_count = obf_f.array_item_count
+            for s in obf_f.matched_sinks:
+                if s not in self.obf_chunk_sinks:
+                    self.obf_chunk_sinks.append(s)
+            for s in obf_f.matched_strong_sinks:
+                if s not in self.obf_strong_sinks:
+                    self.obf_strong_sinks.append(s)
+            for dm in obf_f.matched_dom_markers:
+                if dm not in self.obf_dom_markers:
+                    self.obf_dom_markers.append(dm)
+            for ds in obf_f.decoded_array_strings:
+                if self._obf_decoded_chars + len(ds) <= _MAX_DEOBF_SNIPPET_TOTAL_CHARS:
+                    self.obf_decoded_strings.append(ds)
+                    self._obf_decoded_chars += len(ds)
+            if obf_f.limit_hit:
+                self.obf_limit_hit = True
+                if not self.obf_limit_reason:
+                    self.obf_limit_reason = obf_f.limit_reason
+
+        # Paket C: Static JS XOR / CharCode loop detection & decoding
+        xor_f = detect_js_xor_decoder(chunk, budget=self._js_budget)
+        if not xor_f.detected and res.changed:
+            xor_f = detect_js_xor_decoder(pre, budget=self._js_budget)
+        if xor_f.detected:
+            for s in xor_f.matched_sinks:
+                if s not in self.xor_decoder_hits:
+                    self.xor_decoder_hits.append(s)
+            for dp in xor_f.decoded_payloads:
+                if self._xor_decoded_chars + len(dp) <= _MAX_DEOBF_SNIPPET_TOTAL_CHARS:
+                    self.xor_decoded_payloads.append(dp)
+                    self._xor_decoded_chars += len(dp)
+        if xor_f.limit_hit:
+            self.xor_limit_hit = True
+            if not self.xor_limit_reason:
+                self.xor_limit_reason = xor_f.limit_reason
 
     def _record_download_name(self, name: str) -> None:
         low = name.strip().lower()
@@ -730,6 +807,23 @@ class _WebTagCollector(HTMLParser):
                 and len(self.external_iframe_urls) < 8
             ):
                 self.external_iframe_urls.append(src[:160])
+            if "srcdoc" in attr_map:
+                raw_srcdoc = attr_map.get("srcdoc", "")
+                if raw_srcdoc.strip():
+                    if len(self.srcdoc_snippets) >= _MAX_SRCDOC_SNIPPETS:
+                        self.srcdoc_truncated = True
+                    else:
+                        rem = _MAX_SRCDOC_TOTAL_CHARS - self._srcdoc_total_chars
+                        cap = min(_MAX_SRCDOC_SNIPPET_CHARS, rem)
+                        if cap <= 0:
+                            self.srcdoc_truncated = True
+                        else:
+                            sn_trunc = len(raw_srcdoc) > cap
+                            snippet = raw_srcdoc[:cap] if sn_trunc else raw_srcdoc
+                            if sn_trunc:
+                                self.srcdoc_truncated = True
+                            self.srcdoc_snippets.append((snippet, sn_trunc))
+                            self._srcdoc_total_chars += len(snippet)
 
         if local == "script":
             src = _clean_uri_scheme(attr_map.get("src", "").strip())
@@ -1274,6 +1368,7 @@ class WebContentPipeline(Pipeline):
         qr_outcome: qr_scan.QrScanOutcome | None = None,
         js_budget: DeobfBudget | None = None,
         input_truncated: bool = False,
+        allow_stub_redirect: bool = False,
     ) -> list[Indicator]:
         xml_mode = is_svg and not is_html
         active_js_budget = js_budget if js_budget is not None else DeobfBudget()
@@ -1325,6 +1420,74 @@ class WebContentPipeline(Pipeline):
                     weight=20,
                 )
             )
+        # Phase-2 order (Spec 021a): evaluate JS obfuscator & XOR detectors
+        # BEFORE _check_html_smuggling and reparse_list so verified decoded
+        # payloads feed downstream smuggling / HTML-reparse checks.
+        obf_struct_ind = self._check_js_obfuscator(collector)
+        if obf_struct_ind is not None:
+            _add(obf_struct_ind)
+            if collector.obf_decoded_strings:
+                collector.deobf_js_chunks.append("\n".join(collector.obf_decoded_strings))
+
+        xor_ind = self._check_js_xor_decoder(collector)
+        if xor_ind is not None:
+            _add(xor_ind)
+            if collector.xor_decoded_payloads:
+                collector.deobf_js_chunks.append("\n".join(collector.xor_decoded_payloads))
+
+        if (collector.obf_limit_hit or collector.xor_limit_hit) and "WEB_PARSE_LIMIT" not in found:
+            lim_reason = (
+                collector.obf_limit_reason
+                or collector.xor_limit_reason
+                or "JS-Deobfuskations-Limit erreicht"
+            )
+            _add(
+                self._indicator(
+                    "WEB_PARSE_LIMIT",
+                    "HTML/SVG-Tag-Limit überschritten",
+                    detail=(
+                        f"Die statische JS-Analyse wurde am Sicherheitslimit gestoppt ({lim_reason}). "
+                        "Der Rest des Dokuments wurde strukturell NICHT geprüft — "
+                        "das Ergebnis ist unvollständig und nicht als 'sauber' zu werten."
+                    ),
+                    severity=Severity.MEDIUM,
+                    category=CAT_CONTENT,
+                    weight=20,
+                )
+            )
+
+        if collector.srcdoc_truncated and "WEB_PARSE_LIMIT" not in found:
+            _add(
+                self._indicator(
+                    "WEB_PARSE_LIMIT",
+                    "HTML/SVG-Tag-Limit überschritten",
+                    detail=(
+                        "Das Sicherheitslimit für <iframe srcdoc>-Attribute wurde erreicht "
+                        "(<iframe srcdoc>-Limit erreicht). Der Rest wurde strukturell NICHT "
+                        "geprüft — das Ergebnis ist unvollständig und nicht als 'sauber' zu werten."
+                    ),
+                    severity=Severity.MEDIUM,
+                    category=CAT_CONTENT,
+                    weight=20,
+                )
+            )
+
+        if depth >= 1 and collector.srcdoc_snippets and "WEB_PARSE_LIMIT" not in found:
+            _add(
+                self._indicator(
+                    "WEB_PARSE_LIMIT",
+                    "HTML/SVG-Tag-Limit überschritten",
+                    detail=(
+                        "Verschachteltes <iframe srcdoc> über Tiefe 1 hinaus nicht entpackt. "
+                        "Der tiefere Inhalt wurde strukturell NICHT geprüft — das Ergebnis "
+                        "ist unvollständig und nicht als 'sauber' zu werten."
+                    ),
+                    severity=Severity.MEDIUM,
+                    category=CAT_CONTENT,
+                    weight=20,
+                )
+            )
+
         if collector.deobf_js_chunks:
             work = work + "\n" + "\n".join(collector.deobf_js_chunks)
 
@@ -1360,7 +1523,7 @@ class WebContentPipeline(Pipeline):
             meta_ind = self._check_meta_refresh(collector)
             if meta_ind is not None:
                 _add(meta_ind)
-            if depth == 0:
+            if depth == 0 or (depth == 1 and allow_stub_redirect):
                 redir_ind = self._check_external_redirect(collector)
                 if redir_ind is not None:
                     _add(redir_ind)
@@ -1381,13 +1544,21 @@ class WebContentPipeline(Pipeline):
             qr_outcome.merge(qr_sub)
 
         if depth == 0:
-            reparse_list: list[tuple[str, bool, bool, bool]] = [
-                (st, s_svg, s_html, len(st) >= _STAGE2_DECODE_CAP)
+            reparse_list: list[tuple[str, bool, bool, bool, bool]] = [
+                (st, s_svg, s_html, len(st) >= _STAGE2_DECODE_CAP, False)
                 for st, s_svg, s_html in decoded_snippets
             ]
             deobf_reparse_added = 0
             deobf_reparse_capped = False
-            for _raw_chunk, deobf_chunk in collector.deobf_script_pairs:
+            reparse_sources: list[str] = [
+                deobf_chunk for _raw_chunk, deobf_chunk in collector.deobf_script_pairs
+            ]
+            if obf_struct_ind is not None and collector.obf_decoded_strings:
+                reparse_sources.append("\n".join(collector.obf_decoded_strings))
+            if xor_ind is not None and collector.xor_decoded_payloads:
+                reparse_sources.extend(collector.xor_decoded_payloads)
+
+            for deobf_chunk in reparse_sources:
                 low_dc = deobf_chunk.lower()
                 if any(m in low_dc for m in _DEOBF_HTML_REPARSE_MARKERS):
                     if deobf_reparse_added >= _MAX_REPARSE_SNIPPETS:
@@ -1402,9 +1573,25 @@ class WebContentPipeline(Pipeline):
                             False,
                             True,
                             chunk_trunc,
+                            False,
                         )
                     )
                     deobf_reparse_added += 1
+
+            # Paket B: <iframe srcdoc="..."> depth=1 unpacking
+            parent_is_stub = collector.visible_text_len < _REDIRECT_STUB_TEXT_MAX
+            for srcdoc_snippet, sn_trunc in collector.srcdoc_snippets:
+                eff_trunc = bool(sn_trunc or input_truncated)
+                reparse_list.append(
+                    (
+                        srcdoc_snippet,
+                        magic.is_svg_root(srcdoc_snippet),
+                        True,
+                        eff_trunc,
+                        parent_is_stub,
+                    )
+                )
+
             if deobf_reparse_capped and "WEB_PARSE_LIMIT" not in found:
                 _add(
                     self._indicator(
@@ -1421,7 +1608,13 @@ class WebContentPipeline(Pipeline):
                         weight=20,
                     )
                 )
-            for snippet_text, snippet_is_svg, snippet_is_html, sn_trunc in reparse_list:
+            for (
+                snippet_text,
+                snippet_is_svg,
+                snippet_is_html,
+                sn_trunc,
+                allow_stub_redir,
+            ) in reparse_list:
                 sub_inds = self._analyze_text(
                     snippet_text,
                     is_svg=snippet_is_svg,
@@ -1432,6 +1625,7 @@ class WebContentPipeline(Pipeline):
                     qr_outcome=qr_outcome,
                     js_budget=active_js_budget,
                     input_truncated=sn_trunc,
+                    allow_stub_redirect=allow_stub_redir,
                 )
                 for ind in sub_inds:
                     _add(ind)
@@ -1712,6 +1906,64 @@ class WebContentPipeline(Pipeline):
             severity=Severity.HIGH,
             category=CAT_SCRIPT,
             weight=35,
+        )
+
+    def _check_js_obfuscator(
+        self, collector: _WebTagCollector
+    ) -> Indicator | None:
+        if not collector.obf_structure_hits:
+            return None
+        has_phishing_ctx = bool(
+            collector.has_password_input
+            or collector.has_js_external_redirect
+        )
+        is_stub = collector.visible_text_len < 100
+        qualifies = bool(
+            collector.obf_strong_sinks
+            or has_phishing_ctx
+            or (is_stub and (collector.obf_chunk_sinks or collector.obf_dom_markers))
+        )
+        if not qualifies:
+            return None
+
+        signals = "+".join(collector.obf_structure_hits[:4])
+        sink_labels: list[str] = list(
+            collector.obf_strong_sinks or collector.obf_chunk_sinks
+        )
+        if has_phishing_ctx and not sink_labels:
+            sink_labels.append("phishing-ctx")
+        elif is_stub and not sink_labels and collector.obf_dom_markers:
+            sink_labels.extend(collector.obf_dom_markers[:4])
+        sinks_str = ", ".join(sink_labels[:6]) or "sink"
+        return self._indicator(
+            "JS_OBFUSCATOR_STRUCTURE",
+            "JS-Obfuskator-Struktur mit dynamischem Sink",
+            detail=(
+                f"JavaScript nutzt eine Obfuskator-Struktur ({signals}; "
+                f"Array-Einträge: {collector.obf_array_count}) gekoppelt mit "
+                f"dynamischem Sink/Phishing-Kontext ({sinks_str})."
+            ),
+            severity=Severity.MEDIUM,
+            category=CAT_SCRIPT,
+            weight=25,
+        )
+
+    def _check_js_xor_decoder(
+        self, collector: _WebTagCollector
+    ) -> Indicator | None:
+        if not collector.xor_decoder_hits:
+            return None
+        sinks_str = ", ".join(collector.xor_decoder_hits[:6])
+        return self._indicator(
+            "JS_XOR_DECODER",
+            "Statische XOR-/CharCode-Entschlüsselungsschleife mit Sink",
+            detail=(
+                "JavaScript kombiniert ein langes kodiertes Payload-Literal mit einer "
+                f"statischen XOR-/CharCode-Schleife und einem dynamischen Sink ({sinks_str})."
+            ),
+            severity=Severity.MEDIUM,
+            category=CAT_SCRIPT,
+            weight=25,
         )
 
     def _check_obfuscated_script(

@@ -202,6 +202,38 @@ def is_namespace_host(value: str) -> bool:
     )
 
 
+def is_external_non_benign_http_url(url: str) -> bool:
+    """Return True iff ``url`` is an external, non-local, non-namespace http(s) URL.
+
+    Shared Layer-2 helper (Spec 021a) used by JS obfuscator/XOR detectors and
+    PDF full-page phishing analysis. Strips RFC-3986 userinfo, ports, IPv6
+    brackets, and trailing dots via :func:`host_of_url`, rejects empty hosts,
+    ``localhost`` / ``*.localhost``, loopback/unspecified IPs (including
+    IPv4-mapped IPv6), and all :data:`NAMESPACE_HOSTS`.
+    """
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned.lower().startswith(("http://", "https://")):
+        return False
+    host = host_of_url(cleaned)
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+    if addr is not None:
+        if addr.is_loopback or addr.is_unspecified:
+            return False
+        mapped = getattr(addr, "ipv4_mapped", None)
+        if mapped is not None and (mapped.is_loopback or mapped.is_unspecified):
+            return False
+    return not is_namespace_host(cleaned)
+
+
 # Backward-compatible private aliases for internal callers/tests.
 _host_of_url = host_of_url
 _is_namespace = is_namespace_host

@@ -52,6 +52,7 @@ from .pdf_links import (
     GRAPH_MAX_NODES,
     build_link_indicators,
     decode_pdf_uri,
+    detect_fullpage_phishing_link,
     walk_action_graph,
 )
 from .pdf_links import (
@@ -427,6 +428,9 @@ class PdfPipeline(Pipeline):
                 )
             pdf = None
             for password in config.PDF_PASSWORDS:
+                if hasattr(pdf_source, "seek"):
+                    with suppress(Exception):
+                        pdf_source.seek(0)
                 try:
                     pdf = pikepdf.open(pdf_source, password=password)
                     break
@@ -821,6 +825,22 @@ class PdfPipeline(Pipeline):
                         weight=20,
                     )
                 )
+            if walk.acroform_cycle_or_limit and not graph_truncated:
+                out.append(
+                    self._indicator(
+                        "PDF_PARSE_WARN",
+                        "PDF-Struktur-Scan unvollständig — Aktionsgraph zu tief/groß",
+                        detail=(
+                            "Die Traversierung von /AcroForm /Fields -> /Kids traf auf einen "
+                            "Zyklus oder erreichte das Sicherheitslimit; Formular-Aktionen "
+                            "wurden NICHT vollständig geprüft. Das Ergebnis ist nicht als "
+                            "'sauber' zu werten."
+                        ),
+                        severity=Severity.MEDIUM,
+                        category=CAT_STRUCTURE,
+                        weight=20,
+                    )
+                )
             if walk.incomplete:
                 out.append(
                     self._indicator(
@@ -836,8 +856,28 @@ class PdfPipeline(Pipeline):
                         weight=20,
                     )
                 )
+            if walk.read_errors > 0 and not walk.incomplete:
+                out.append(
+                    self._indicator(
+                        "PDF_PARSE_WARN",
+                        "PDF-Struktur-Scan fehlerhaft — Objekt-/Anhang-Scan unvollständig",
+                        detail=(
+                            f"Beim Dereferenzieren von {walk.read_errors} aktionskritischen "
+                            "PDF-Objekten trat ein Lesefehler auf; Aktionen/Links wurden "
+                            "NICHT vollständig geprüft. Das Ergebnis ist nicht als 'sauber' zu werten."
+                        ),
+                        severity=Severity.MEDIUM,
+                        category=CAT_STRUCTURE,
+                        weight=20,
+                    )
+                )
             if walk.uri_values:
                 out.extend(self._link_indicators(walk.uri_values))
+            fullpage_ind = detect_fullpage_phishing_link(
+                pdf, walk.page_link_annots, source=self.name
+            )
+            if fullpage_ind is not None:
+                out.append(fullpage_ind)
         except Exception as exc:
             out.append(
                 self._indicator(

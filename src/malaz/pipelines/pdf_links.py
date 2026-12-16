@@ -5,7 +5,7 @@ Extracted from :mod:`malaz.pipelines.pdf_pipeline` (Spec 012, Etappe 2).
 
 from __future__ import annotations
 
-from contextlib import suppress
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,16 +15,60 @@ from ..core.binary_iocs import (
     BLOCKLIST_UNAVAILABLE_TITLE,
     IOC_URL,
     host_of_url,
+    is_external_non_benign_http_url,
     is_namespace_host,
     split_blocked_iocs,
 )
+from ..core.eml_parser import classify_url
 from ..core.url_view import defang_url
 from ..models import CAT_IOC, CAT_STRUCTURE, Indicator, Severity
-from .pdf_streams import make_pdf_indicator
+from .pdf_streams import (
+    ACROFORM_MAX_DEPTH,
+    has_pdf_text_ops,
+    make_pdf_indicator,
+    read_stream_bounded,
+)
 
 # Graph walk bounds (preserve exact main values from Spec 012 Zero-Behavior-Change).
 GRAPH_MAX_DEPTH = 16
 GRAPH_MAX_NODES = 200_000
+ACROFORM_MAX_NODES = 4_096
+ACTION_NEXT_MAX_DEPTH = 4
+ACTION_NEXT_MAX_NODES = 32
+_MAX_PAGE_LINK_ANNOTS = 256
+_AA_TRIGGER_KEYS = ("/U", "/D", "/E", "/X", "/Fo", "/Bl", "/K", "/F", "/V", "/C")
+_CRITICAL_ACTION_KEYS = frozenset(
+    {
+        "/AcroForm",
+        "/Fields",
+        "/Kids",
+        "/Annots",
+        "/A",
+        "/AA",
+        "/Next",
+        "/OpenAction",
+        "/Names",
+    }
+)
+
+
+def _pdf_read_error_types() -> tuple[type[BaseException], ...]:
+    """Return import-safe tuple of genuine PDF/decryption read exception types."""
+    try:
+        import pikepdf
+
+        return (pikepdf.PdfError, RuntimeError, ValueError, OSError)
+    except Exception:
+        return (RuntimeError, ValueError, OSError)
+
+
+@dataclass
+class _PageLinkAnnot:
+    """Clickable page-1 link/widget annotation geometry + decoded URI (Spec 021a E.3)."""
+
+    page_index: int
+    rect: tuple[float, float, float, float]
+    uri: str
 
 
 @dataclass
@@ -42,6 +86,9 @@ class _GraphWalk:
     truncated: bool = False
     visited: set[tuple[int, int]] = field(default_factory=set)
     incomplete: bool = False
+    page_link_annots: list[_PageLinkAnnot] = field(default_factory=list)
+    read_errors: int = 0
+    acroform_cycle_or_limit: bool = False
 
 
 # C-speed translation table stripping C0 controls (0x00..0x1F) and DEL (0x7F).
@@ -110,6 +157,448 @@ def decode_pdf_uri(raw: Any) -> str | None:
     return cleaned
 
 
+def _obj_identity(obj: Any) -> tuple[int, int] | None:
+    """Return ``obj.objgen`` iff ``obj`` is a real indirect PDF object (never ``(0, 0)``)."""
+    try:
+        if getattr(obj, "is_indirect", False):
+            og = obj.objgen
+            if isinstance(og, tuple) and len(og) == 2 and og != (0, 0):
+                return (int(og[0]), int(og[1]))
+    except Exception:
+        pass
+    return None
+
+
+def _parse_pdf_box(raw_box: Any) -> tuple[float, float, float, float] | None:
+    """Normalize a 4-number PDF rectangle ``[x0, y0, x1, y1]`` (ISO 32000-1 §7.9.5)."""
+    if raw_box is None:
+        return None
+    try:
+        items = list(raw_box)
+    except Exception:
+        return None
+    if len(items) != 4:
+        return None
+    coords: list[float] = []
+    for item in items:
+        try:
+            val = float(item)
+        except Exception:
+            return None
+        if not math.isfinite(val):
+            return None
+        coords.append(val)
+    x0, y0, x1, y1 = coords
+    return (min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
+
+
+def _collect_annot_page_uris(
+    annot: Any,
+    pikepdf: Any,
+    *,
+    page_link_annots: list[_PageLinkAnnot],
+    read_error_types: tuple[type[BaseException], ...],
+    state: dict[str, Any],
+) -> None:
+    """Collect page-1 ``_PageLinkAnnot`` entries from ``/A``, ``/AA``, and ``/Next``.
+
+    Strictly independent of global ``visited`` and ``seen_uri_objgens`` so a
+    shared ``/A`` action dict on an earlier small annotation can never suppress
+    detection of a later full-page phishing overlay (Spec 021a E.1 / E.3).
+    """
+    if len(page_link_annots) >= _MAX_PAGE_LINK_ANNOTS:
+        return
+    if not isinstance(annot, pikepdf.Dictionary):
+        return
+    try:
+        raw_rect = annot.get("/Rect")
+    except read_error_types:
+        state["read_errors"] += 1
+        return
+    except Exception:
+        return
+    rect = _parse_pdf_box(raw_rect)
+    if rect is None:
+        return
+
+    per_annot_seen: set[str] = set()
+    active_action_objgens: set[tuple[int, int]] = set()
+    active_action_py_ids: set[int] = set()
+    action_nodes = [0]
+
+    def _extract_action_uris(action_obj: Any, depth: int) -> None:
+        if len(page_link_annots) >= _MAX_PAGE_LINK_ANNOTS:
+            return
+        if depth > ACTION_NEXT_MAX_DEPTH:
+            return
+        action_nodes[0] += 1
+        if action_nodes[0] > ACTION_NEXT_MAX_NODES:
+            return
+        if isinstance(action_obj, pikepdf.Array):
+            try:
+                arr_items = list(action_obj)
+            except read_error_types:
+                state["read_errors"] += 1
+                return
+            except Exception:
+                return
+            for sub in arr_items:
+                _extract_action_uris(sub, depth + 1)
+            return
+        if not isinstance(action_obj, pikepdf.Dictionary):
+            return
+        og = _obj_identity(action_obj)
+        py_id = id(action_obj)
+        if (og is not None and og in active_action_objgens) or py_id in active_action_py_ids:
+            return
+        if og is not None:
+            active_action_objgens.add(og)
+        active_action_py_ids.add(py_id)
+        try:
+            try:
+                uri_raw = action_obj.get("/URI")
+            except read_error_types:
+                state["read_errors"] += 1
+                uri_raw = None
+            except Exception:
+                uri_raw = None
+            if uri_raw is not None and not isinstance(uri_raw, pikepdf.Dictionary):
+                decoded = decode_pdf_uri(uri_raw)
+                if decoded and decoded not in per_annot_seen:
+                    per_annot_seen.add(decoded)
+                    if len(page_link_annots) < _MAX_PAGE_LINK_ANNOTS:
+                        page_link_annots.append(_PageLinkAnnot(0, rect, decoded))
+            try:
+                nxt = action_obj.get("/Next")
+            except read_error_types:
+                state["read_errors"] += 1
+                nxt = None
+            except Exception:
+                nxt = None
+            if nxt is not None:
+                _extract_action_uris(nxt, depth + 1)
+        finally:
+            if og is not None:
+                active_action_objgens.discard(og)
+            active_action_py_ids.discard(py_id)
+
+    try:
+        a_obj = annot.get("/A")
+    except read_error_types:
+        state["read_errors"] += 1
+        a_obj = None
+    except Exception:
+        a_obj = None
+    if a_obj is not None:
+        _extract_action_uris(a_obj, 0)
+
+    try:
+        aa_obj = annot.get("/AA")
+    except read_error_types:
+        state["read_errors"] += 1
+        aa_obj = None
+    except Exception:
+        aa_obj = None
+    if isinstance(aa_obj, pikepdf.Dictionary):
+        for trig in _AA_TRIGGER_KEYS:
+            try:
+                t_act = aa_obj.get(trig)
+            except read_error_types:
+                state["read_errors"] += 1
+                continue
+            except Exception:
+                continue
+            if t_act is not None:
+                _extract_action_uris(t_act, 0)
+
+
+def walk_acroform_fields(
+    pdf: Any,
+    *,
+    state: dict[str, Any],
+    visited: set[tuple[int, int]],
+    seen_uri_objgens: set[tuple[int, int]],
+    seen_js_objgens: set[tuple[int, int]],
+    uri_values: list[Any],
+    js_values: list[Any],
+    page_link_annots: list[_PageLinkAnnot],
+    collect_uris: bool,
+    collect_js: bool,
+    page0_objgen: tuple[int, int] | None,
+    is_single_page: bool,
+) -> None:
+    """Dedicated cycle-safe ``/AcroForm /Fields -> /Kids`` traversal (Spec 021a E.1).
+
+    Runs BEFORE the general page/Root walk so large page/outline trees can never
+    starve form actions. Never inserts ``/AcroForm`` itself into ``visited`` so
+    ``/XFA`` remains visible to the subsequent root walk.
+    """
+    import pikepdf
+
+    read_error_types = _pdf_read_error_types()
+    try:
+        root = pdf.Root
+    except Exception:
+        # Top-level pdf.Root failure belongs strictly to walk.incomplete (Mutation #30).
+        return
+    if not isinstance(root, pikepdf.Dictionary):
+        return
+
+    try:
+        acroform = root.get("/AcroForm")
+    except read_error_types:
+        state["read_errors"] += 1
+        return
+    except Exception:
+        return
+    if not isinstance(acroform, pikepdf.Dictionary):
+        return
+
+    try:
+        fields = acroform.get("/Fields")
+    except read_error_types:
+        state["read_errors"] += 1
+        return
+    except Exception:
+        return
+    if not isinstance(fields, pikepdf.Array):
+        return
+
+    active_objgens: set[tuple[int, int]] = set()
+    active_py_ids: set[int] = set()
+    done_objgens: set[tuple[int, int]] = set()
+    acro_nodes = [0]
+
+    def _record_uri(val: Any) -> None:
+        uid = _obj_identity(val)
+        if uid is not None:
+            if uid in seen_uri_objgens:
+                return
+            seen_uri_objgens.add(uid)
+        uri_values.append(val)
+
+    def _record_js(val: Any) -> None:
+        jid = _obj_identity(val)
+        if jid is not None:
+            if jid in seen_js_objgens:
+                return
+            seen_js_objgens.add(jid)
+        js_values.append(val)
+
+    def _walk_action(
+        action_obj: Any,
+        act_depth: int,
+        act_nodes: list[int],
+        active_act_og: set[tuple[int, int]],
+        active_act_py: set[int],
+    ) -> None:
+        if act_depth > ACTION_NEXT_MAX_DEPTH:
+            state["acroform_cycle_or_limit"] = True
+            return
+        acro_nodes[0] += 1
+        act_nodes[0] += 1
+        if acro_nodes[0] > ACROFORM_MAX_NODES or act_nodes[0] > ACTION_NEXT_MAX_NODES:
+            state["acroform_cycle_or_limit"] = True
+            return
+        if isinstance(action_obj, pikepdf.Array):
+            try:
+                items = list(action_obj)
+            except read_error_types:
+                state["read_errors"] += 1
+                return
+            except Exception:
+                return
+            for item in items:
+                _walk_action(item, act_depth + 1, act_nodes, active_act_og, active_act_py)
+            return
+        if not isinstance(action_obj, pikepdf.Dictionary):
+            return
+        og = _obj_identity(action_obj)
+        py_id = id(action_obj)
+        if (og is not None and og in active_act_og) or py_id in active_act_py:
+            state["acroform_cycle_or_limit"] = True
+            return
+        if og is not None and og in visited:
+            return
+        if og is not None:
+            active_act_og.add(og)
+        active_act_py.add(py_id)
+        try:
+            try:
+                keys = list(action_obj.keys())
+            except read_error_types:
+                state["read_errors"] += 1
+                return
+            except Exception:
+                return
+            key_names = {str(k) for k in keys}
+            try:
+                action_s = action_obj.get(pikepdf.Name("/S"))
+            except read_error_types:
+                state["read_errors"] += 1
+                action_s = None
+            except Exception:
+                action_s = None
+
+            if action_s == pikepdf.Name("/Launch") or "/Launch" in key_names:
+                state["launch"] += 1
+            if action_s == pikepdf.Name("/SubmitForm") or "/SubmitForm" in key_names:
+                state["submit_form"] += 1
+            if action_s in (pikepdf.Name("/GoToR"), pikepdf.Name("/GoToE")):
+                state["goto_external"] += 1
+            if "/RichMedia" in key_names:
+                state["richmedia"] += 1
+
+            if collect_js:
+                for js_key in (pikepdf.Name.JS, pikepdf.Name.JavaScript):
+                    if js_key in keys:
+                        try:
+                            _record_js(action_obj.get(js_key))
+                        except read_error_types:
+                            state["read_errors"] += 1
+                        except Exception:
+                            pass
+
+            if collect_uris and pikepdf.Name.URI in keys:
+                try:
+                    uri_obj = action_obj.get(pikepdf.Name.URI)
+                except read_error_types:
+                    state["read_errors"] += 1
+                    uri_values.append(None)
+                except Exception:
+                    uri_values.append(None)
+                else:
+                    if not isinstance(uri_obj, pikepdf.Dictionary):
+                        _record_uri(uri_obj)
+
+            if "/Next" in key_names:
+                try:
+                    nxt = action_obj.get("/Next")
+                except read_error_types:
+                    state["read_errors"] += 1
+                    nxt = None
+                except Exception:
+                    nxt = None
+                if nxt is not None:
+                    _walk_action(nxt, act_depth + 1, act_nodes, active_act_og, active_act_py)
+        finally:
+            if og is not None:
+                active_act_og.discard(og)
+            active_act_py.discard(py_id)
+        if og is not None:
+            visited.add(og)
+
+    def _walk_field(node: Any, depth: int) -> None:
+        if depth > ACROFORM_MAX_DEPTH:
+            state["acroform_cycle_or_limit"] = True
+            return
+        acro_nodes[0] += 1
+        if acro_nodes[0] > ACROFORM_MAX_NODES:
+            state["acroform_cycle_or_limit"] = True
+            return
+        if not isinstance(node, pikepdf.Dictionary):
+            return
+
+        og = _obj_identity(node)
+        py_id = id(node)
+        if (og is not None and og in active_objgens) or py_id in active_py_ids:
+            # True back-edge cycle (A -> /Kids -> [B] -> /Kids -> [A])
+            state["acroform_cycle_or_limit"] = True
+            return
+        if og is not None and og in done_objgens:
+            # Benign DAG sharing (not a cycle)
+            return
+
+        if og is not None:
+            active_objgens.add(og)
+        active_py_ids.add(py_id)
+        try:
+            # 1. Collect page-1 widget geometry/URI independently of visited & seen_uri_objgens
+            on_page0 = is_single_page
+            if not on_page0 and page0_objgen is not None:
+                try:
+                    p_ref = node.get("/P")
+                    if p_ref is not None and _obj_identity(p_ref) == page0_objgen:
+                        on_page0 = True
+                except Exception:
+                    pass
+            if on_page0:
+                _collect_annot_page_uris(
+                    node,
+                    pikepdf,
+                    page_link_annots=page_link_annots,
+                    read_error_types=read_error_types,
+                    state=state,
+                )
+
+            # 2. Extract /A and /AA actions (skip /Parent and /P upward pointers!)
+            try:
+                a_obj = node.get("/A")
+            except read_error_types:
+                state["read_errors"] += 1
+                a_obj = None
+            except Exception:
+                a_obj = None
+            if a_obj is not None:
+                _walk_action(a_obj, 0, [0], set(), set())
+
+            try:
+                aa_obj = node.get("/AA")
+            except read_error_types:
+                state["read_errors"] += 1
+                aa_obj = None
+            except Exception:
+                aa_obj = None
+            if isinstance(aa_obj, pikepdf.Dictionary):
+                for trig in _AA_TRIGGER_KEYS:
+                    try:
+                        t_act = aa_obj.get(trig)
+                    except read_error_types:
+                        state["read_errors"] += 1
+                        continue
+                    except Exception:
+                        continue
+                    if t_act is not None:
+                        _walk_action(t_act, 0, [0], set(), set())
+
+            # 3. Recurse into /Kids
+            try:
+                kids = node.get("/Kids")
+            except read_error_types:
+                state["read_errors"] += 1
+                kids = None
+            except Exception:
+                kids = None
+            if isinstance(kids, pikepdf.Array):
+                try:
+                    kid_items = list(kids)
+                except read_error_types:
+                    state["read_errors"] += 1
+                    kid_items = []
+                except Exception:
+                    kid_items = []
+                for kid in kid_items:
+                    _walk_field(kid, depth + 1)
+        finally:
+            if og is not None:
+                active_objgens.discard(og)
+            active_py_ids.discard(py_id)
+
+        if og is not None:
+            done_objgens.add(og)
+            visited.add(og)
+
+    try:
+        top_fields = list(fields)
+    except read_error_types:
+        state["read_errors"] += 1
+        return
+    except Exception:
+        return
+    for field_obj in top_fields:
+        _walk_field(field_obj, 0)
+
+
 def walk_action_graph(
     pdf,
     *,
@@ -118,34 +607,15 @@ def walk_action_graph(
     max_depth: int = GRAPH_MAX_DEPTH,
     max_nodes: int = GRAPH_MAX_NODES,
 ) -> _GraphWalk:
-    """Walk dictionaries/arrays reachable from the document action anchors.
-
-    Returns a :class:`_GraphWalk` dataclass:
-
-    * ``js_values``: value of every ``/JS``/``/JavaScript`` key found
-      (direct or indirect; stream-/string-/array-shaped);
-    * ``uri_values``: ``/URI`` targets (plus Catalog ``/URI << /Base ... >>``
-      base strings when present; ``None`` sentinel on read error);
-    * ``launch_hits``: number of Launch actions (``/S /Launch`` or a
-      ``/Launch`` key) in the graph;
-    * ``truncated``: the depth/node bound was hit, i.e. the graph was NOT
-      fully inspected;
-    * ``visited``: object ids already walked, so an indirect payload that
-      is reachable twice is only collected/analysed once;
-    * ``incomplete``: ``True`` when URIs were requested and neither the
-      page tree nor the document root could be walked.
-
-    Starting points are the page tree and the document root; the root
-    walk reaches /OpenAction, /AA, /Names (JavaScript name tree) and
-    /AcroForm, the page walk reaches /Annots. Streams are NOT traversed:
-    their bytes are payload, not an object graph (a ``/JS`` stream value
-    is still collected and read by :meth:`_js_value_text`).
-    """
+    """Walk dictionaries/arrays reachable from the document action anchors."""
     import pikepdf
 
+    read_error_types = _pdf_read_error_types()
     js_values: list = []
     uri_values: list = []
+    page_link_annots: list[_PageLinkAnnot] = []
     seen_uri_objgens: set[tuple[int, int]] = set()
+    seen_js_objgens: set[tuple[int, int]] = set()
     visited: set[tuple[int, int]] = set()
     state = {
         "nodes": 0,
@@ -156,23 +626,25 @@ def walk_action_graph(
         "xfa": 0,
         "open_action": 0,
         "truncated": False,
+        "read_errors": 0,
+        "acroform_cycle_or_limit": False,
     }
 
     def _record_uri(val: object) -> None:
-        uid = _identity(val)
+        uid = _obj_identity(val)
         if uid is not None:
             if uid in seen_uri_objgens:
                 return
             seen_uri_objgens.add(uid)
         uri_values.append(val)
 
-    def _identity(obj):
-        try:
-            if obj.is_indirect:
-                return obj.objgen
-        except Exception:
-            pass
-        return None
+    def _record_js(val: object) -> None:
+        jid = _obj_identity(val)
+        if jid is not None:
+            if jid in seen_js_objgens:
+                return
+            seen_js_objgens.add(jid)
+        js_values.append(val)
 
     def _walk(obj, depth: int) -> None:
         if state["truncated"]:
@@ -182,10 +654,8 @@ def walk_action_graph(
             state["truncated"] = True
             return
         if isinstance(obj, pikepdf.Stream):
-            # The stream CONTENT is payload, never an object graph; only
-            # the /JS value itself is decoded later.
             return
-        ident = _identity(obj)
+        ident = _obj_identity(obj)
         if ident is not None:
             if ident in visited:
                 return
@@ -193,32 +663,40 @@ def walk_action_graph(
         if isinstance(obj, pikepdf.Array):
             try:
                 items = list(obj)
+            except read_error_types:
+                state["read_errors"] += 1
+                return
             except Exception:
                 return
             for item in items:
                 _walk(item, depth + 1)
             return
-        # pikepdf.Page is an ObjectHelper, NOT a Dictionary subclass; its
-        # underlying page dictionary is ``page.obj``.
         if not isinstance(obj, pikepdf.Dictionary):
             return
         try:
             keys = list(obj.keys())
+        except read_error_types:
+            state["read_errors"] += 1
+            return
         except Exception:
             return
         key_names = {str(key) for key in keys}
         is_launch = "/Launch" in key_names
         if not is_launch:
             try:
-                is_launch = (
-                    obj.get(pikepdf.Name("/S")) == pikepdf.Name("/Launch")
-                )
+                is_launch = obj.get(pikepdf.Name("/S")) == pikepdf.Name("/Launch")
+            except read_error_types:
+                state["read_errors"] += 1
+                is_launch = False
             except Exception:
                 is_launch = False
         if is_launch:
             state["launch"] += 1
         try:
             action_s = obj.get(pikepdf.Name("/S"))
+        except read_error_types:
+            state["read_errors"] += 1
+            action_s = None
         except Exception:
             action_s = None
         if action_s == pikepdf.Name("/SubmitForm") or "/SubmitForm" in key_names:
@@ -234,28 +712,26 @@ def walk_action_graph(
                 oa_val = obj.get(pikepdf.Name("/OpenAction"))
                 if isinstance(oa_val, pikepdf.Dictionary):
                     state["open_action"] += 1
+            except read_error_types:
+                state["read_errors"] += 1
             except Exception:
                 pass
-        # Collect THIS dictionary's JS carriers before descending into
-        # its other values: the old whole-object pass checked /JS and
-        # /JavaScript first, so a shallow payload keeps being analysed
-        # before a deeply nested one (budget order stays predictable).
         if collect_js:
             for js_key in (pikepdf.Name.JS, pikepdf.Name.JavaScript):
                 if js_key in keys:
-                    with suppress(Exception):
-                        js_values.append(obj.get(js_key))
+                    try:
+                        _record_js(obj.get(js_key))
+                    except read_error_types:
+                        state["read_errors"] += 1
+                    except Exception:
+                        pass
         if collect_uris and pikepdf.Name.URI in keys:
             try:
                 uri_obj = obj.get(pikepdf.Name.URI)
             except Exception:
-                # Broken indirect /URI reference must never vanish silently:
-                # append None sentinel so _link_indicators emits PDF_PARSE_WARN.
                 uri_values.append(None)
             else:
                 if isinstance(uri_obj, pikepdf.Dictionary):
-                    # ISO 32000-1 §12.6.4.7: Document Catalog /URI << /Base (...) >>
-                    # is a standard dictionary, not a malformed URI string.
                     if pikepdf.Name.Base in uri_obj:
                         try:
                             base_val = uri_obj.get(pikepdf.Name.Base)
@@ -266,29 +742,92 @@ def walk_action_graph(
                 else:
                     _record_uri(uri_obj)
         for key in keys:
+            k_str = str(key)
+            if k_str in ("/Parent", "/P"):
+                continue
             try:
                 value = obj.get(key)
+            except read_error_types:
+                if k_str in _CRITICAL_ACTION_KEYS:
+                    state["read_errors"] += 1
+                continue
             except Exception:
                 continue
-            # The /JS value was collected above; walking it still reaches
-            # actions below a /JavaScript NAME TREE (the key also names a
-            # container). _js_value_text ignores container shapes.
             _walk(value, depth + 1)
 
-    # Page tree first: a page dict also carries /Annots (and its /A
-    # actions). The root walk then reaches the rest and skips every
-    # indirect page it already saw.
+    # Top-level pages inspection (failure belongs strictly to walk.incomplete!)
+    pages_list: list[Any] = []
     try:
-        for page in pdf.pages:
-            try:
-                page_dict = page.obj
-            except Exception:
-                page_dict = page
-            _walk(page_dict, 0)
-            if state["truncated"]:
-                break
+        pages_list = list(pdf.pages)
     except Exception:
-        pass
+        pages_list = []
+
+    is_single_page = len(pages_list) == 1
+    page0_objgen: tuple[int, int] | None = None
+    if pages_list:
+        try:
+            page0_objgen = _obj_identity(pages_list[0].obj)
+        except Exception:
+            page0_objgen = _obj_identity(pages_list[0])
+
+    # 1. Dedicated /AcroForm /Fields -> /Kids traversal BEFORE pages/Root
+    walk_acroform_fields(
+        pdf,
+        state=state,
+        visited=visited,
+        seen_uri_objgens=seen_uri_objgens,
+        seen_js_objgens=seen_js_objgens,
+        uri_values=uri_values,
+        js_values=js_values,
+        page_link_annots=page_link_annots,
+        collect_uris=collect_uris,
+        collect_js=collect_js,
+        page0_objgen=page0_objgen,
+        is_single_page=is_single_page,
+    )
+
+    # 2. Page tree (collect page-1 /Annots geometry/URI independently of visited)
+    for page_idx, page in enumerate(pages_list):
+        try:
+            page_dict = page.obj
+        except Exception:
+            page_dict = page
+        if page_idx == 0 and isinstance(page_dict, pikepdf.Dictionary):
+            try:
+                annots = page_dict.get("/Annots")
+            except read_error_types:
+                state["read_errors"] += 1
+                annots = None
+            except Exception:
+                annots = None
+            if isinstance(annots, pikepdf.Array):
+                try:
+                    annot_items = list(annots)
+                except read_error_types:
+                    state["read_errors"] += 1
+                    annot_items = []
+                except Exception:
+                    annot_items = []
+                for annot in annot_items[:_MAX_PAGE_LINK_ANNOTS]:
+                    if not isinstance(annot, pikepdf.Dictionary):
+                        continue
+                    try:
+                        subtype = str(annot.get("/Subtype") or "")
+                    except Exception:
+                        subtype = ""
+                    if subtype in ("/Link", "/Widget"):
+                        _collect_annot_page_uris(
+                            annot,
+                            pikepdf,
+                            page_link_annots=page_link_annots,
+                            read_error_types=read_error_types,
+                            state=state,
+                        )
+        _walk(page_dict, 0)
+        if state["truncated"]:
+            break
+
+    # 3. Document catalog /Root
     if not state["truncated"]:
         try:
             root = pdf.Root
@@ -296,6 +835,7 @@ def walk_action_graph(
             root = None
         if root is not None:
             _walk(root, 0)
+
     graph_incomplete = bool(collect_uris and not visited and not state["truncated"])
     return _GraphWalk(
         js_values=js_values,
@@ -309,6 +849,9 @@ def walk_action_graph(
         truncated=bool(state["truncated"]),
         visited=visited,
         incomplete=graph_incomplete,
+        page_link_annots=page_link_annots,
+        read_errors=int(state["read_errors"]),
+        acroform_cycle_or_limit=bool(state["acroform_cycle_or_limit"]),
     )
 
 
@@ -439,3 +982,279 @@ def build_link_indicators(uri_values: list, *, source: str = "pdf") -> list[Indi
         )
     return out
 
+
+
+# --------------------------------------------------------------------------- #
+# Paket E.3: Single-page full-page phishing link heuristic (Spec 021a)
+# --------------------------------------------------------------------------- #
+
+_G2_MAX_CONTENT_STREAMS = 32
+_G2_MAX_CONTENT_BYTES = 256 * 1024
+_G2_MAX_FORM_DEPTH = 4
+_G2_MAX_FORMS = 8
+_G2_MAX_FORM_BYTES = 64 * 1024
+
+
+def _collect_page_resources_inherited(page_obj: Any, pikepdf: Any) -> list[Any]:
+    """Collect page ``/Resources`` plus inherited ``/Parent /Resources`` (max depth 16)."""
+    found: list[Any] = []
+    seen_og: set[tuple[int, int]] = set()
+    cur = page_obj
+    for _ in range(ACROFORM_MAX_DEPTH):
+        if not isinstance(cur, pikepdf.Dictionary):
+            break
+        og = _obj_identity(cur)
+        if og is not None:
+            if og in seen_og:
+                break
+            seen_og.add(og)
+        try:
+            res = cur.get(pikepdf.Name.Resources)
+        except Exception:
+            res = None
+        if isinstance(res, pikepdf.Dictionary):
+            found.append(res)
+        try:
+            cur = cur.get(pikepdf.Name.Parent)
+        except Exception:
+            break
+    return found
+
+
+def _page_is_pure_image_lure_no_text(page_obj: Any, pikepdf: Any) -> bool:
+    """Verify strict G2 preconditions: >=1 Image XObject, readable text-free Contents & Forms."""
+    resources_list = _collect_page_resources_inherited(page_obj, pikepdf)
+    if not resources_list:
+        return False
+
+    has_image_xobj = False
+    form_queue: list[tuple[Any, int]] = []
+    for res in resources_list:
+        try:
+            xobjs = res.get(pikepdf.Name.XObject)
+        except Exception:
+            continue
+        if not isinstance(xobjs, pikepdf.Dictionary):
+            continue
+        for k in list(xobjs.keys()):
+            try:
+                xo = xobjs[k]
+            except Exception:
+                return False
+            if not isinstance(xo, pikepdf.Stream):
+                continue
+            try:
+                subtype = str(xo.get(pikepdf.Name.Subtype) or "")
+            except Exception:
+                continue
+            if subtype == "/Image":
+                has_image_xobj = True
+            elif subtype == "/Form":
+                form_queue.append((xo, 0))
+
+    if not has_image_xobj:
+        return False
+
+    # Check page /Contents: 1..32 streams, all readable, cumulative <= 256 KiB, 0 text ops
+    try:
+        contents = page_obj.get(pikepdf.Name.Contents)
+    except Exception:
+        return False
+    if isinstance(contents, pikepdf.Stream):
+        streams = [contents]
+    elif isinstance(contents, pikepdf.Array):
+        try:
+            streams = list(contents)
+        except Exception:
+            return False
+    else:
+        return False
+
+    if not (1 <= len(streams) <= _G2_MAX_CONTENT_STREAMS):
+        return False
+
+    total_content_bytes = 0
+    for st in streams:
+        if not isinstance(st, pikepdf.Stream):
+            return False
+        rem = _G2_MAX_CONTENT_BYTES - total_content_bytes
+        if rem <= 0:
+            return False
+        raw, err = read_stream_bounded(st, pikepdf, max_stream_bytes=rem)
+        if err is not None or raw is None:
+            return False
+        total_content_bytes += len(raw)
+        if total_content_bytes > _G2_MAX_CONTENT_BYTES:
+            return False
+        if has_pdf_text_ops(raw):
+            return False
+
+    # Form-XObject Anti-FP-Guard (nested up to depth 4, global max 8 forms, <= 64 KiB each)
+    forms_checked = [0]
+    active_form_og: set[tuple[int, int]] = set()
+    active_form_py: set[int] = set()
+
+    def _check_form(form_stream: Any, depth: int) -> bool:
+        if depth > _G2_MAX_FORM_DEPTH:
+            return False
+        forms_checked[0] += 1
+        if forms_checked[0] > _G2_MAX_FORMS:
+            return False
+        og = _obj_identity(form_stream)
+        py_id = id(form_stream)
+        if (og is not None and og in active_form_og) or py_id in active_form_py:
+            return False
+        if og is not None:
+            active_form_og.add(og)
+        active_form_py.add(py_id)
+        try:
+            raw, err = read_stream_bounded(
+                form_stream, pikepdf, max_stream_bytes=_G2_MAX_FORM_BYTES
+            )
+            if err is not None or raw is None:
+                return False
+            if has_pdf_text_ops(raw):
+                return False
+            try:
+                f_res = form_stream.get(pikepdf.Name.Resources)
+            except Exception:
+                f_res = None
+            if isinstance(f_res, pikepdf.Dictionary):
+                try:
+                    sub_xobjs = f_res.get(pikepdf.Name.XObject)
+                except Exception:
+                    return False
+                if isinstance(sub_xobjs, pikepdf.Dictionary):
+                    for sk in list(sub_xobjs.keys()):
+                        try:
+                            sxo = sub_xobjs[sk]
+                        except Exception:
+                            return False
+                        if not isinstance(sxo, pikepdf.Stream):
+                            continue
+                        try:
+                            st_name = str(sxo.get(pikepdf.Name.Subtype) or "")
+                        except Exception:
+                            continue
+                        if st_name == "/Form" and not _check_form(sxo, depth + 1):
+                            return False
+            return True
+        finally:
+            if og is not None:
+                active_form_og.discard(og)
+            active_form_py.discard(py_id)
+
+    return all(_check_form(form_stream, depth) for form_stream, depth in form_queue)
+
+
+def detect_fullpage_phishing_link(
+    pdf: Any,
+    page_link_annots: list[_PageLinkAnnot],
+    *,
+    source: str = "pdf",
+) -> Indicator | None:
+    """Detect single-page full-page/image-lure phishing links (Spec 021a E.3)."""
+    if not page_link_annots:
+        return None
+    import pikepdf
+
+    try:
+        pages = list(pdf.pages)
+    except Exception:
+        return None
+    if len(pages) != 1:
+        return None
+
+    page = pages[0]
+    try:
+        page_obj = page.obj
+    except Exception:
+        page_obj = page
+
+    # Visible page area = intersection(MediaBox, CropBox) with fallback to MediaBox
+    try:
+        mbox = _parse_pdf_box(page.mediabox)
+    except Exception:
+        mbox = None
+    if mbox is None:
+        return None
+    try:
+        cbox = _parse_pdf_box(page.cropbox)
+    except Exception:
+        cbox = None
+    if cbox is not None:
+        px0 = max(mbox[0], cbox[0])
+        py0 = max(mbox[1], cbox[1])
+        px1 = min(mbox[2], cbox[2])
+        py1 = min(mbox[3], cbox[3])
+        if px1 <= px0 or py1 <= py0:
+            px0, py0, px1, py1 = mbox
+    else:
+        px0, py0, px1, py1 = mbox
+
+    page_area = (px1 - px0) * (py1 - py0)
+    if page_area <= 0.0:
+        return None
+
+    best_hit: tuple[float, str, list[str]] | None = None
+    for annot in page_link_annots:
+        if annot.page_index != 0:
+            continue
+        url = annot.uri
+        if not is_external_non_benign_http_url(url):
+            continue
+        lf = classify_url(url, canonicalize=True)
+        if lf is None or not lf.host:
+            continue
+        norm_host_url = f"https://[{lf.host}]" if ":" in lf.host else f"https://{lf.host}"
+        if not is_external_non_benign_http_url(norm_host_url):
+            continue
+        reasons: list[str] = []
+        if lf.is_ip_literal:
+            reasons.append("IP-Literal")
+        if lf.is_shortener:
+            reasons.append("URL-Shortener")
+        if lf.is_punycode:
+            reasons.append("Punycode/IDN")
+        if lf.risky_tld:
+            reasons.append("Risiko-TLD")
+        if lf.has_credentials:
+            reasons.append("Userinfo/@")
+        if not reasons:
+            continue
+
+        rx0, ry0, rx1, ry1 = annot.rect
+        ix0 = max(px0, rx0)
+        iy0 = max(py0, ry0)
+        ix1 = min(px1, rx1)
+        iy1 = min(py1, ry1)
+        cov = (max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)) / page_area
+        if best_hit is None or cov > best_hit[0]:
+            best_hit = (cov, url, reasons)
+
+    if best_hit is None:
+        return None
+
+    coverage, best_url, reasons = best_hit
+    mode = ""
+    if coverage >= 0.45:
+        mode = "Vollbild-Overlay"
+    elif coverage >= 0.10 and _page_is_pure_image_lure_no_text(page_obj, pikepdf):
+        mode = "Bild-Köderseite ohne Text"
+    else:
+        return None
+
+    coverage_pct = coverage * 100.0
+    return make_pdf_indicator(
+        source,
+        "PDF_FULLPAGE_PHISHING_LINK",
+        "Vollbild-Phishing-Link in einseitigem PDF",
+        detail=(
+            "Einseitiges PDF enthält eine großflächige klickbare "
+            f"Verknüpfung/Widget-Fläche ({coverage_pct:.0f} % der Seite, {mode}) "
+            f"auf verdächtiges Ziel ({defang_url(best_url)}; Merkmale: {', '.join(reasons)})."
+        ),
+        severity=Severity.MEDIUM,
+        category=CAT_IOC,
+        weight=25,
+    )

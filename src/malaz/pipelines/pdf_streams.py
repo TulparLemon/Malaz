@@ -13,6 +13,19 @@ from ..models import Indicator
 # Exact /AA key token (avoids matching e.g. /AApple). Shared by pdf_pipeline & pdf_javascript.
 _AA_KEY_RE = re.compile(rb"/AA(?![A-Za-z])")
 
+# Shared /AcroForm traversal depth limit for pdf_links and pdf_qr (Spec 021a).
+ACROFORM_MAX_DEPTH = 16
+
+# Linear O(N) PDF text-showing operator detector (excludes /Tj or /TJ XObject names).
+PDF_TEXT_OP_RE = re.compile(
+    rb"(?:(?<![/A-Za-z0-9_])(?:Tj|TJ)(?![A-Za-z0-9_])|(?:\)|>)[ \t\r\n]{0,8}['\"])"
+)
+
+
+def has_pdf_text_ops(data: bytes) -> bool:
+    """Return True if a PDF content/form stream contains text-showing operators."""
+    return bool(data and PDF_TEXT_OP_RE.search(data))
+
 # Upper bound for ONE decompressed stream (JS payload / content stream).
 # pikepdf's read_bytes() materialises the FULL decompressed stream — a
 # FlateDecode bomb (tiny file, gigabytes expanded) would otherwise OOM or
