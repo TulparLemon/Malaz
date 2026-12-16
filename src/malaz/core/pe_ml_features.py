@@ -30,7 +30,7 @@ from __future__ import annotations
 import re
 import struct
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
@@ -43,6 +43,7 @@ PE_ML_EMBER_UPSTREAM_COMMIT: str = "0ef753e81d98bf209f71b03cd331dfc190b5b54d"
 
 _EMBER_MAX_SECTIONS: int = 256
 _EMBER_MAX_DIR_BYTES: int = 16 * 1024 * 1024
+_EMBER_MAX_SECTION_SCAN_BYTES: int = 64 * 1024 * 1024
 _EMBER_STRING_CLIP: int = 10_000
 _EMBER_ENTROPY_STEP: int = 1024
 _EMBER_ENTROPY_WINDOW: int = 2048
@@ -948,12 +949,16 @@ def vectorize_ember_jsonl_record(raw_obj: dict[str, Any]) -> np.ndarray:
 # --------------------------------------------------------------------------- #
 
 
-def _raw_byte_entropy(data: bytes) -> np.ndarray:
+def _raw_byte_entropy(
+    data: bytes,
+    *,
+    deadline: float | None = None,
+) -> tuple[np.ndarray | None, SkipReason | None]:
     output = np.zeros((16, 16), dtype=np.int32)
     a = np.frombuffer(data, dtype=np.uint8)
     n = a.shape[0]
     if n == 0:
-        return output.flatten()
+        return output.flatten(), None
 
     window = _EMBER_ENTROPY_WINDOW
     step = _EMBER_ENTROPY_STEP
@@ -966,15 +971,19 @@ def _raw_byte_entropy(data: bytes) -> np.ndarray:
         h_val = float(np.sum(-nz * np.log2(nz)) * 2.0)
         h_bin = min(int(h_val * 2.0), 15)
         output[h_bin, :] += c
-        return output.flatten()
+        return output.flatten(), None
 
     shape = (n - window + 1, window)
     strides = (a.strides[0], a.strides[0])
     blocks = np.lib.stride_tricks.as_strided(a, shape=shape, strides=strides)[::step, :]
     shifted = blocks >> 4
-    # Process blocks in chunks to keep RAM bounded and speed up large PEs (10-64 MiB).
+    # Process blocks in chunks to keep RAM bounded and honor deadline on large PEs.
     chunk_size = 512
-    for start in range(0, shifted.shape[0], chunk_size):
+    for chunk_idx, start in enumerate(range(0, shifted.shape[0], chunk_size)):
+        if deadline is not None and (chunk_idx & 3) == 0:
+            skip = _check_deadline(deadline)
+            if skip is not None:
+                return None, skip
         chunk = shifted[start : start + chunk_size]
         # Compute 16-bin histogram per block in vectorized C loops.
         counts = np.zeros((chunk.shape[0], 16), dtype=np.int32)
@@ -987,11 +996,19 @@ def _raw_byte_entropy(data: bytes) -> np.ndarray:
         h_bins = np.minimum((h_vals * np.float32(2.0)).astype(np.int32), 15)
         np.add.at(output, h_bins, counts)
 
-    return output.flatten()
+    return output.flatten(), None
 
 
-def _raw_strings(data: bytes) -> dict[str, Any]:
+def _raw_strings(
+    data: bytes,
+    *,
+    deadline: float | None = None,
+) -> tuple[dict[str, Any] | None, SkipReason | None]:
     allstrings = _EMBER_ALLSTRINGS_RE.findall(data)
+    skip = _check_deadline(deadline)
+    if skip is not None:
+        return None, skip
+
     if allstrings:
         total_len = sum(len(s) for s in allstrings)
         avlength = total_len / len(allstrings)
@@ -1009,40 +1026,50 @@ def _raw_strings(data: bytes) -> dict[str, Any]:
         h_val = 0.0
         csum = 0
 
+    skip = _check_deadline(deadline)
+    if skip is not None:
+        return None, skip
+
+    # Deduplicate identical strings (bit-exact count scaling, defeats repeated-string DoS).
+    unique_counts = Counter(allstrings)
     counts: dict[str, int] = {}
-    for raw_s in allstrings:
+    for idx_s, (raw_s, freq) in enumerate(unique_counts.items()):
+        if deadline is not None and (idx_s & 4095) == 0:
+            skip = _check_deadline(deadline)
+            if skip is not None:
+                return None, skip
         s = raw_s.decode("ascii")
         s_low = s.lower()
 
         if "://" in s and _EMBER_URL_RE.search(s):
-            counts["url"] = counts.get("url", 0) + 1
+            counts["url"] = counts.get("url", 0) + freq
         if "." in s and _EMBER_IPV4_RE.search(s):
-            counts["ipv4_addr"] = counts.get("ipv4_addr", 0) + 1
+            counts["ipv4_addr"] = counts.get("ipv4_addr", 0) + freq
         if ":" in s and _EMBER_IPV6_RE.search(s):
-            counts["ipv6_addr"] = counts.get("ipv6_addr", 0) + 1
+            counts["ipv6_addr"] = counts.get("ipv6_addr", 0) + freq
         if (":" in s or "-" in s) and _EMBER_MAC_RE.search(s):
-            counts["mac_addr"] = counts.get("mac_addr", 0) + 1
-            counts["email_addr"] = counts.get("email_addr", 0) + 1
+            counts["mac_addr"] = counts.get("mac_addr", 0) + freq
+            counts["email_addr"] = counts.get("email_addr", 0) + freq
         if ("1" in s or "3" in s) and _EMBER_BTC_RE.search(s):
-            counts["btc_wallet"] = counts.get("btc_wallet", 0) + 1
+            counts["btc_wallet"] = counts.get("btc_wallet", 0) + freq
         if "C:/" in s and _EMBER_FILEPATH_RE.search(s):
-            counts["file_path"] = counts.get("file_path", 0) + 1
+            counts["file_path"] = counts.get("file_path", 0) + freq
         if ("KHEY_" in s or "KHLM" in s or "HKCU" in s) and _EMBER_REGKEY_RE.search(s):
-            counts["registry_key"] = counts.get("registry_key", 0) + 1
+            counts["registry_key"] = counts.get("registry_key", 0) + freq
         if (
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" in s
             and _EMBER_BASE64STR_RE.search(s)
         ):
-            counts["base64string"] = counts.get("base64string", 0) + 1
+            counts["base64string"] = counts.get("base64string", 0) + freq
         if "click" in s_low[1:]:
-            counts[".click("] = counts.get(".click(", 0) + 1
+            counts[".click("] = counts.get(".click(", 0) + freq
 
         for key, needle in _EMBER_STR_EXACT_CS:
             if needle in s:
-                counts[key] = counts.get(key, 0) + 1
+                counts[key] = counts.get(key, 0) + freq
         for key, needle in _EMBER_STR_EXACT_CI:
             if needle in s_low:
-                counts[key] = counts.get(key, 0) + 1
+                counts[key] = counts.get(key, 0) + freq
 
     return {
         "numstrings": len(allstrings),
@@ -1051,7 +1078,7 @@ def _raw_strings(data: bytes) -> dict[str, Any]:
         "printables": csum,
         "entropy": h_val,
         "string_counts": OrderedDict(sorted(counts.items())),
-    }
+    }, None
 
 
 def _raw_header(pe: pefile.PE | None) -> dict[str, Any]:
@@ -1117,10 +1144,36 @@ def _raw_header(pe: pefile.PE | None) -> dict[str, Any]:
     }
 
 
-def _raw_section(data: bytes, pe: pefile.PE | None) -> dict[str, Any]:
+def _section_raw_span(section: pefile.SectionStructure, buf_len: int) -> tuple[int, int]:
+    """Return clamped ``(start, end)`` matching ``pefile.SectionStructure.get_data()``."""
+    offset = section.get_PointerToRawData_adj()
+    if offset is None:
+        return 0, 0
+    raw_size = section.SizeOfRawData
+    end = offset + raw_size if raw_size is not None else offset
+    if section.PointerToRawData is not None and raw_size is not None:
+        raw_limit = section.PointerToRawData + raw_size
+        if end > raw_limit:
+            end = raw_limit
+    if offset < 0 or end <= offset:
+        return 0, 0
+    start_c = min(offset, buf_len)
+    end_c = min(end, buf_len)
+    if end_c <= start_c:
+        return 0, 0
+    return start_c, end_c
+
+
+def _raw_section(
+    data: bytes,
+    pe: pefile.PE | None,
+    *,
+    deadline: float | None = None,
+) -> tuple[dict[str, Any] | None, SkipReason | None]:
     if pe is None:
-        return {}
-    data_len = max(len(data), 1)
+        return {}, None
+    buf_len = len(data)
+    data_len = max(buf_len, 1)
     entry_section = ""
     aoep = pe.OPTIONAL_HEADER.AddressOfEntryPoint
     for section in pe.sections:
@@ -1134,22 +1187,53 @@ def _raw_section(data: bytes, pe: pefile.PE | None) -> dict[str, Any]:
             )
         isection += 1
 
-    sections = [
-        {
-            "name": section.Name.strip(b"\x00").decode(errors="ignore").lower(),
-            "size": section.SizeOfRawData,
-            "entropy": section.get_entropy(),
-            "vsize": section.Misc_VirtualSize,
-            "size_ratio": section.SizeOfRawData / data_len,
-            "vsize_ratio": section.SizeOfRawData / max(section.Misc_VirtualSize, 1),
-            "props": [
-                sc[10:]
-                for sc, _ in pefile.section_characteristics
-                if section.__dict__.get(sc)
-            ],
-        }
-        for section in pe.sections
-    ]
+    # Guard against overlapping-section entropy amplification bombs (e.g. 256 x 64 MiB).
+    # Legitimate non-overlapping PEs have sum(section_bytes) <= buf_len.
+    max_scan_bytes = min(max(4 * buf_len, 4 * 1024 * 1024), _EMBER_MAX_SECTION_SCAN_BYTES)
+    scanned_bytes = 0
+    entropy_cache: dict[tuple[int, int], float] = {}
+    data_mv = memoryview(data)
+
+    sections: list[dict[str, Any]] = []
+    for section in pe.sections:
+        skip = _check_deadline(deadline)
+        if skip is not None:
+            return None, skip
+        span = _section_raw_span(section, buf_len)
+        ent = entropy_cache.get(span)
+        if ent is None:
+            span_len = span[1] - span[0]
+            if scanned_bytes + span_len > max_scan_bytes:
+                return None, SkipReason(
+                    "complex_pe",
+                    f"Ueberlappende PE-Sektionen ueberschreiten Scan-Limit ({max_scan_bytes} Bytes)",
+                )
+            if span_len > 0:
+                sec_counts = np.bincount(
+                    np.frombuffer(data_mv[span[0] : span[1]], dtype=np.uint8),
+                    minlength=256,
+                )
+                ent = _shannon_entropy_from_counts(sec_counts, span_len)
+                scanned_bytes += span_len
+            else:
+                ent = 0.0
+            entropy_cache[span] = ent
+
+        sections.append(
+            {
+                "name": section.Name.strip(b"\x00").decode(errors="ignore").lower(),
+                "size": section.SizeOfRawData,
+                "entropy": ent,
+                "vsize": section.Misc_VirtualSize,
+                "size_ratio": section.SizeOfRawData / data_len,
+                "vsize_ratio": section.SizeOfRawData / max(section.Misc_VirtualSize, 1),
+                "props": [
+                    sc[10:]
+                    for sc, _ in pefile.section_characteristics
+                    if section.__dict__.get(sc)
+                ],
+            }
+        )
 
     overlay_info: dict[str, Any] = {"size": 0, "size_ratio": 0, "entropy": 0}
     overlay = pe.get_overlay()
@@ -1162,7 +1246,7 @@ def _raw_section(data: bytes, pe: pefile.PE | None) -> dict[str, Any]:
             "entropy": _shannon_entropy_from_counts(ov_counts, ov_size),
         }
 
-    return {"entry": entry_section, "sections": sections, "overlay": overlay_info}
+    return {"entry": entry_section, "sections": sections, "overlay": overlay_info}, None
 
 
 def _raw_imports(pe: pefile.PE | None) -> dict[str, list[str]]:
@@ -1288,16 +1372,16 @@ def extract_pe_ml_features(
         if skip is not None:
             return None, skip
 
-        raw_byte_ent = _raw_byte_entropy(data)
-
-        skip = _check_deadline(deadline)
-        if skip is not None:
+        raw_byte_ent, skip = _raw_byte_entropy(data, deadline=deadline)
+        if skip is not None or raw_byte_ent is None:
             return None, skip
 
-        raw_str = _raw_strings(data)
+        raw_str, skip = _raw_strings(data, deadline=deadline)
+        if skip is not None or raw_str is None:
+            return None, skip
 
-        skip = _check_deadline(deadline)
-        if skip is not None:
+        raw_sec, skip = _raw_section(data, pe, deadline=deadline)
+        if skip is not None or raw_sec is None:
             return None, skip
 
         raw_obj: dict[str, Any] = {
@@ -1306,7 +1390,7 @@ def extract_pe_ml_features(
             "byteentropy": raw_byte_ent,
             "strings": raw_str,
             "header": _raw_header(pe),
-            "section": _raw_section(data, pe),
+            "section": raw_sec,
             "imports": _raw_imports(pe),
             "exports": _raw_exports(pe),
             "datadirectories": _raw_datadirectories(pe),

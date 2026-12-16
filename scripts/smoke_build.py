@@ -180,9 +180,11 @@ def main(argv: list[str] | None = None) -> int:
             pe_out = (pe_run.stdout or "") + (pe_run.stderr or "")
             print(pe_out.strip())
             if (
-                "[FEHLER]" in pe_out
+                pe_run.returncode not in (0, 3)
+                or "[FEHLER]" in pe_out
                 or "[GRÜN]" not in pe_out
                 or "PE_ML_UNAVAILABLE" in pe_out
+                or "PE_ML_SKIPPED" in pe_out
                 or "PE_ML_HIGH" in pe_out
                 or "PE_ML_SUSPICIOUS" in pe_out
                 or "PE_LIB_MISSING" in pe_out
@@ -207,7 +209,9 @@ def main(argv: list[str] | None = None) -> int:
             self_out = (self_run.stdout or "") + (self_run.stderr or "")
             print(self_out.strip())
             if (
-                "[FEHLER]" in self_out
+                self_run.returncode not in (0, 1, 2, 3)
+                or not any(tag in self_out for tag in ("[GRÜN]", "[GELB]", "[ROT]"))
+                or "[FEHLER]" in self_out
                 or "PE_ML_UNAVAILABLE" in self_out
                 or "PE_ML_HIGH" in self_out
                 or "PE_ML_SUSPICIOUS" in self_out

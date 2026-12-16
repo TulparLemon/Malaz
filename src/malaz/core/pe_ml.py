@@ -98,9 +98,16 @@ def _check_path_safety(rules_root: Path, model_path: Path) -> Path:
     root_resolved = rules_root.resolve()
     if _is_path_reparse_or_symlink(model_path):
         raise PeMlModelError("PE-ML model path is a symlink or Windows reparse point")
+    try:
+        model_st = os.lstat(model_path)
+    except OSError as exc:
+        raise PeMlModelError("Failed to stat PE-ML model file") from exc
+    if not stat.S_ISREG(model_st.st_mode):
+        raise PeMlModelError("PE-ML model path is not a regular file")
 
-    # Also check intermediate directories between rules_root and model_path.
+    # Also check every intermediate directory between rules_root and model_path (fail-closed).
     cur = model_path.parent
+    reached_root = False
     for _ in range(16):
         if not os.path.lexists(str(cur)):
             raise PeMlModelError("PE-ML model parent directory does not exist")
@@ -108,12 +115,18 @@ def _check_path_safety(rules_root: Path, model_path: Path) -> Path:
             raise PeMlModelError("PE-ML model parent directory is a symlink or reparse point")
         try:
             if cur.resolve() == root_resolved:
+                reached_root = True
                 break
         except OSError as exc:
             raise PeMlModelError("Failed to resolve PE-ML model parent directory") from exc
         if cur.parent == cur:
             break
         cur = cur.parent
+
+    if not reached_root:
+        raise PeMlModelError(
+            "PE-ML model path exceeds parent verification depth or does not reach RULES_DIR"
+        )
 
     return model_path.resolve()
 
@@ -290,49 +303,75 @@ def load_pe_ml_model(
     if not hmac.compare_digest(actual_sha, pin):
         raise PeMlModelError("PE-ML model SHA-256 verification failed")
 
-    # ZIP bomb & archive structure guard before np.load().
+    # ZIP bomb & archive structure guard with bounded actual-decompression reads
+    # (defeats spoofed ZIP central-directory file_size headers too).
+    arrays: dict[str, np.ndarray] = {}
     try:
         with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
             infos = zf.infolist()
             if not infos or len(infos) > 32:
                 raise PeMlModelError("Unexpected member count in PE-ML model archive")
             seen_names: set[str] = set()
-            total_uncompressed = 0
+            member_map: dict[str, zipfile.ZipInfo] = {}
+            total_header_uncompressed = 0
             for zi in infos:
                 if zi.filename in seen_names:
                     raise PeMlModelError("Duplicate member in PE-ML model archive")
                 seen_names.add(zi.filename)
                 if zi.file_size < 0:
                     raise PeMlModelError("Invalid member size in PE-ML model archive")
-                total_uncompressed += zi.file_size
-                if total_uncompressed > PE_ML_MODEL_MAX_UNCOMPRESSED_BYTES:
+                total_header_uncompressed += zi.file_size
+                if total_header_uncompressed > PE_ML_MODEL_MAX_UNCOMPRESSED_BYTES:
                     raise PeMlModelError(
                         "PE-ML model uncompressed payload exceeds safety cap (32 MiB)"
                     )
-    except zipfile.BadZipFile as exc:
-        raise PeMlModelError("PE-ML model is not a valid NPZ/ZIP archive") from exc
+                if zi.filename.endswith(".npy"):
+                    member_map[zi.filename[:-4]] = zi
 
-    try:
-        with np.load(io.BytesIO(raw), allow_pickle=False) as npz:
-            keys = set(npz.files)
-            missing = _REQUIRED_NPZ_KEYS - keys
+            # Verify actual decompressed bytes across ALL archive members in bounded chunks
+            # before deserializing (prevents OOM & spoofed-header ZIP bombs).
+            total_actual_uncompressed = 0
+            member_blobs: dict[str, bytes] = {}
+            for zi in infos:
+                chunks: list[bytes] = []
+                with zf.open(zi, "r") as mfh:
+                    while True:
+                        chunk = mfh.read(65536)
+                        if not chunk:
+                            break
+                        total_actual_uncompressed += len(chunk)
+                        if total_actual_uncompressed > PE_ML_MODEL_MAX_UNCOMPRESSED_BYTES:
+                            raise PeMlModelError(
+                                "PE-ML model uncompressed payload exceeds safety cap (32 MiB)"
+                            )
+                        chunks.append(chunk)
+                if zi.filename.endswith(".npy"):
+                    member_blobs[zi.filename[:-4]] = b"".join(chunks)
+
+            missing = _REQUIRED_NPZ_KEYS - set(member_map)
             if missing:
                 raise PeMlModelError(f"PE-ML model missing required arrays: {sorted(missing)}")
 
-            left_child = np.array(npz["left_child"], copy=True)
-            right_child = np.array(npz["right_child"], copy=True)
-            split_feature = np.array(npz["split_feature"], copy=True)
-            threshold = np.array(npz["threshold"], copy=True)
-            leaf_value = np.array(npz["leaf_value"], copy=True)
-            default_left = np.array(npz["default_left"], copy=True)
-            tree_offsets = np.array(npz["tree_offsets"], copy=True)
-            base_score_arr = np.array(npz["base_score"], copy=True)
-            thresholds_arr = np.array(npz["thresholds"], copy=True)
-            meta_bytes = np.array(npz["meta_json"], copy=True)
+            for key in sorted(_REQUIRED_NPZ_KEYS):
+                arr = np.lib.format.read_array(io.BytesIO(member_blobs[key]), allow_pickle=False)
+                arrays[key] = np.array(arr, copy=True)
     except PeMlModelError:
         raise
+    except zipfile.BadZipFile as exc:
+        raise PeMlModelError("PE-ML model is not a valid NPZ/ZIP archive") from exc
     except Exception as exc:
         raise PeMlModelError(f"Failed to deserialize PE-ML NPZ arrays: {exc}") from exc
+
+    left_child = arrays["left_child"]
+    right_child = arrays["right_child"]
+    split_feature = arrays["split_feature"]
+    threshold = arrays["threshold"]
+    leaf_value = arrays["leaf_value"]
+    default_left = arrays["default_left"]
+    tree_offsets = arrays["tree_offsets"]
+    base_score_arr = arrays["base_score"]
+    thresholds_arr = arrays["thresholds"]
+    meta_bytes = arrays["meta_json"]
 
     # Strict dtype & shape checks.
     expected_dtypes = (

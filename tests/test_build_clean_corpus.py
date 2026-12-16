@@ -512,3 +512,26 @@ def test_vb100_only_exclude_manifest_and_seed_synthetics(tmp_path: Path) -> None
     assert not (v1_hashes & v2_hashes)
     assert not (v1_vgs & v2_vgs)
     assert doc2["exclusion_and_unsigned_audit"]["excluded_manifests_count"] == 1
+
+
+def test_verify_unsigned_pe_counts_fails_closed_on_powershell_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec 021b: Authenticode verification failure must fail closed when unsigned quota > 0."""
+    from types import SimpleNamespace
+
+    from scripts import build_clean_corpus as bcc
+
+    pe_dir = tmp_path / "pe_oss_unsigned"
+    pe_dir.mkdir()
+    (pe_dir / "sample.exe").write_bytes(b"MZ" + b"\x00" * 64)
+    records = [{"name": "sample.exe", "category": "pe_oss_unsigned", "tier": "std"}]
+
+    monkeypatch.setattr(bcc.shutil, "which", lambda _name: "powershell.exe")
+    monkeypatch.setattr(
+        bcc.subprocess,
+        "run",
+        lambda *a, **kw: SimpleNamespace(returncode=1, stdout="", stderr="err"),
+    )
+    with pytest.raises(bcc.BuildCorpusError, match="Authenticode"):
+        bcc._verify_unsigned_pe_counts(tmp_path, records, require_verified=True)

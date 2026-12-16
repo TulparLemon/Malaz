@@ -420,3 +420,16 @@ def test_release_gate_validates_bundled_ml_model_and_license(tmp_path):
     (models / "extra.npz").write_bytes(b"PK\x03\x04")
     findings_two = check_release.scan_directory(root)
     assert any(f.kind == "ml-model-count" for f in findings_two)
+
+    # --require-ml-model blocks release directory missing rules/models/ completely
+    empty_pkg = tmp_path / "empty_pkg"
+    empty_pkg.mkdir()
+    (empty_pkg / "Malaz.exe").write_bytes(b"MZ")
+    assert check_release.main(["--directory", str(empty_pkg), "--require-ml-model"]) == 1
+
+    # Deeply nested fake rules/models/ path must not masquerade as top-level rules/models/
+    sneaky = tmp_path / "sneaky"
+    (sneaky / "foo" / "bar" / "rules" / "models").mkdir(parents=True)
+    (sneaky / "foo" / "bar" / "rules" / "models" / "evil.npz").write_bytes(b"PK\x03\x04")
+    findings_sneaky = check_release.scan_directory(sneaky)
+    assert any(f.kind == "unexpected-ml-model" for f in findings_sneaky)

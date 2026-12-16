@@ -1682,6 +1682,8 @@ def _load_excluded_manifests(
 def _verify_unsigned_pe_counts(
     dest_dir: Path,
     records: list[dict[str, Any]],
+    *,
+    require_verified: bool = False,
 ) -> tuple[int, int]:
     """Count selected PEs in std (<=2 MiB) & hard_pe (2-10 MiB) with Authenticode != Valid."""
     pe_exts = {".exe", ".dll", ".pyd", ".ocx", ".sys", ".sfx"}
@@ -1703,9 +1705,20 @@ def _verify_unsigned_pe_counts(
         return 0, 0
 
     valid_set: set[str] = set()
-    if os.name == "nt":
+    evaluated_set: set[str] = set()
+    if os.name != "nt":
+        if require_verified:
+            raise BuildCorpusError(
+                "Authenticode-Verifizierung fuer --min-unsigned-pe-* erfordert Windows."
+            )
+    else:
         pwsh = shutil.which("powershell.exe") or shutil.which("powershell")
-        if pwsh:
+        if not pwsh:
+            if require_verified:
+                raise BuildCorpusError(
+                    "PowerShell nicht verfuegbar — Authenticode-Verifizierung fehlgeschlagen."
+                )
+        else:
             # Batch Get-AuthenticodeSignature via stdin paths to avoid 300+ process spawns.
             ps_script = (
                 "$input | ForEach-Object { "
@@ -1725,12 +1738,24 @@ def _verify_unsigned_pe_counts(
                 timeout=180,
                 check=False,
             )
-            if proc.returncode == 0:
+            if proc.returncode != 0:
+                if require_verified:
+                    raise BuildCorpusError(
+                        f"Authenticode-Verifizierung fehlgeschlagen (PowerShell RC={proc.returncode})."
+                    )
+            else:
                 for line in proc.stdout.splitlines():
                     if "|" in line:
                         p_str, st_str = line.rsplit("|", 1)
+                        norm_p = os.path.normcase(os.path.abspath(p_str.strip()))
+                        evaluated_set.add(norm_p)
                         if st_str.strip() == "Valid":
-                            valid_set.add(os.path.normcase(os.path.abspath(p_str.strip())))
+                            valid_set.add(norm_p)
+                if require_verified and len(evaluated_set) < len(all_paths):
+                    raise BuildCorpusError(
+                        "Authenticode-Verifizierung unvollstaendig "
+                        f"({len(evaluated_set)}/{len(all_paths)} PEs)."
+                    )
 
     uns_std = sum(
         1 for p in std_paths if os.path.normcase(os.path.abspath(str(p))) not in valid_set
@@ -1879,7 +1904,11 @@ def build_clean_corpora(
     cal_records = [] if vb100_only else _write_candidate_set(cal_dir, cal_sel)
     vb_records = _write_candidate_set(vb_dir, vb_sel)
 
-    uns_std_cnt, uns_hard_cnt = _verify_unsigned_pe_counts(vb_dir, vb_records)
+    uns_std_cnt, uns_hard_cnt = _verify_unsigned_pe_counts(
+        vb_dir,
+        vb_records,
+        require_verified=(min_unsigned_pe_std > 0 or min_unsigned_pe_hard > 0),
+    )
     if uns_std_cnt < min_unsigned_pe_std:
         raise BuildCorpusError(
             f"{vb100_name} hat nur {uns_std_cnt} unsignierte Standard-PEs (< {min_unsigned_pe_std})."

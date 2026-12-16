@@ -189,8 +189,11 @@ def _check_ml_model_entries(
     """Verify bundled ML model license and single-NPZ invariant when present/required."""
     normalized: list[tuple[str, str, int]] = []
     for raw_name, size in entries:
-        low = raw_name.replace("\\", "/").lower()
-        rel = low[low.index("rules/models/"):] if "/rules/models/" in low else low
+        low = raw_name.replace("\\", "/").lstrip("/").lower()
+        parts = low.split("/")
+        # Allow direct rules/models/... or a single top-level archive folder.
+        is_single_prefixed = len(parts) >= 4 and parts[1] == "rules" and parts[2] == "models"
+        rel = "/".join(parts[1:]) if is_single_prefixed else low
         normalized.append((raw_name, rel, size))
 
     model_entries = [(orig, rel, sz) for orig, rel, sz in normalized if rel.startswith("rules/models/")]
@@ -400,6 +403,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--directory", type=Path)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--source", action="store_true", help="allow tests/scripts in a source archive")
+    parser.add_argument(
+        "--require-ml-model",
+        action="store_true",
+        help="fail if rules/models/ (1 <=3MiB .npz + Apache-2.0 license) is missing",
+    )
     parser.add_argument("--history", action="store_true", help="scan sensitive blobs in Git history")
     parser.add_argument("--history-ref", help="scan sensitive blobs reachable from this Git ref")
     parser.add_argument("--tree-ref", help="scan tracked paths and secrets in a single Git tree/tag")
@@ -423,9 +431,13 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         findings = (
-            scan_directory(args.directory, source=args.source)
+            scan_directory(
+                args.directory, source=args.source, require_ml_model=args.require_ml_model
+            )
             if args.directory is not None
-            else scan_archive(args.archive, source=args.source)
+            else scan_archive(
+                args.archive, source=args.source, require_ml_model=args.require_ml_model
+            )
         )
         target = args.directory if args.directory is not None else args.archive
 

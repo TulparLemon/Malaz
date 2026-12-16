@@ -269,6 +269,49 @@ def test_pe_ml_dos_guards_fast() -> None:
     vec, skip = extract_pe_ml_features(valid_pe, deadline=time.monotonic() - 1.0)
     assert vec is None and skip is not None and skip.code == "deadline"
 
+    # 5. Overlapping-section entropy bomb (256 staggered sections x 512 KiB) blocked < 1s
+    dos = bytearray(0x80)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x80)
+    coff = struct.pack("<HHIIIHH", 0x014C, 256, 1_700_000_000, 0, 0, 224, 0x0102)
+    opt = bytearray(224)
+    struct.pack_into("<H", opt, 0, 0x010B)
+    struct.pack_into("<I", opt, 16, 0x1000)
+    struct.pack_into("<I", opt, 32, 0x1000)
+    struct.pack_into("<I", opt, 36, 0x200)
+    struct.pack_into("<I", opt, 56, 0x200000)
+    struct.pack_into("<I", opt, 60, 0x4000)
+    struct.pack_into("<I", opt, 92, 16)
+    staggered_secs = b"".join(
+        b"s%03d\x00\x00\x00\x00" % i
+        + struct.pack("<IIII", 512 * 1024, 0x1000 + i * 0x1000, 512 * 1024, i * 0x200)
+        + b"\x00" * 12
+        + struct.pack("<I", 0x60000020)
+        for i in range(256)
+    )
+    hdr = bytes(dos) + b"PE\x00\x00" + coff + bytes(opt) + staggered_secs
+    hdr += b"\x00" * max(0, 0x4000 - len(hdr))
+    overlap_bomb = hdr + b"\x41" * (600 * 1024)
+    t0 = time.perf_counter()
+    vec, skip = extract_pe_ml_features(overlap_bomb, deadline=time.monotonic() + 2.0)
+    assert time.perf_counter() - t0 < 1.0
+    assert vec is None and skip is not None and skip.code == "complex_pe"
+
+    # 6. Degenerate repeated-string bomb (1M short strings = 6 MiB) stays < 1s
+    rep_str_pe = _make_minimal_pe(extra_tail=b"aaaaa\x00" * 1_000_000)
+    t0 = time.perf_counter()
+    vec, skip = extract_pe_ml_features(rep_str_pe, deadline=time.monotonic() + 2.0)
+    assert time.perf_counter() - t0 < 1.0
+    assert skip is None and vec is not None and vec.shape == (PE_ML_FEATURE_DIM,)
+
+    # 7. Distinct-string flood honors tight deadline promptly inside _raw_strings
+    distinct_tail = b"".join(f"x{i:05x}\x00".encode("ascii") for i in range(400_000))
+    distinct_pe = _make_minimal_pe(extra_tail=distinct_tail)
+    t0 = time.perf_counter()
+    vec, skip = extract_pe_ml_features(distinct_pe, deadline=time.monotonic() + 0.15)
+    assert time.perf_counter() - t0 < 1.0
+    assert vec is None and skip is not None and skip.code == "deadline"
+
 
 # --------------------------------------------------------------------------- #
 # Paket B: Pure-NumPy inference, NaN/float64 precision & loader security
@@ -405,6 +448,41 @@ def test_pe_ml_model_loader_rejects_malicious_inputs(tmp_path: Path) -> None:
     sha_bomb = hashlib.sha256(raw_bomb).hexdigest()
     with pytest.raises(PeMlModelError, match="uncompressed"):
         load_pe_ml_model(bomb_path, expected_sha256=sha_bomb, rules_root=rules_dir)
+
+    # 5b. Spoofed-header ZIP bomb (header claims 16 bytes, actual deflate stream is 36 MiB)
+    spoof_block = bytes((i * 73 + 17) & 0xFF for i in range(4096)) + b"\x00" * 61440
+    spoof_payload = spoof_block * 576  # 36 MiB uncompressed, ~330 KiB compressed
+    spoof_buf = io.BytesIO()
+    with zipfile.ZipFile(spoof_buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        zf.writestr("zeros.npy", spoof_payload)
+    spoof_path = rules_dir / "models" / "spoof_bomb.npz"
+    spoof_raw = bytearray(spoof_buf.getvalue()).replace(
+        struct.pack("<I", len(spoof_payload)),
+        struct.pack("<I", 16),
+    )
+    spoof_path.write_bytes(bytes(spoof_raw))
+    sha_spoof = hashlib.sha256(bytes(spoof_raw)).hexdigest()
+    with pytest.raises(PeMlModelError, match=r"uncompressed|valid NPZ/ZIP"):
+        load_pe_ml_model(spoof_path, expected_sha256=sha_spoof, rules_root=rules_dir)
+
+    # 5c. Path nested > 16 directories deep must fail closed instead of skipping ancestor checks
+    deep_dir = rules_dir
+    for i in range(18):
+        deep_dir = deep_dir / f"d{i}"
+    deep_dir.mkdir(parents=True)
+    deep_model = deep_dir / "deep.npz"
+    sha_deep = _write_synthetic_npz(
+        deep_model,
+        left_child=[-1],
+        right_child=[-1],
+        split_feature=[0],
+        threshold=[0.0],
+        leaf_value=[0.0],
+        default_left=[0],
+        tree_offsets=[0],
+    )
+    with pytest.raises(PeMlModelError, match="depth"):
+        load_pe_ml_model(deep_model, expected_sha256=sha_deep, rules_root=rules_dir)
 
     # 6. Invalid thresholds (t_med > t_high)
     bad_thr = rules_dir / "models" / "bad_thr.npz"
