@@ -40,6 +40,7 @@ import io
 import os
 import shutil
 import tempfile
+import threading
 import zipfile
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -50,7 +51,15 @@ from urllib.request import Request, urlopen
 from .. import config
 from ..security.safe_extract import is_safe_member_name
 from .atomicwrite import replace_tree
-from .yara_engine import is_contained, iter_rule_files, read_zip_member_bounded
+from .yara_engine import (
+    UpdateCancelledError,
+    is_contained,
+    iter_rule_files,
+    read_response_bounded,
+    read_zip_member_bounded,
+    resolve_active_yara_feed_dir,
+    resolve_writable_yara_feed_dir,
+)
 
 try:  # optional dependency, mirrors yara_engine
     import yara as _yara
@@ -75,6 +84,7 @@ class SignatureBaseUpdateResult:
     rules: int = 0  # individual rules inside the bundle
     skipped: int = 0  # rule files that did not compile / are extern-var rules
     excluded: int = 0  # rules skipped via external-variable-rules.txt
+    cancelled: bool = False
     error: str = ""
     lines: list[str] = field(default_factory=list)
 
@@ -88,17 +98,14 @@ def _validated_url() -> str:
     return url
 
 
-def _download(url: str) -> bytes:
+def _download(url: str, *, cancel_event: threading.Event | None = None) -> bytes:
     request = Request(url, headers={"User-Agent": "Malaz rule update"})
     cap = config.YARA_SIGNATURE_BASE_MAX_ZIP_BYTES
     with urlopen(request, timeout=120) as response:  # nosec B310 - fixed URL
         final = urlparse(response.geturl() or url)
         if final.hostname != config.YARA_SIGNATURE_BASE_HOST or final.scheme != "https":
             raise ValueError(f"Regel-Update wurde umgeleitet: {response.geturl()}")
-        data = response.read(cap + 1)
-    if len(data) > cap:
-        raise ValueError(f"Archiv größer als {cap // (1024 * 1024)} MB-Limit")
-    return data
+        return read_response_bounded(response, cap, cancel_event=cancel_event)
 
 
 def _flat_members(archive: bytes) -> dict[str, bytes]:
@@ -220,7 +227,9 @@ def _count_rules(compiled) -> int:
         return 0
 
 
-def update_signature_base_rules(line_callback=None) -> SignatureBaseUpdateResult:
+def update_signature_base_rules(
+    line_callback=None, *, cancel_event: threading.Event | None = None
+) -> SignatureBaseUpdateResult:
     """Fetch, validate and install the signature-base ruleset. Never partial."""
     result = SignatureBaseUpdateResult()
 
@@ -232,13 +241,26 @@ def update_signature_base_rules(line_callback=None) -> SignatureBaseUpdateResult
                 line_callback(line)
 
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateCancelledError("Download abgebrochen")
         url = _validated_url()
         say(f"[Malaz] Lade signature-base-Regeln von {url} …")
-        archive = _download(url)
+        archive = (
+            _download(url, cancel_event=cancel_event)
+            if cancel_event is not None
+            else _download(url)
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateCancelledError("Download abgebrochen")
         say(f"[Malaz] Archiv: {len(archive) // 1024} KiB — extrahiere yara/*.yar …")
         candidates, excluded = _extract_rule_files(archive)
         license_bytes = _license_text(archive)
         result.excluded = len(excluded)
+    except UpdateCancelledError:
+        result.cancelled = True
+        result.error = "Abgebrochen"
+        say("[Malaz] Update abgebrochen — Bestand unverändert.")
+        return result
     except Exception as exc:
         result.error = f"{type(exc).__name__}: {exc}"
         say(f"[Malaz] Update fehlgeschlagen: {result.error} — Bestand unverändert.")
@@ -248,9 +270,15 @@ def update_signature_base_rules(line_callback=None) -> SignatureBaseUpdateResult
         say("[Malaz] Update abgebrochen: keine Regel-Dateien im Archiv.")
         return result
 
-    target_dir = config.YARA_SIGNATURE_BASE_DIR
     try:
-        target_dir.mkdir(parents=True, exist_ok=True)
+        target_dir = resolve_writable_yara_feed_dir(
+            config.YARA_SIGNATURE_BASE_DIR, "signature_base"
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            result.cancelled = True
+            result.error = "Abgebrochen"
+            say("[Malaz] Update abgebrochen — Bestand unverändert.")
+            return result
         # Validate every rule file, then build ONE compiled bundle: hundreds
         # of individual compiles at engine start would cost about a second,
         # a single precompiled .yarc costs milliseconds to load. Namespaces
@@ -370,7 +398,13 @@ def _write_attribution(
 
 def describe_install() -> list[str]:
     """Human-readable state of the installed feed (CLI ``--status``)."""
-    target_dir = config.YARA_SIGNATURE_BASE_DIR
+    from .yara_engine import has_yara_feed_files
+
+    user_sb = config.USER_YARA_FEEDS_DIR / "signature_base"
+    if has_yara_feed_files(user_sb):
+        target_dir = resolve_active_yara_feed_dir("signature_base")
+    else:
+        target_dir = config.YARA_SIGNATURE_BASE_DIR
     lines = [f"Verzeichnis: {target_dir}"]
     if not target_dir.is_dir():
         lines.append("Status:      nicht installiert (keine Regel-Dateien).")

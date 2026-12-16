@@ -41,3 +41,39 @@ def which_absolute(name: str) -> Path | None:
         return None
     candidate = Path(found)
     return candidate if candidate.is_absolute() else None
+
+
+def is_unc_or_device_path(raw: str | Path) -> bool:
+    r"""True for UNC shares (\server\share) or Windows device paths (\\?\, \\.\)."""
+    s = str(raw or "").strip()
+    return s.startswith(("\\\\", "//", "\\/", "/\\"))
+
+
+def is_path_reparse_or_symlink(path: Path) -> bool:
+    """True when ``path`` is a symlink or a Windows reparse point (junction/symlink)."""
+    import stat
+
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attrs & reparse_flag)
+
+
+def has_reparse_point_in_ancestry(path: Path, *, stop_at: Path | None = None) -> bool:
+    """True if ``path`` or any existing ancestor (up to ``stop_at``) is a symlink/reparse point."""
+    cur = Path(os.path.abspath(str(path)))
+    stop_norm = os.path.normcase(os.path.abspath(str(stop_at))) if stop_at is not None else None
+    while True:
+        if is_path_reparse_or_symlink(cur):
+            return True
+        if stop_norm is not None and os.path.normcase(str(cur)) == stop_norm:
+            return False
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent

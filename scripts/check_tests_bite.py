@@ -905,6 +905,50 @@ MUTATIONS: tuple[Mutation, ...] = (
             "2.558-Feature-Vektor gelangen (Anti-Signatur-Leakage-Invariante)."
         ),
     ),
+    Mutation(
+        name="die-update-sha256-pin-aus",
+        file="src/malaz/core/die_update.py",
+        old="    if not hmac.compare_digest(actual_sha, expected_zip_sha):",
+        new="    if False and not hmac.compare_digest(actual_sha, expected_zip_sha):",
+        test="tests/test_die_update.py::test_install_die_rejects_one_bit_sha256_mismatch_before_zip_open",
+        why=(
+            "Spec 022 (#61): ohne SHA-256-Archiv-Pin koennte ein manipuliertes "
+            "DIE-ZIP vor dem Entpacken nicht abgelehnt werden."
+        ),
+    ),
+    Mutation(
+        name="die-update-redirect-allowlist-aus",
+        file="src/malaz/core/die_update.py",
+        old="        validate_die_url(resolved)",
+        new="        if False: validate_die_url(resolved)",
+        test="tests/test_die_update.py::test_redirect_handler_enforces_allowlist_and_hop_limit",
+        why=(
+            "Spec 022 (#62): ohne Redirect-Allowlist-Pruefung koennte ein HTTP-302 "
+            "auf einen beliebigen fremden Host/Port/Userinfo umleiten."
+        ),
+    ),
+    Mutation(
+        name="explorer-menu-quoting-aus",
+        file="src/malaz/core/explorer_menu.py",
+        old='    file_cmd = f\'"{exe_str}" --quick-scan -- "%1"\'',
+        new='    file_cmd = f\'{exe_str} --quick-scan "%1"\'',
+        test="tests/test_explorer_menu.py::test_register_status_and_unregister_contract",
+        why=(
+            "Spec 022 (#63): ohne Quoting und hartes -- Separator-Token koennten "
+            "Dateinamen wie --cli Optionen einschleusen oder Leerzeichen im Pfad brechen."
+        ),
+    ),
+    Mutation(
+        name="quick-scan-incomplete-banner-aus",
+        file="src/malaz/gui/quick_scan_popup.py",
+        old="            state = visual_state(res.risk_level, incomplete)",
+        new="            state = visual_state(res.risk_level, False)",
+        test="tests/test_quick_scan_popup.py::test_single_file_incomplete_green_shows_banner_and_never_green",
+        why=(
+            "Spec 022 (#64): ein unvollstaendig geprueftes GREEN-Ergebnis darf im "
+            "QuickScanPopup niemals als GRUEN erscheinen (§3.1-Vollstaendigkeitsinvariante)."
+        ),
+    ),
 )
 
 

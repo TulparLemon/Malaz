@@ -27,6 +27,7 @@ import io
 import os
 import shutil
 import tempfile
+import threading
 import zipfile
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -37,7 +38,14 @@ from urllib.request import Request, urlopen
 from .. import config
 from ..security.safe_extract import is_safe_member_name
 from .atomicwrite import replace_tree
-from .yara_engine import is_contained, iter_rule_files, read_zip_member_bounded
+from .yara_engine import (
+    UpdateCancelledError,
+    is_contained,
+    iter_rule_files,
+    read_response_bounded,
+    read_zip_member_bounded,
+    resolve_writable_yara_feed_dir,
+)
 
 try:  # optional dependency, mirrors yara_engine
     import yara as _yara
@@ -53,6 +61,7 @@ class YaraUpdateResult:
     ok: bool = False
     installed: int = 0
     skipped: int = 0
+    cancelled: bool = False
     error: str = ""
     lines: list[str] = field(default_factory=list)
 
@@ -66,17 +75,14 @@ def _validated_url() -> str:
     return url
 
 
-def _download(url: str) -> bytes:
+def _download(url: str, *, cancel_event: threading.Event | None = None) -> bytes:
     request = Request(url, headers={"User-Agent": "Malaz rule update"})
     cap = config.YARA_UPDATE_MAX_ZIP_BYTES
     with urlopen(request, timeout=120) as response:  # nosec B310 - fixed URL
         final = urlparse(response.geturl() or url)
         if final.hostname != config.YARA_UPDATE_HOST or final.scheme != "https":
             raise ValueError(f"Regel-Update wurde umgeleitet: {response.geturl()}")
-        data = response.read(cap + 1)
-    if len(data) > cap:
-        raise ValueError(f"Archiv größer als {cap // (1024 * 1024)} MB-Limit")
-    return data
+        return read_response_bounded(response, cap, cancel_event=cancel_event)
 
 
 def _safe_member_subpath(name: str) -> str | None:
@@ -173,7 +179,9 @@ def _compiles(content: bytes) -> bool:
         return False
 
 
-def update_external_rules(line_callback=None) -> YaraUpdateResult:
+def update_external_rules(
+    line_callback=None, *, cancel_event: threading.Event | None = None
+) -> YaraUpdateResult:
     """Fetch, validate and install the external ruleset. Never partial."""
     result = YaraUpdateResult()
 
@@ -185,11 +193,24 @@ def update_external_rules(line_callback=None) -> YaraUpdateResult:
                 line_callback(line)
 
     try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateCancelledError("Download abgebrochen")
         url = _validated_url()
         say(f"[Malaz] Lade Regel-Set von {url} …")
-        archive = _download(url)
+        archive = (
+            _download(url, cancel_event=cancel_event)
+            if cancel_event is not None
+            else _download(url)
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateCancelledError("Download abgebrochen")
         say(f"[Malaz] Archiv: {len(archive) // 1024} KiB — extrahiere *.yar …")
         candidates = _extract_rule_files(archive)
+    except UpdateCancelledError:
+        result.cancelled = True
+        result.error = "Abgebrochen"
+        say("[Malaz] Update abgebrochen — Bestand unverändert.")
+        return result
     except Exception as exc:
         result.error = f"{type(exc).__name__}: {exc}"
         say(f"[Malaz] Update fehlgeschlagen: {result.error} — Bestand unverändert.")
@@ -199,9 +220,13 @@ def update_external_rules(line_callback=None) -> YaraUpdateResult:
         say("[Malaz] Update abgebrochen: keine Regel-Dateien im Archiv.")
         return result
 
-    external = config.YARA_EXTERNAL_DIR
     try:
-        external.mkdir(parents=True, exist_ok=True)
+        external = resolve_writable_yara_feed_dir(config.YARA_EXTERNAL_DIR, "external")
+        if cancel_event is not None and cancel_event.is_set():
+            result.cancelled = True
+            result.error = "Abgebrochen"
+            say("[Malaz] Update abgebrochen — Bestand unverändert.")
+            return result
         # Validate every rule file, then build ONE compiled bundle: 1.5k
         # individual compiles at engine start would cost many seconds, a
         # single precompiled .yarc costs milliseconds to load. Namespaces

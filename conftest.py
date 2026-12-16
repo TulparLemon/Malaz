@@ -58,6 +58,19 @@ def _isolate_user_threat_intel(tmp_path_factory, monkeypatch):
     # ROT — das Ergebnis haenge dann davon ab, wer die Suite laufen laesst.
     monkeypatch.setattr(config, "DOMAIN_BLOCKLIST_FILE", empty / "domains.txt")
     monkeypatch.setattr(config, "IP_BLOCKLIST_FILE", empty / "netze.txt")
+    monkeypatch.setattr(config, "USER_DATA_DIR", empty / "user_data")
+    monkeypatch.setattr(config, "DIE_USER_DIR", empty / "user_data" / "tools" / "die")
+    monkeypatch.setattr(config, "USER_YARA_FEEDS_DIR", empty / "user_data" / "rules" / "yara")
+
+    from malaz.analysis.die import clear_user_diec_cache
+    from malaz.core import explorer_menu
+
+    clear_user_diec_cache()
+    monkeypatch.setattr(
+        explorer_menu,
+        "_active_backend",
+        explorer_menu.InMemoryRegistryBackend(supported=True),
+    )
 
 
 @pytest.fixture(scope="session", autouse=True)

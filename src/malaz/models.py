@@ -9,6 +9,7 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from .core.filesource import FileSource
 
@@ -489,6 +490,25 @@ class AnalysisContext:
 #
 # ``mail_kind`` is separate: an .eml and a .msg are both "E-Mail", but only the
 # one carrying the full header set is reported as a message file.
+@dataclass(frozen=True)
+class QuickScanResult:
+    """Complete outcome of an Explorer ``--quick-scan`` run.
+
+    Carries every completeness signal (``truncated``, ``io_errors``,
+    ``missing_paths``, ``cancelled``) alongside the individual ``ScanResult``
+    objects so both ``QuickScanPopup`` and ``MainWindow.load_precomputed_results``
+    preserve Malaz's completeness invariant without re-scanning.
+    """
+
+    results: tuple[ScanResult, ...]
+    target_kind: Literal["file", "dir", "multi"]
+    truncated: bool = False
+    io_errors: int = 0
+    missing_paths: tuple[str, ...] = ()
+    cancelled: bool = False
+    total_discovered: int = 0
+
+
 TYPE_LABELS: dict[str, str] = {
     # documents
     "pdf": "PDF-Dokument",

@@ -157,6 +157,104 @@ def iter_rule_files(root: Path, suffixes: tuple[str, ...]) -> Iterator[Path]:
             continue
 
 
+class UpdateCancelledError(Exception):
+    """Raised when an explicit opt-in download/update is cancelled by the user."""
+
+
+def read_response_bounded(
+    response,
+    max_bytes: int,
+    *,
+    cancel_event: threading.Event | None = None,
+    chunk_size: int = 65536,
+) -> bytes:
+    """Stream an HTTP response into memory in bounded chunks with cancel checks."""
+    buf = bytearray()
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise UpdateCancelledError("Download abgebrochen")
+        chunk = response.read(chunk_size)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ValueError(
+                f"Archiv größer als {max_bytes // (1024 * 1024)} MB-Limit"
+            )
+    if cancel_event is not None and cancel_event.is_set():
+        raise UpdateCancelledError("Download abgebrochen")
+    return bytes(buf)
+
+
+def has_yara_feed_files(feed_dir: Path) -> bool:
+    """True when ``feed_dir`` contains at least one compiled or source YARA rule."""
+    if not feed_dir.is_dir():
+        return False
+    for _ in iter_rule_files(feed_dir, (".yarc", ".yar", ".yara")):
+        return True
+    return False
+
+
+def resolve_active_yara_feed_dir(
+    feed_name: str,
+    base_rules_dir: Path | None = None,
+) -> Path:
+    """Return the SINGLE active directory for optional YARA feed ``feed_name``.
+
+    Strict single-source precedence (no rule dualism / duplicate matches):
+    1. If a caller explicitly passed a custom ``base_rules_dir`` other than
+       ``config.YARA_RULES_DIR``, stay strictly inside that directory.
+    2. Otherwise, if ``config.USER_YARA_FEEDS_DIR / feed_name`` exists and
+       holds installed rule files (admin-free user update), that path wins.
+    3. Otherwise fall back to ``base_rules_dir / feed_name``.
+    """
+    if base_rules_dir is not None and base_rules_dir != config.YARA_RULES_DIR:
+        return base_rules_dir / feed_name
+    user_dir = config.USER_YARA_FEEDS_DIR / feed_name
+    if has_yara_feed_files(user_dir):
+        return user_dir
+    if base_rules_dir is None:
+        if feed_name == "external":
+            return config.YARA_EXTERNAL_DIR
+        if feed_name == "signature_base":
+            return config.YARA_SIGNATURE_BASE_DIR
+    return (base_rules_dir or config.YARA_RULES_DIR) / feed_name
+
+
+def _is_dir_writable(path: Path) -> bool:
+    """Return True if ``path`` can be created and written to by the current user."""
+    import tempfile
+
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        fd, probe = tempfile.mkstemp(prefix=".malaz-write-probe-", dir=str(path))
+        os.close(fd)
+        Path(probe).unlink(missing_ok=True)
+        return True
+    except PermissionError:
+        return False
+    except OSError as exc:
+        import errno
+
+        if exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM):
+            return False
+        raise
+
+
+def resolve_writable_yara_feed_dir(primary_dir: Path, feed_name: str) -> Path:
+    r"""Return ``primary_dir`` when writable, else ``config.USER_YARA_FEEDS_DIR / feed_name``.
+
+    Preserves the install-adjacent path for portable/dev layouts and existing
+    unit tests, while falling back cleanly to ``%LocalAppData%\Malaz\rules\yara``
+    when Malaz runs from a read-only directory such as ``C:\Program Files\Malaz``.
+    """
+    if _is_dir_writable(primary_dir):
+        return primary_dir
+    fallback = config.USER_YARA_FEEDS_DIR / feed_name
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
 @dataclass
 class YaraMatch:
     rule: str
@@ -240,7 +338,10 @@ class YaraEngine:
                         )
             for name in config.YARA_FEED_DIRS:
                 self._load_feed(
-                    self.rules_dir / name, errors, rules, feed_rule_ids
+                    resolve_active_yara_feed_dir(name, self.rules_dir),
+                    errors,
+                    rules,
+                    feed_rule_ids,
                 )
             if errors:
                 load_error = "; ".join(errors)[: config.MAX_STRING_CAPTURE]

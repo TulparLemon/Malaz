@@ -71,14 +71,31 @@ HASH_BLOCKLIST_FILE = RULES_DIR / "hashes" / "blocklist.sha256"
 # the project already probes a writable ``rules`` folder for frozen layouts.
 # See core.hashlist.load_blocklist(): tracked + user list are merged, so
 # removing an import never needs a git operation.
-USER_HASH_BLOCKLIST_FILE = Path(
-    os.path.expandvars(r"%LocalAppData%\Malaz\hashes\blocklist.sha256")
-)
+def _resolve_user_data_dir() -> Path:
+    """Resolve per-user writable Malaz data directory without literal %LocalAppData%."""
+    if sys.platform == "win32":
+        lad = os.environ.get("LOCALAPPDATA", "").strip()
+        if lad:
+            return Path(lad) / "Malaz"
+        return Path.home() / "AppData" / "Local" / "Malaz"
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg:
+        return Path(xdg) / "malaz"
+    return Path.home() / ".local" / "share" / "malaz"
+
+
+USER_DATA_DIR: Path = _resolve_user_data_dir()
+# User-writable fallback for optional YARA feeds (admin-free even under
+# C:\Program Files\Malaz) and user-installed Detect It Easy CLI (diec.exe).
+USER_YARA_FEEDS_DIR: Path = USER_DATA_DIR / "rules" / "yara"
+DIE_USER_DIR: Path = USER_DATA_DIR / "tools" / "die"
+
+USER_HASH_BLOCKLIST_FILE = USER_DATA_DIR / "hashes" / "blocklist.sha256"
 
 # Parsed blocklists are cached here across processes. The file's mtime/size
 # is part of the cache key; a stale or corrupt cache is ignored and the list
 # is parsed again. Kept beside the imported lists (not in the tracked tree).
-CACHE_DIR = Path(os.path.expandvars(r"%LocalAppData%\Malaz\cache"))
+CACHE_DIR = USER_DATA_DIR / "cache"
 LIST_CACHE_VERSION = 1
 
 # External YARA rules (MIT-licensed vendor feed, ReversingLabs) live in a
@@ -548,6 +565,39 @@ DIE_CANDIDATES = (
     r"C:\Program Files\DIE\diec.exe",
     r"C:\Tools\DIE\diec.exe",
 )
+
+# Pinned Detect It Easy 4.0.0 Windows x64 portable release (MIT license).
+# Pre-code verification performed 2026-12-16 on C:\Malaz:
+#   URL: https://github.com/horsicq/DIE-engine/releases/download/4.0.0/die_win64_4.0.0.zip
+#   GitHub Releases API assets[].digest (tags/4.0.0):
+#     sha256:522a649e795123ab89bb7963e3b7c0b492af5a1ece8052f1dee04f3d5cd58593
+#   Verified archive size: 31,415,455 bytes; 2,798 files (2,849 entries);
+#     78,291,977 bytes uncompressed.
+#   Verified diec.exe (flat at archive root): 8,085,504 bytes;
+#     SHA-256: 60e2383d89a9880a520c753b027e8178154077af1883384c3a819c0a89ded8eb
+DIE_RELEASE_VERSION = "4.0.0"
+DIE_RELEASE_URL = (
+    "https://github.com/horsicq/DIE-engine/releases/download/4.0.0/die_win64_4.0.0.zip"
+)
+DIE_RELEASE_ALLOWED_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+DIE_RELEASE_SHA256 = (
+    "522a649e795123ab89bb7963e3b7c0b492af5a1ece8052f1dee04f3d5cd58593"
+)
+DIE_DIEC_EXE_SHA256 = (
+    "60e2383d89a9880a520c753b027e8178154077af1883384c3a819c0a89ded8eb"
+)
+DIE_RELEASE_MAX_ZIP_BYTES = 48 * 1024 * 1024
+DIE_RELEASE_MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
+DIE_RELEASE_MAX_FILES = 4000
+
+# Hard file cap for the Explorer right-click quick-scan popup (--quick-scan).
+QUICK_SCAN_MAX_FILES = 250
 
 
 # --------------------------------------------------------------------------- #

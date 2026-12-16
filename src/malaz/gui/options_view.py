@@ -10,6 +10,7 @@ and live local engine status rows.
 from __future__ import annotations
 
 import re
+from contextlib import suppress
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -25,7 +26,15 @@ from PySide6.QtWidgets import (
 )
 
 from .. import config
+from ..core.explorer_menu import (
+    get_explorer_menu_status,
+    refresh_explorer_menu_label,
+    register_explorer_menu,
+    unregister_explorer_menu,
+)
+from ..core.offline_packs import get_offline_packs_status
 from ..i18n import get_language, pick, t
+from .display import show_message_box
 from .sanitize import clip_text, escape_tooltip, masked_widget_text
 from .settings import active_language_preference, apply_language
 from .theme import apply_theme, saved_theme_preference
@@ -88,6 +97,7 @@ class OptionsView(QWidget):
     update_clamav_requested = Signal()
     update_yara_requested = Signal()
     feeds_requested = Signal()
+    offline_packs_requested = Signal()
     refresh_engines_requested = Signal()
     theme_changed = Signal(str)
     language_changed = Signal(str)
@@ -167,9 +177,18 @@ class OptionsView(QWidget):
         ub_lay.addWidget(self.btn_feeds_now)
 
         manual_row, self._manual_key_lbl, self._db_label = _option_row(
-            "", "…", upd_btns, is_last=True, parent=net_card
+            "", "…", upd_btns, is_last=False, parent=net_card
         )
         net_lay.addWidget(manual_row)
+
+        self.btn_offline_packs = QPushButton("", net_card)
+        self.btn_offline_packs.setObjectName("copyButton")
+        self.btn_offline_packs.clicked.connect(self.offline_packs_requested.emit)
+        packs_row, packs_kl, packs_dl = _option_row(
+            "", "", self.btn_offline_packs, is_last=True, parent=net_card
+        )
+        self._row_labels["offline_packs"] = (packs_kl, packs_dl)
+        net_lay.addWidget(packs_row)
         root.addWidget(net_card)
 
         loc_hdr, self._loc_sec_lbl, _ = _section_header("", parent=self)
@@ -206,9 +225,18 @@ class OptionsView(QWidget):
         self._btn_lang = QPushButton("", loc_card)
         self._btn_lang.setObjectName("copyButton")
         self._btn_lang.clicked.connect(self._cycle_language)
-        lang_row, kl, dl = _option_row("", "", self._btn_lang, is_last=True, parent=loc_card)
+        lang_row, kl, dl = _option_row("", "", self._btn_lang, is_last=False, parent=loc_card)
         self._row_labels["language"] = (kl, dl)
         loc_lay.addWidget(lang_row)
+
+        self.btn_explorer_menu = QPushButton("", loc_card)
+        self.btn_explorer_menu.setObjectName("copyButton")
+        self.btn_explorer_menu.clicked.connect(self._toggle_explorer_menu)
+        exp_row, exp_kl, exp_dl = _option_row(
+            "", "", self.btn_explorer_menu, is_last=True, parent=loc_card
+        )
+        self._row_labels["explorer_menu"] = (exp_kl, exp_dl)
+        loc_lay.addWidget(exp_row)
         root.addWidget(loc_card)
 
         eng_hdr = QWidget(self)
@@ -256,8 +284,161 @@ class OptionsView(QWidget):
         cur = active_language_preference()
         nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "en"
         apply_language(nxt, persist=True)
+        with suppress(OSError):
+            refresh_explorer_menu_label(lang=get_language())
         self._btn_lang.setText(self._language_button_label())
+        self.refresh_explorer_menu_status()
         self.language_changed.emit(nxt)
+
+    def _toggle_explorer_menu(self) -> None:
+        from PySide6.QtWidgets import QMessageBox
+
+        lang = get_language()
+        status = get_explorer_menu_status()
+        if not status.supported:
+            return
+        try:
+            if status.registered and not status.stale_path and not status.inconsistent:
+                unregister_explorer_menu()
+            else:
+                register_explorer_menu(lang=lang)
+        except Exception as exc:
+            show_message_box(
+                self,
+                pick(
+                    "Explorer-Kontextmenü",
+                    "Explorer context menu",
+                    "Gezgin sağ tık menüsü",
+                    lang=lang,
+                ),
+                masked_widget_text(str(exc)),
+                icon=QMessageBox.Icon.Warning,
+            )
+        self.refresh_explorer_menu_status()
+
+    def refresh_explorer_menu_status(self) -> None:
+        lang = get_language()
+        kl, dl = self._row_labels.get("explorer_menu", (None, None))
+        status = get_explorer_menu_status()
+        if kl is not None:
+            kl.setText(
+                pick(
+                    "Windows-Explorer-Rechtsklick",
+                    "Windows Explorer Right-Click",
+                    "Windows Gezgini Sağ Tık",
+                    lang=lang,
+                )
+            )
+        if not status.supported:
+            self.btn_explorer_menu.setEnabled(False)
+            self.btn_explorer_menu.setText(
+                pick("Nur Windows", "Windows only", "Yalnızca Windows", lang=lang)
+            )
+            if dl is not None:
+                dl.setText(
+                    pick(
+                        "Kontextmenü-Integration ist nur unter Windows verfügbar.",
+                        "Context-menu integration is only available on Windows.",
+                        "Sağ tık menüsü entegrasyonu yalnızca Windows'ta kullanılabilir.",
+                        lang=lang,
+                    )
+                )
+            return
+
+        self.btn_explorer_menu.setEnabled(True)
+        win11_hint = pick(
+            "Ohne Admin-Rechte (Windows 11: „Weitere Optionen anzeigen“ oder Shift + Rechtsklick).",
+            "No admin rights needed (Windows 11: 'Show more options' or Shift + right-click).",
+            "Yönetici izni gerekmez (Windows 11: 'Daha fazla seçenek göster' veya Shift + sağ tık).",
+            lang=lang,
+        )
+        if status.registered and not status.stale_path and not status.inconsistent:
+            self.btn_explorer_menu.setText(
+                pick("Entfernen", "Remove", "Kaldır", lang=lang)
+            )
+            if dl is not None:
+                dl.setText(
+                    pick(
+                        f"Aktiv: „Mit Malaz prüfen“ öffnet das kompakte Schnellscan-Popup. {win11_hint}",
+                        f"Active: 'Scan with Malaz' opens the compact quick-scan popup. {win11_hint}",
+                        f"Etkin: 'Malaz ile tara' kompakt hızlı tarama penceresini açar. {win11_hint}",
+                        lang=lang,
+                    )
+                )
+        elif status.stale_path or status.inconsistent:
+            self.btn_explorer_menu.setText(
+                pick("Reparieren", "Repair", "Onar", lang=lang)
+            )
+            if dl is not None:
+                dl.setText(
+                    pick(
+                        f"Eintrag veraltet oder unvollständig (z. B. nach Verschieben von Malaz.exe) — "
+                        f"Klick aktualisiert den Pfad. {win11_hint}",
+                        f"Entry is stale or incomplete (e.g. after moving Malaz.exe) — "
+                        f"click to repair the path. {win11_hint}",
+                        f"Kayıt eski veya eksik (ör. Malaz.exe taşındıktan sonra) — "
+                        f"yolu onarmak için tıklayın. {win11_hint}",
+                        lang=lang,
+                    )
+                )
+        else:
+            self.btn_explorer_menu.setText(
+                pick("Aktivieren", "Enable", "Etkinleştir", lang=lang)
+            )
+            if dl is not None:
+                dl.setText(
+                    pick(
+                        (
+                            "Trägt „Mit Malaz prüfen“ für Dateien & Ordner ein "
+                            f"(Schnellscan-Popup). {win11_hint}"
+                        ),
+                        f"Adds 'Scan with Malaz' for files & folders (quick-scan popup). {win11_hint}",
+                        (
+                            "Dosya ve klasörler için 'Malaz ile tara' ekler "
+                            f"(hızlı tarama penceresi). {win11_hint}"
+                        ),
+                        lang=lang,
+                    )
+                )
+
+    def refresh_offline_packs_status(self) -> None:
+        lang = get_language()
+        kl, dl = self._row_labels.get("offline_packs", (None, None))
+        try:
+            infos = get_offline_packs_status()
+            installed_n = sum(1 for i in infos if i.installed)
+            total_n = len(infos)
+        except Exception:
+            installed_n, total_n = 0, 3
+        if kl is not None:
+            kl.setText(
+                pick(
+                    "Offline-Zusatzpakete",
+                    "Offline Expansion Packs",
+                    "Çevrimdışı Ek Paketler",
+                    lang=lang,
+                )
+            )
+        if dl is not None:
+            dl.setText(
+                pick(
+                    f"{installed_n}/{total_n} installiert · Detect It Easy 4.0.0 (MIT) + "
+                    "ReversingLabs & signature-base YARA (einmalig laden, danach 100 % offline).",
+                    f"{installed_n}/{total_n} installed · Detect It Easy 4.0.0 (MIT) + "
+                    "ReversingLabs & signature-base YARA (one-time download, 100% offline afterwards).",
+                    f"{installed_n}/{total_n} kurulu · Detect It Easy 4.0.0 (MIT) + "
+                    "ReversingLabs ve signature-base YARA (tek seferlik indirme, sonrası %100 çevrimdışı).",
+                    lang=lang,
+                )
+            )
+        self.btn_offline_packs.setText(
+            pick(
+                "Offline-Zusatzpakete…",
+                "Offline Packs…",
+                "Ek Paketler…",
+                lang=lang,
+            )
+        )
 
     def _update_net_badge(self) -> None:
         any_net = any(
@@ -350,6 +531,8 @@ class OptionsView(QWidget):
 
         self._btn_theme.setText(self._theme_button_label())
         self._btn_lang.setText(self._language_button_label())
+        self.refresh_offline_packs_status()
+        self.refresh_explorer_menu_status()
         self._update_net_badge()
         self.refresh(
             feed_badge_text=self._last_feed_badge,

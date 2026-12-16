@@ -331,6 +331,7 @@ def run_tool(
     timeout: float | None = 90.0,
     input: bytes | None = None,
     env: dict[str, str] | None = None,
+    cwd: str | Path | None = None,
 ) -> ToolResult:
     """Run an external tool and return ``(rc, stdout, stderr)``.
 
@@ -363,6 +364,7 @@ def run_tool(
         stderr=subprocess.PIPE,
         shell=False,
         env=effective_env,
+        cwd=str(cwd) if cwd is not None else None,
         creationflags=no_window_flags(),
     )
 
