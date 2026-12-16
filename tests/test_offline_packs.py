@@ -254,3 +254,66 @@ def test_offline_packs_dialog_and_deferred_reload_during_active_scan(
         assert reload_calls[0] == 1
     finally:
         mw.close()
+
+
+def test_offline_packs_dialog_reject_cancels_and_drains_worker(qapp) -> None:
+    from malaz.gui.offline_packs_dialog import OfflinePacksDialog
+
+    started = threading.Event()
+    saw_cancel: list[bool] = []
+
+    def _blocking_runner(selected, *, line_callback=None, progress_callback=None, cancel_event=None):
+        started.set()
+        if cancel_event is not None:
+            cancel_event.wait(2.0)
+            saw_cancel.append(cancel_event.is_set())
+        return offline_packs.OfflinePacksResult(cancelled=True)
+
+    dlg = OfflinePacksDialog(
+        status_provider=lambda: [
+            offline_packs.OfflinePackInfo(offline_packs.PACK_ID_DIE, "MIT", 31.4, False),
+            offline_packs.OfflinePackInfo(offline_packs.PACK_ID_YARA_RL, "MIT", 4.0, True),
+            offline_packs.OfflinePackInfo(offline_packs.PACK_ID_YARA_SB, "DRL-1.1", 14.0, True),
+        ],
+        install_runner=_blocking_runner,
+    )
+    try:
+        dlg._on_install_clicked()
+        assert started.wait(1.0)
+        dlg.reject()
+        assert dlg._cancel_event.is_set() is True
+        assert saw_cancel == [True]
+    finally:
+        dlg.close()
+
+
+def test_yara_update_cancels_during_compilation_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("yara/a.yar", "rule A { condition: true }")
+        zf.writestr("yara/b.yar", "rule B { condition: true }")
+    archive = buf.getvalue()
+
+    ext_dir = tmp_path / "rules" / "yara" / "external"
+    monkeypatch.setattr(config, "YARA_EXTERNAL_DIR", ext_dir)
+    monkeypatch.setattr(yara_update, "_download", lambda _url, **_kw: archive)
+
+    cancel_ev = threading.Event()
+    compiled_calls = [0]
+
+    def _compile_and_cancel(_content: bytes) -> bool:
+        compiled_calls[0] += 1
+        cancel_ev.set()
+        return True
+
+    monkeypatch.setattr(yara_update, "_compiles", _compile_and_cancel)
+    res = yara_update.update_external_rules(cancel_event=cancel_ev)
+    assert res.cancelled is True
+    assert res.ok is False
+    assert compiled_calls[0] == 1
+    assert not (ext_dir / "bundle.yarc").exists()

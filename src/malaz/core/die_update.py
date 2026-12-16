@@ -126,6 +126,7 @@ def build_die_opener(*, max_hops: int = _MAX_REDIRECT_HOPS) -> urllib.request.Op
     tls_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     opener = urllib.request.OpenerDirector()
     opener.add_handler(urllib.request.ProxyHandler({}))
+    opener.add_handler(urllib.request.UnknownHandler())
     opener.add_handler(urllib.request.HTTPSHandler(context=tls_ctx))
     opener.add_handler(_AllowlistedRedirectHandler(max_hops=max_hops))
     opener.add_handler(urllib.request.HTTPErrorProcessor())

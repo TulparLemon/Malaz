@@ -233,6 +233,11 @@ def update_external_rules(
         # (one per relative file path) make duplicate rule names legal.
         staged: dict[str, bytes] = {}
         for subpath, content in candidates:
+            if cancel_event is not None and cancel_event.is_set():
+                result.cancelled = True
+                result.error = "Abgebrochen"
+                say("[Malaz] Update abgebrochen — Bestand unverändert.")
+                return result
             if _compiles(content):
                 staged[subpath] = content
             else:

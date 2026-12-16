@@ -222,14 +222,15 @@ def resolve_active_yara_feed_dir(
 
 
 def _is_dir_writable(path: Path) -> bool:
-    """Return True if ``path`` can be created and written to by the current user."""
+    """Return True if ``path`` and its parent (for atomic staging/swap) are writable."""
     import tempfile
 
     try:
         path.mkdir(parents=True, exist_ok=True)
-        fd, probe = tempfile.mkstemp(prefix=".malaz-write-probe-", dir=str(path))
-        os.close(fd)
-        Path(probe).unlink(missing_ok=True)
+        for check_dir in (path, path.parent):
+            fd, probe = tempfile.mkstemp(prefix=".malaz-write-probe-", dir=str(check_dir))
+            os.close(fd)
+            Path(probe).unlink(missing_ok=True)
         return True
     except PermissionError:
         return False

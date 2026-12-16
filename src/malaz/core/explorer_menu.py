@@ -220,12 +220,13 @@ def _check_path_chars(raw_text: str) -> None:
 
 def _validate_exe_path(exe_path: Path | str) -> Path:
     """Strictly validate ``exe_path`` before writing into HKCU shell commands."""
-    raw = str(exe_path or "").strip()
+    raw_input = "" if exe_path is None else str(exe_path)
+    _check_path_chars(raw_input)
+    raw = raw_input.strip()
     if not raw:
         raise ValueError("Kein Pfad zu Malaz.exe angegeben.")
     if is_unc_or_device_path(raw):
         raise ValueError("Netzwerk- oder Gerätepfade (UNC) sind für das Kontextmenü unzulässig.")
-    _check_path_chars(raw)
 
     path = Path(raw)
     if path.suffix.lower() != ".exe":
@@ -311,8 +312,14 @@ def get_explorer_menu_status(*, backend: RegistryBackend | None = None) -> Explo
 
     has_file = bool(file_cmd)
     has_dir = bool(dir_cmd)
+    has_orphan = any((file_label, dir_label, file_msm, dir_msm, file_icon, dir_icon))
     if not has_file and not has_dir:
-        return ExplorerMenuStatus(supported=True, registered=False)
+        return ExplorerMenuStatus(
+            supported=True,
+            registered=False,
+            inconsistent=has_orphan,
+            label=file_label or dir_label,
+        )
 
     file_exe = _extract_command_exe(file_cmd)
     dir_exe = _extract_command_exe(dir_cmd)

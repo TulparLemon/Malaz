@@ -10,6 +10,7 @@ zero-rescan handoff ("Details in Malaz öffnen") into ``MainWindow``.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThreadPool, Signal
@@ -58,7 +59,10 @@ def _extract_drl_author(ind: Indicator) -> str:
     for line in ind.detail.splitlines():
         stripped = line.strip()
         if stripped.startswith("Autor:"):
-            return stripped.split(":", 1)[1].strip()[:80]
+            val = stripped.split(":", 1)[1]
+            # generic_pipeline appends " | Treffer: ..." on the same line as Autor.
+            val = val.split(" | Treffer:", 1)[0].strip()
+            return val[:80]
     return ""
 
 
@@ -486,7 +490,7 @@ class QuickScanPopup(QWidget):
             res = results[0]
             incomplete = result_is_incomplete(res)
             state = visual_state(res.risk_level, incomplete)
-            if quick_result.cancelled and state == "ok":
+            if notes and state == "ok":
                 state = "unk"
             self.score_ring.set_score(res.score, state)
             self.verdict_label.setText(self._state_headline(state, lang=lang))
@@ -649,12 +653,20 @@ class QuickScanPopup(QWidget):
         self._position_bottom_right()
 
     def closeEvent(self, event) -> None:
-        if self._worker is not None and self._running:
-            self._worker.cancel()
-            if not self._pool.waitForDone(_CLOSE_WAIT_MS):
-                from ..procio import request_hard_shutdown
+        if self._worker is not None:
+            with suppress(Exception):
+                self._worker.signals.progress.disconnect(self._on_progress)
+            with suppress(Exception):
+                self._worker.signals.status.disconnect(self._on_status)
+            with suppress(Exception):
+                self._worker.signals.finished.disconnect(self._on_finished)
+            if self._running:
+                self._worker.cancel()
+                if not self._pool.waitForDone(_CLOSE_WAIT_MS):
+                    from ..procio import request_hard_shutdown
 
-                request_hard_shutdown()
-                self._pool.waitForDone(_CLOSE_WAIT_MS)
-            self._running = False
+                    request_hard_shutdown()
+                    self._pool.waitForDone(_CLOSE_WAIT_MS)
+                self._running = False
+            self._worker = None
         super().closeEvent(event)

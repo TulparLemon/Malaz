@@ -313,6 +313,7 @@ class MainWindow(QMainWindow):
         self._results: list[ScanResult] = []
         self._batch_truncated = False
         self._batch_incomplete_notes: list[str] = []
+        self._last_quick_result: QuickScanResult | None = None
         self._startup_timers: list[QTimer] = []
         self._status_filter = "all"
         self._last_page_before_options = _PAGE_EMPTY
@@ -1126,6 +1127,8 @@ class MainWindow(QMainWindow):
             for p in paths:
                 self.table.add_pending_path(p)
 
+        self._batch_incomplete_notes = []
+        self._last_quick_result = None
         self._clear_result_panes()
         self._scan_cancelled = False
         self.table.mark_pending_as_scanning()
@@ -1288,6 +1291,8 @@ class MainWindow(QMainWindow):
     def _reset_result_view(self) -> None:
         self._results = []
         self._batch_truncated = False
+        self._batch_incomplete_notes = []
+        self._last_quick_result = None
         self._truncation_banner.hide()
         self.table.clear()
         self.summary.update_results([])
@@ -1483,7 +1488,7 @@ class MainWindow(QMainWindow):
             self._btn_opts_done.hide()
 
     def _show_batch_overview(self) -> None:
-        if not self._results:
+        if not self._results and not self._batch_incomplete_notes:
             return
         self.summary.update_results(
             self._results,
@@ -1504,7 +1509,9 @@ class MainWindow(QMainWindow):
     def _leave_options(self) -> None:
         if self._pages.currentIndex() != _PAGE_OPTIONS:
             return
-        if self._last_page_before_options == _PAGE_BATCH and self._results:
+        if self._last_page_before_options == _PAGE_BATCH and (
+            self._results or self._batch_incomplete_notes
+        ):
             self._show_batch_overview()
         elif self.table.currentItem() is not None:
             self._on_selection_changed(self.table.currentItem())
@@ -1675,6 +1682,11 @@ class MainWindow(QMainWindow):
         self._refresh_sidebar_actions()
         self._update_filter_counts()
         self.table.retranslate()
+        if self._last_quick_result is not None:
+            self._batch_incomplete_notes = build_completeness_notes(
+                self._last_quick_result, lang=lang
+            )
+            self.summary._last_incomplete_notes = list(self._batch_incomplete_notes)
         self.summary.retranslate()
         self.detail_view.retranslate()
         self.options_view.retranslate()
@@ -1883,6 +1895,8 @@ class MainWindow(QMainWindow):
         self._results = []
         self._scan_cancelled = bool(quick_result.cancelled)
         self._batch_truncated = bool(quick_result.truncated)
+        self._last_quick_result = quick_result
+        self._truncation_banner.hide()
         self._clear_result_panes()
 
         for res in quick_result.results:

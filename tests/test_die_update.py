@@ -103,7 +103,7 @@ def test_opener_has_no_forbidden_handlers() -> None:
     opener = die_update.build_die_opener()
     handler_types = tuple(type(h) for h in opener.handlers)
     assert urllib.request.HTTPSHandler in handler_types
-    assert set(opener.handle_open.keys()) == {"https"}
+    assert set(opener.handle_open.keys()) == {"https", "unknown"}
     assert urllib.request.HTTPHandler not in handler_types
     assert urllib.request.FTPHandler not in handler_types
     assert urllib.request.FileHandler not in handler_types
@@ -394,3 +394,15 @@ def test_die_scanner_user_dir_pin_fail_closed_and_cache_invalidation(
     res_tampered = scanner.scan_path(sample)
     assert res_tampered.scanned is False
     assert "fail-closed" in (res_tampered.skipped_reason or "")
+
+
+def test_build_die_opener_rejects_non_https_schemes_fail_closed() -> None:
+    opener = die_update.build_die_opener()
+    for bad_url in (
+        "http://127.0.0.1/die.zip",
+        "ftp://github.com/die.zip",
+        "file:///C:/Windows/win.ini",
+        "data:text/plain,hello",
+    ):
+        with pytest.raises(urllib.error.URLError):
+            opener.open(bad_url)

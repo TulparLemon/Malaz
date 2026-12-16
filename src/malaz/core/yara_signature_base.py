@@ -285,6 +285,11 @@ def update_signature_base_rules(
         # (the original file names) keep duplicate rule names legal.
         staged: dict[str, bytes] = {}
         for name, content in candidates:
+            if cancel_event is not None and cancel_event.is_set():
+                result.cancelled = True
+                result.error = "Abgebrochen"
+                say("[Malaz] Update abgebrochen — Bestand unverändert.")
+                return result
             if _compiles(content):
                 staged[name] = content
             else:
@@ -398,13 +403,7 @@ def _write_attribution(
 
 def describe_install() -> list[str]:
     """Human-readable state of the installed feed (CLI ``--status``)."""
-    from .yara_engine import has_yara_feed_files
-
-    user_sb = config.USER_YARA_FEEDS_DIR / "signature_base"
-    if has_yara_feed_files(user_sb):
-        target_dir = resolve_active_yara_feed_dir("signature_base")
-    else:
-        target_dir = config.YARA_SIGNATURE_BASE_DIR
+    target_dir = resolve_active_yara_feed_dir("signature_base")
     lines = [f"Verzeichnis: {target_dir}"]
     if not target_dir.is_dir():
         lines.append("Status:      nicht installiert (keine Regel-Dateien).")

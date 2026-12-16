@@ -164,3 +164,19 @@ def test_resolve_menu_executable_never_returns_python_exe(
 
     built = _make_fake_exe(tmp_path / "dist" / "Malaz-Standalone" / "Malaz.exe")
     assert explorer_menu.resolve_menu_executable() == built
+
+
+def test_validate_exe_path_rejects_trailing_control_chars(tmp_path: Path) -> None:
+    exe = _make_fake_exe(tmp_path / "Malaz.exe")
+    for suffix in ("\r\n", "\n", "\r", "\t", "\x00"):
+        with pytest.raises(ValueError):
+            explorer_menu._validate_exe_path(str(exe) + suffix)
+
+
+def test_orphan_shell_key_without_command_is_reported_inconsistent() -> None:
+    backend = explorer_menu.InMemoryRegistryBackend(supported=True)
+    backend.write_sz(explorer_menu.FILE_SHELL_SUBKEY, "", "Mit Malaz prüfen")
+    st = explorer_menu.get_explorer_menu_status(backend=backend)
+    assert st.supported is True
+    assert st.registered is False
+    assert st.inconsistent is True

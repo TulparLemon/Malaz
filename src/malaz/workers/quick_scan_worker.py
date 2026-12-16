@@ -100,15 +100,17 @@ class QuickScanWorker(QRunnable):
                 continue
 
             if stat.S_ISREG(st.st_mode):
-                total_discovered += 1
-                if len(discovered) < self.max_files:
-                    discovered.append(str(path))
-                else:
-                    truncated = True
-                    break
+                if not truncated:
+                    total_discovered += 1
+                    if len(discovered) < self.max_files:
+                        discovered.append(str(path))
+                    else:
+                        truncated = True
             elif stat.S_ISDIR(st.st_mode):
                 if len(self.targets) == 1 and idx == 0:
                     target_kind = "dir"
+                if truncated:
+                    continue
                 for dirpath, dirnames, filenames in os.walk(
                     path, topdown=True, onerror=_on_walk_error, followlinks=False
                 ):
@@ -139,9 +141,6 @@ class QuickScanWorker(QRunnable):
                         break
             else:
                 io_errors += 1
-
-            if truncated:
-                break
 
         return (
             discovered,

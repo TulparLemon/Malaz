@@ -290,8 +290,7 @@ def test_quick_scan_worker_caps_files_and_records_missing_paths(tmp_path: Path) 
     assert len(qr.results) == 2
     assert qr.truncated is True
     assert qr.cancelled is False
-    assert qr.missing_paths == () or str(missing) in qr.missing_paths
-    # Note: because truncation occurred inside folder before missing was visited, also test missing first:
+    assert qr.missing_paths == (str(missing),)
     worker2 = QuickScanWorker([str(missing), str(folder)], dispatcher=disp, max_files=2)
     collected2: list[QuickScanResult] = []
     worker2.signals.finished.connect(collected2.append)
@@ -300,3 +299,66 @@ def test_quick_scan_worker_caps_files_and_records_missing_paths(tmp_path: Path) 
     assert qr2.missing_paths == (str(missing),)
     assert qr2.truncated is True
     assert len(qr2.results) == 2
+
+
+def test_extract_drl_author_strips_matched_strings_suffix() -> None:
+    from malaz.gui.quick_scan_popup import _extract_drl_author
+
+    ind = Indicator(
+        rule_id="YARA_sigbase_rule",
+        title="Rule hit",
+        detail="Malware family rule\nAutor: Florian Roth | Treffer: $s1, $s2",
+        severity=Severity.HIGH,
+        weight=40,
+        source="yara",
+    )
+    assert _extract_drl_author(ind) == "Florian Roth"
+
+
+def test_single_file_with_io_errors_never_displays_green(qapp, tmp_path: Path) -> None:
+    clean = ScanResult(path=str(tmp_path / "clean.txt"), score=0, risk_level=RiskLevel.GREEN)
+    qr = QuickScanResult(results=(clean,), target_kind="file", io_errors=1, total_discovered=1)
+    popup = QuickScanPopup([clean.path], auto_start=False)
+    try:
+        popup.show_quick_result(qr)
+        assert "GRÜN" not in popup.verdict_label.text()
+        assert "GREEN" not in popup.verdict_label.text()
+        assert not popup.incomplete_banner.isHidden()
+    finally:
+        popup.close()
+
+
+def test_mainwindow_handoff_clears_notes_and_displays_zero_result_missing(qapp, tmp_path: Path) -> None:
+    from malaz.gui.main_window import _PAGE_BATCH, MainWindow
+    from malaz.i18n import set_language
+
+    disp = Dispatcher(
+        av_scanner=WindowsDefenderScanner(enabled=False),
+        clam_scanner=ClamAVScanner(enabled=False),
+    )
+    mw = MainWindow(dispatcher=disp)
+    try:
+        # 1. Zero scanned files + missing_paths must still show _PAGE_BATCH with banner
+        qr_missing = QuickScanResult(
+            results=(),
+            target_kind="file",
+            missing_paths=(str(tmp_path / "missing.exe"),),
+        )
+        mw.load_precomputed_results(qr_missing)
+        assert mw._pages.currentIndex() == _PAGE_BATCH
+        assert not mw.summary._trunc_banner.isHidden()
+
+        # Live language switch retranslates the handed-off completeness banner
+        set_language("en")
+        mw.retranslate()
+        assert "not found" in mw.summary._trunc_lbl.text().lower()
+        set_language("de")
+        mw.retranslate()
+
+        # 2. Clearing the list removes stale quick-scan incomplete notes
+        mw._on_clear()
+        assert mw._batch_incomplete_notes == []
+        assert mw._last_quick_result is None
+        assert mw.summary._trunc_banner.isHidden()
+    finally:
+        mw.close()

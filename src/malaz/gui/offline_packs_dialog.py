@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from contextlib import suppress
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
 from PySide6.QtWidgets import (
@@ -421,9 +422,24 @@ class OfflinePacksDialog(QDialog):
     def last_result(self) -> OfflinePacksResult | None:
         return self._last_result
 
-    def closeEvent(self, event) -> None:
+    def _cancel_and_drain(self) -> None:
+        if self._worker is not None:
+            with suppress(Exception):
+                self._worker.signals.line.disconnect(self._on_log_line)
+            with suppress(Exception):
+                self._worker.signals.progress.disconnect(self._on_progress)
+            with suppress(Exception):
+                self._worker.signals.finished.disconnect(self._on_finished)
         if self._running:
             self._cancel_event.set()
             self._pool.waitForDone(_DIALOG_CLOSE_WAIT_MS)
             self._running = False
+        self._worker = None
+
+    def reject(self) -> None:
+        self._cancel_and_drain()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._cancel_and_drain()
         super().closeEvent(event)
