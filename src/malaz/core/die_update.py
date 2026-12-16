@@ -15,6 +15,7 @@ import errno
 import hashlib
 import hmac
 import io
+import logging
 import os
 import shutil
 import ssl
@@ -33,7 +34,11 @@ from pathlib import Path
 from .. import config
 from ..security.safe_extract import is_safe_member_name
 from .atomicwrite import path_lock, replace_tree
-from .toolpath import is_path_reparse_or_symlink
+from .toolpath import (
+    has_reparse_point_in_ancestry,
+    is_path_reparse_or_symlink,
+    which_absolute,
+)
 from .yara_engine import UpdateCancelledError
 
 _STREAM_CHUNK_BYTES = 65536
@@ -60,11 +65,102 @@ class DieUpdateResult:
     lines: list[str] = field(default_factory=list)
 
 
+log = logging.getLogger(__name__)
+
+# Process-local verification cache for user-installed diec.exe: keyed by
+# (normcase_path, st_size, st_mtime_ns, expected_pin) so folder quick-scans do
+# not re-hash the 8 MB binary 250 times while immediately invalidating on any
+# size/mtime/pin change.
+_USER_DIEC_CACHE: dict[tuple[str, int, int, str], bool] = {}
+_USER_DIEC_LOCK = threading.Lock()
+
+
 def is_valid_sha256_hex(value: str | None) -> bool:
     """Return True iff ``value`` is a non-empty 64-character ASCII hex digest."""
     if not value or len(value) != 64:
         return False
     return all(ch in "0123456789abcdefABCDEF" for ch in value)
+
+
+def clear_user_diec_cache() -> None:
+    """Clear the process-local verification cache (for tests)."""
+    with _USER_DIEC_LOCK:
+        _USER_DIEC_CACHE.clear()
+
+
+def is_in_user_die_dir(binary: Path) -> bool:
+    """Return True when ``binary`` resides inside ``config.DIE_USER_DIR``."""
+    try:
+        user_root = os.path.normcase(os.path.abspath(str(config.DIE_USER_DIR)))
+        bin_abs = os.path.normcase(os.path.abspath(str(binary)))
+        return bin_abs == user_root or bin_abs.startswith(user_root + os.sep)
+    except OSError:
+        return False
+
+
+def verify_user_diec(path: Path) -> bool:
+    """Verify pinned SHA-256 and reparse-point safety of ``DIE_USER_DIR/diec.exe``."""
+    expected = (config.DIE_DIEC_EXE_SHA256 or "").strip().lower()
+    if not is_valid_sha256_hex(expected):
+        return False
+    if is_path_reparse_or_symlink(path) or has_reparse_point_in_ancestry(
+        path, stop_at=config.USER_DATA_DIR
+    ):
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    cache_key = (
+        os.path.normcase(os.path.abspath(str(path))),
+        st.st_size,
+        st.st_mtime_ns,
+        expected,
+    )
+    with _USER_DIEC_LOCK:
+        cached = _USER_DIEC_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                h.update(chunk)
+    except OSError:
+        return False
+    ok = hmac.compare_digest(h.hexdigest(), expected)
+    with _USER_DIEC_LOCK:
+        if len(_USER_DIEC_CACHE) > 32:
+            _USER_DIEC_CACHE.clear()
+        _USER_DIEC_CACHE[cache_key] = ok
+    return ok
+
+
+def locate_diec_binary(
+    *, which_fn: Callable[[str], Path | None] | None = None
+) -> Path | None:
+    """Locate a usable ``diec.exe`` (system install -> verified user dir -> PATH)."""
+    for candidate in config.DIE_CANDIDATES:
+        path = Path(candidate)
+        if path.is_file():
+            return path
+    user_exe = config.DIE_USER_DIR / "diec.exe"
+    if user_exe.is_file():
+        if verify_user_diec(user_exe):
+            return user_exe
+        log.warning(
+            "User-installed diec.exe at %s failed SHA-256 / path verification — skipping (fail-closed)",
+            user_exe,
+        )
+    lookup = which_absolute if which_fn is None else which_fn
+    for name in ("diec", "diec.exe"):
+        found = lookup(name)
+        if found:
+            return Path(found)
+    return None
 
 
 def validate_die_url(url: str) -> str:

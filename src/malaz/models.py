@@ -495,9 +495,10 @@ class QuickScanResult:
     """Complete outcome of an Explorer ``--quick-scan`` run.
 
     Carries every completeness signal (``truncated``, ``io_errors``,
-    ``missing_paths``, ``cancelled``) alongside the individual ``ScanResult``
-    objects so both ``QuickScanPopup`` and ``MainWindow.load_precomputed_results``
-    preserve Malaz's completeness invariant without re-scanning.
+    ``skipped_links``, ``missing_paths``, ``cancelled``) alongside the individual
+    ``ScanResult`` objects so both ``QuickScanPopup`` and
+    ``MainWindow.load_precomputed_results`` preserve Malaz's completeness
+    invariant without re-scanning.
     """
 
     results: tuple[ScanResult, ...]
@@ -507,6 +508,7 @@ class QuickScanResult:
     missing_paths: tuple[str, ...] = ()
     cancelled: bool = False
     total_discovered: int = 0
+    skipped_links: int = 0
 
 
 TYPE_LABELS: dict[str, str] = {

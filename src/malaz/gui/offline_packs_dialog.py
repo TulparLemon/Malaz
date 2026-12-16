@@ -321,6 +321,9 @@ class OfflinePacksDialog(QDialog):
         selected = self.selected_pack_ids()
         if self._running or not selected:
             return
+        if self._worker is not None:
+            self._pool.waitForDone(_DIALOG_CLOSE_WAIT_MS)
+            self._worker = None
         self._running = True
         self._cancel_event.clear()
         for chk in self._checkboxes.values():
@@ -430,11 +433,17 @@ class OfflinePacksDialog(QDialog):
                 self._worker.signals.progress.disconnect(self._on_progress)
             with suppress(Exception):
                 self._worker.signals.finished.disconnect(self._on_finished)
-        if self._running:
+            if self._running:
+                self._cancel_event.set()
+            # Always wait for the dedicated pool to finish unwinding run()
+            # before dropping the last Python reference to self._worker.
+            self._pool.waitForDone(_DIALOG_CLOSE_WAIT_MS)
+            self._running = False
+            self._worker = None
+        elif self._running:
             self._cancel_event.set()
             self._pool.waitForDone(_DIALOG_CLOSE_WAIT_MS)
             self._running = False
-        self._worker = None
 
     def reject(self) -> None:
         self._cancel_and_drain()

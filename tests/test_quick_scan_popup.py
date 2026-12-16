@@ -362,3 +362,184 @@ def test_mainwindow_handoff_clears_notes_and_displays_zero_result_missing(qapp, 
         assert mw.summary._trunc_banner.isHidden()
     finally:
         mw.close()
+
+
+def test_is_symlink_or_junction_allows_onedrive_cloud_but_blocks_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import stat
+    from types import SimpleNamespace
+
+    from malaz.core import toolpath
+
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    cloud_file = tmp_path / "cloud_doc.pdf"
+    junction_dir = tmp_path / "junction_dir"
+    win_symlink = tmp_path / "win_link.txt"
+    posix_symlink = tmp_path / "posix_link.txt"
+
+    fake_stats = {
+        os.path.normcase(str(cloud_file)): SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o644,
+            st_file_attributes=reparse_attr,
+            st_reparse_tag=0x9000101A,  # IO_REPARSE_TAG_CLOUD_1 (OneDrive Files On-Demand)
+        ),
+        os.path.normcase(str(junction_dir)): SimpleNamespace(
+            st_mode=stat.S_IFDIR | 0o755,
+            st_file_attributes=reparse_attr,
+            st_reparse_tag=0xA0000003,  # IO_REPARSE_TAG_MOUNT_POINT
+        ),
+        os.path.normcase(str(win_symlink)): SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o644,
+            st_file_attributes=reparse_attr,
+            st_reparse_tag=0xA000000C,  # IO_REPARSE_TAG_SYMLINK
+        ),
+        os.path.normcase(str(posix_symlink)): SimpleNamespace(
+            st_mode=stat.S_IFLNK | 0o777,
+            st_file_attributes=0,
+            st_reparse_tag=0,
+        ),
+    }
+    monkeypatch.setattr(os, "lstat", lambda p: fake_stats[os.path.normcase(str(p))])
+
+    # OneDrive cloud placeholder is scanned (NOT a symlink/junction), while strict
+    # install-path guard is_path_reparse_or_symlink still rejects all reparse points.
+    assert toolpath.is_symlink_or_junction(cloud_file) is False
+    assert toolpath.is_path_reparse_or_symlink(cloud_file) is True
+
+    # Real symlinks and NTFS junctions are caught by is_symlink_or_junction.
+    assert toolpath.is_symlink_or_junction(junction_dir) is True
+    assert toolpath.is_symlink_or_junction(win_symlink) is True
+    assert toolpath.is_symlink_or_junction(posix_symlink) is True
+
+
+def test_quick_scan_worker_scans_cloud_files_and_surfaces_skipped_links(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import stat
+    from types import SimpleNamespace
+
+    from malaz.gui.main_window import MainWindow
+
+    folder = tmp_path / "onedrive_folder"
+    folder.mkdir()
+    cloud_file = folder / "invoice.txt"
+    cloud_file.write_text("clean cloud document", encoding="utf-8")
+    link_file = folder / "linked.txt"
+    link_file.write_text("target", encoding="utf-8")
+    junc_dir = folder / "junction_sub"
+    junc_dir.mkdir()
+    (junc_dir / "nested.txt").write_text("must not descend", encoding="utf-8")
+
+    real_lstat = os.lstat
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    cloud_key = os.path.normcase(str(cloud_file))
+    link_key = os.path.normcase(str(link_file))
+    junc_key = os.path.normcase(str(junc_dir))
+
+    def _mock_lstat(p):
+        key = os.path.normcase(str(p))
+        if key == cloud_key:
+            return SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644,
+                st_file_attributes=reparse_attr,
+                st_reparse_tag=0x9000101A,  # IO_REPARSE_TAG_CLOUD_1
+            )
+        if key == link_key:
+            return SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o644,
+                st_file_attributes=reparse_attr,
+                st_reparse_tag=0xA000000C,  # IO_REPARSE_TAG_SYMLINK
+            )
+        if key == junc_key:
+            return SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o755,
+                st_file_attributes=reparse_attr,
+                st_reparse_tag=0xA0000003,  # IO_REPARSE_TAG_MOUNT_POINT
+            )
+        return real_lstat(p)
+
+    monkeypatch.setattr(os, "lstat", _mock_lstat)
+
+    disp = Dispatcher(
+        av_scanner=WindowsDefenderScanner(enabled=False),
+        clam_scanner=ClamAVScanner(enabled=False),
+    )
+    worker = QuickScanWorker([str(folder)], dispatcher=disp)
+    collected: list[QuickScanResult] = []
+    worker.signals.finished.connect(collected.append)
+    worker.run()
+
+    assert len(collected) == 1
+    qr = collected[0]
+    assert [Path(r.path).name for r in qr.results] == ["invoice.txt"]
+    assert qr.skipped_links == 2
+
+    # §3.1: Folder with skipped symlinks/junctions MUST NOT appear as GRÜN/GREEN
+    popup = QuickScanPopup([str(folder)], auto_start=False)
+    try:
+        popup.show_quick_result(qr)
+        assert "GRÜN" not in popup.verdict_label.text()
+        assert "GREEN" not in popup.verdict_label.text()
+        assert not popup.incomplete_banner.isHidden()
+        assert "2" in popup.incomplete_label.text()
+    finally:
+        popup.close()
+
+    # Folder containing ONLY skipped links (0 scanned files) also never shows GRÜN
+    popup_only_links = QuickScanPopup([str(folder)], auto_start=False)
+    try:
+        popup_only_links.show_quick_result(
+            QuickScanResult(results=(), target_kind="dir", skipped_links=1)
+        )
+        assert "GRÜN" not in popup_only_links.verdict_label.text()
+        assert not popup_only_links.incomplete_banner.isHidden()
+    finally:
+        popup_only_links.close()
+
+    # MainWindow handoff also preserves skipped_links completeness banner
+    mw = MainWindow(dispatcher=disp)
+    try:
+        mw.load_precomputed_results(qr)
+        assert not mw.summary._trunc_banner.isHidden()
+        assert "2" in mw.summary._trunc_lbl.text()
+    finally:
+        mw.close()
+
+
+def test_quick_scan_popup_close_event_drains_pool_even_after_on_finished(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3: closing right after _on_finished must still waitForDone before dropping _worker."""
+    popup = QuickScanPopup(["dummy.pdf"], auto_start=False)
+    events: list[str] = []
+
+    class _DummySignals:
+        class _Sig:
+            def disconnect(self, _slot) -> None:
+                pass
+
+        progress = _Sig()
+        status = _Sig()
+        finished = _Sig()
+
+    class _DummyWorker:
+        signals = _DummySignals()
+
+        def cancel(self) -> None:
+            events.append("worker.cancel")
+
+    def _fake_wait(ms: int) -> bool:
+        assert popup._worker is not None
+        events.append(f"pool.wait({ms})")
+        return True
+
+    monkeypatch.setattr(popup._pool, "waitForDone", _fake_wait)
+    popup._worker = _DummyWorker()  # type: ignore[assignment]
+    popup._running = False  # Simulates _on_finished having already flipped _running=False
+    popup.close()
+
+    assert events == ["pool.wait(2000)"]
+    assert popup._worker is None

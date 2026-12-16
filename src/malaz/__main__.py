@@ -471,6 +471,27 @@ def _warn_ignored_options(args: argparse.Namespace, modus: str) -> None:
     glaubte, die Option sei aktiv. Eine Warnung auf stderr aendert das
     Ergebnis nicht, macht die Wirkungslosigkeit aber sichtbar (BUG-045).
     """
+    if modus == "quick_scan":
+        ignored = [
+            flag
+            for flag, active in (
+                ("--report", bool(getattr(args, "report", None))),
+                ("--csv", bool(getattr(args, "csv", None))),
+                ("--json", bool(getattr(args, "json", None))),
+                ("--static-only", bool(getattr(args, "static_only", False))),
+                ("--with-av", bool(getattr(args, "with_av", False))),
+                ("--no-remediate", bool(getattr(args, "no_remediate", False))),
+            )
+            if active
+        ]
+        if ignored:
+            print(
+                "Hinweis: Im --quick-scan-Modus werden folgende Optionen ignoriert: "
+                + ", ".join(ignored)
+                + " (nur DATEI-Argumente und optional --lang werden ausgewertet).",
+                file=sys.stderr,
+            )
+        return
     if modus not in ("cli", "evaluate") and args.report:
         print(
             "Hinweis: --report gilt nur im --cli/--evaluate-Modus und wird "

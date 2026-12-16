@@ -19,7 +19,7 @@ from PySide6.QtCore import QObject, QRunnable, Signal
 from .. import config
 from ..core.dispatcher import Dispatcher
 from ..core.scoring import compute_score
-from ..core.toolpath import is_path_reparse_or_symlink
+from ..core.toolpath import is_symlink_or_junction
 from ..i18n import pick
 from ..models import CAT_STRUCTURE, Indicator, QuickScanResult, ScanResult, Severity
 
@@ -70,11 +70,12 @@ class QuickScanWorker(QRunnable):
 
     def _discover_files(
         self,
-    ) -> tuple[list[str], Literal["file", "dir", "multi"], bool, int, list[str], int]:
+    ) -> tuple[list[str], Literal["file", "dir", "multi"], bool, int, list[str], int, int]:
         """Validate targets and walk directories safely off the GUI thread."""
         discovered: list[str] = []
         missing_paths: list[str] = []
         io_errors = 0
+        skipped_links = 0
         truncated = False
         total_discovered = 0
 
@@ -116,11 +117,14 @@ class QuickScanWorker(QRunnable):
                 ):
                     if self._cancelled.is_set():
                         break
-                    # Never descend into symlinks or Windows junctions/reparse points.
+                    # Never descend into symlinks or NTFS junctions (while still
+                    # scanning OneDrive Files On-Demand cloud placeholders normally).
+                    # Record every skipped link explicitly for the §3.1 invariant.
                     safe_dirs: list[str] = []
                     for dname in sorted(dirnames):
                         cand = Path(dirpath) / dname
-                        if is_path_reparse_or_symlink(cand):
+                        if is_symlink_or_junction(cand):
+                            skipped_links += 1
                             continue
                         safe_dirs.append(dname)
                     dirnames[:] = safe_dirs
@@ -129,7 +133,8 @@ class QuickScanWorker(QRunnable):
                         if self._cancelled.is_set():
                             break
                         fpath = Path(dirpath) / fname
-                        if is_path_reparse_or_symlink(fpath):
+                        if is_symlink_or_junction(fpath):
+                            skipped_links += 1
                             continue
                         total_discovered += 1
                         if len(discovered) < self.max_files:
@@ -149,6 +154,7 @@ class QuickScanWorker(QRunnable):
             io_errors,
             missing_paths,
             total_discovered,
+            skipped_links,
         )
 
     def run(self) -> None:
@@ -166,6 +172,7 @@ class QuickScanWorker(QRunnable):
             io_errors,
             missing_paths,
             total_discovered,
+            skipped_links,
         ) = self._discover_files()
 
         if self._cancelled.is_set():
@@ -178,6 +185,7 @@ class QuickScanWorker(QRunnable):
                     missing_paths=tuple(missing_paths),
                     cancelled=True,
                     total_discovered=total_discovered,
+                    skipped_links=skipped_links,
                 )
             )
             return
@@ -192,6 +200,7 @@ class QuickScanWorker(QRunnable):
                     missing_paths=tuple(missing_paths),
                     cancelled=False,
                     total_discovered=total_discovered,
+                    skipped_links=skipped_links,
                 )
             )
             return
@@ -266,5 +275,6 @@ class QuickScanWorker(QRunnable):
                 missing_paths=tuple(missing_paths),
                 cancelled=cancelled,
                 total_discovered=total_discovered,
+                skipped_links=skipped_links,
             )
         )

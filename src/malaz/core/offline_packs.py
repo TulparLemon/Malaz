@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import config
-from .die_update import install_die
+from .die_update import install_die, locate_diec_binary
 from .yara_engine import has_yara_feed_files, resolve_active_yara_feed_dir
 from .yara_signature_base import update_signature_base_rules
 from .yara_update import update_external_rules
@@ -60,10 +60,7 @@ class OfflinePacksResult:
 
 
 def _die_installed_path() -> Path | None:
-    from ..analysis.die import DieScanner
-
-    scanner = DieScanner(enabled=True)
-    return scanner.binary
+    return locate_diec_binary()
 
 
 def _yara_feed_installed_path(feed_name: str) -> Path | None:

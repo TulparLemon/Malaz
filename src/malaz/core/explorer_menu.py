@@ -43,6 +43,7 @@ FILE_COMMAND_SUBKEY = FILE_SHELL_SUBKEY + r"\command"
 DIR_COMMAND_SUBKEY = DIR_SHELL_SUBKEY + r"\command"
 
 _DISALLOWED_EXE_CHARS = frozenset('"%,\r\n\x00')
+_INVALID_VALUE_TYPE_SENTINEL = "\x00__MALAZ_NON_REG_SZ__"
 
 
 class RegistryBackend(Protocol):
@@ -73,7 +74,12 @@ class InMemoryRegistryBackend:
         return (subkey.strip("\\").lower(), value_name.lower())
 
     def read_value(self, subkey: str, value_name: str = "") -> str | None:
-        return self.values.get(self._norm(subkey, value_name))
+        key = self._norm(subkey, value_name)
+        if key not in self.values:
+            return None
+        if self.value_types.get(key, "REG_SZ") != "REG_SZ":
+            return _INVALID_VALUE_TYPE_SENTINEL
+        return self.values[key]
 
     def write_sz(self, subkey: str, value_name: str, data: str) -> None:
         if not self._supported:
@@ -107,7 +113,9 @@ class _WinRegBackend:
 
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_READ) as key:
-                val, _vtype = winreg.QueryValueEx(key, value_name)
+                val, vtype = winreg.QueryValueEx(key, value_name)
+                if vtype != winreg.REG_SZ:
+                    return _INVALID_VALUE_TYPE_SENTINEL
                 return str(val) if val is not None else None
         except FileNotFoundError:
             return None
@@ -310,6 +318,27 @@ def get_explorer_menu_status(*, backend: RegistryBackend | None = None) -> Explo
     file_icon = be.read_value(FILE_SHELL_SUBKEY, "Icon")
     dir_icon = be.read_value(DIR_SHELL_SUBKEY, "Icon")
 
+    raw_values = (
+        file_cmd,
+        dir_cmd,
+        file_label,
+        dir_label,
+        file_msm,
+        dir_msm,
+        file_icon,
+        dir_icon,
+    )
+    has_wrong_type = any(v == _INVALID_VALUE_TYPE_SENTINEL for v in raw_values)
+    if has_wrong_type:
+        file_cmd = None if file_cmd == _INVALID_VALUE_TYPE_SENTINEL else file_cmd
+        dir_cmd = None if dir_cmd == _INVALID_VALUE_TYPE_SENTINEL else dir_cmd
+        file_label = None if file_label == _INVALID_VALUE_TYPE_SENTINEL else file_label
+        dir_label = None if dir_label == _INVALID_VALUE_TYPE_SENTINEL else dir_label
+        file_msm = None if file_msm == _INVALID_VALUE_TYPE_SENTINEL else file_msm
+        dir_msm = None if dir_msm == _INVALID_VALUE_TYPE_SENTINEL else dir_msm
+        file_icon = None if file_icon == _INVALID_VALUE_TYPE_SENTINEL else file_icon
+        dir_icon = None if dir_icon == _INVALID_VALUE_TYPE_SENTINEL else dir_icon
+
     has_file = bool(file_cmd)
     has_dir = bool(dir_cmd)
     has_orphan = any((file_label, dir_label, file_msm, dir_msm, file_icon, dir_icon))
@@ -317,7 +346,7 @@ def get_explorer_menu_status(*, backend: RegistryBackend | None = None) -> Explo
         return ExplorerMenuStatus(
             supported=True,
             registered=False,
-            inconsistent=has_orphan,
+            inconsistent=has_orphan or has_wrong_type,
             label=file_label or dir_label,
         )
 
@@ -325,7 +354,7 @@ def get_explorer_menu_status(*, backend: RegistryBackend | None = None) -> Explo
     dir_exe = _extract_command_exe(dir_cmd)
     chosen_exe = file_exe or dir_exe
 
-    inconsistent = False
+    inconsistent = has_wrong_type
     if has_file != has_dir:
         inconsistent = True
     else:

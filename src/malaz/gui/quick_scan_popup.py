@@ -149,6 +149,16 @@ def build_completeness_notes(quick_result: QuickScanResult, *, lang: str) -> lis
                 lang=lang,
             )
         )
+    if quick_result.skipped_links > 0:
+        notes.append(
+            pick(
+                f"{quick_result.skipped_links} Symlink(s)/Verknüpfung(en) "
+                "aus Sicherheitsgründen übersprungen.",
+                f"{quick_result.skipped_links} symlink(s)/junction(s) skipped for safety.",
+                f"{quick_result.skipped_links} sembolik bağ/bağlantı güvenlik nedeniyle atlandı.",
+                lang=lang,
+            )
+        )
     if quick_result.missing_paths:
         notes.append(
             pick(
@@ -460,6 +470,24 @@ class QuickScanPopup(QWidget):
                         lang=lang,
                     )
                 )
+            elif quick_result.skipped_links > 0:
+                self.verdict_label.setText(
+                    pick(
+                        "Nur übersprungene Verknüpfungen im Ordner",
+                        "Only skipped symlinks/junctions in folder",
+                        "Klasörde yalnızca atlanan bağlantılar var",
+                        lang=lang,
+                    )
+                )
+                self.summary_label.setText(
+                    pick(
+                        "Symlinks/Junctions wurden aus Sicherheitsgründen nicht verfolgt — "
+                        "nicht als sicher einstufen.",
+                        "Symlinks/junctions were not followed for safety — do not treat as clean.",
+                        "Sembolik bağlar/bağlantılar güvenlik nedeniyle izlenmedi — temiz kabul etmeyin.",
+                        lang=lang,
+                    )
+                )
             else:
                 self.verdict_label.setText(
                     pick(
@@ -662,11 +690,14 @@ class QuickScanPopup(QWidget):
                 self._worker.signals.finished.disconnect(self._on_finished)
             if self._running:
                 self._worker.cancel()
-                if not self._pool.waitForDone(_CLOSE_WAIT_MS):
-                    from ..procio import request_hard_shutdown
+            # Always drain the dedicated pool before dropping self._worker:
+            # finished is delivered via QueuedConnection, so _on_finished can
+            # flip _running=False moments before the worker thread exits run().
+            if not self._pool.waitForDone(_CLOSE_WAIT_MS):
+                from ..procio import request_hard_shutdown
 
-                    request_hard_shutdown()
-                    self._pool.waitForDone(_CLOSE_WAIT_MS)
-                self._running = False
+                request_hard_shutdown()
+                self._pool.waitForDone(_CLOSE_WAIT_MS)
+            self._running = False
             self._worker = None
         super().closeEvent(event)

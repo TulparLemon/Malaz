@@ -53,6 +53,7 @@ def test_quick_scan_cli_rejects_conflicts_and_empty_files(argv: list[str]) -> No
 
 def test_quick_scan_double_dash_treats_option_like_names_as_files(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     received: list[tuple[list[str], str | None]] = []
 
@@ -63,12 +64,49 @@ def test_quick_scan_double_dash_treats_option_like_names_as_files(
     monkeypatch.setattr(main_mod, "run_quick_scan", _fake_run)
 
     assert main_mod.main(["--quick-scan", "--", "--cli"]) == 0
+    assert capsys.readouterr().err == ""
     assert main_mod.main(["--quick-scan", "--lang", "en", "--", "-weird-name"]) == 0
+    assert capsys.readouterr().err == ""
 
     assert received == [
         (["--cli"], None),
         (["-weird-name"], "en"),
     ]
+
+
+def test_warn_ignored_options_handles_quick_scan_explicitly(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    clean_args = argparse.Namespace(
+        files=["a.pdf"],
+        lang="en",
+        report=None,
+        csv=None,
+        json=None,
+        static_only=False,
+        with_av=False,
+        no_remediate=False,
+    )
+    main_mod._warn_ignored_options(clean_args, "quick_scan")
+    assert capsys.readouterr().err == ""
+
+    dirty_args = argparse.Namespace(
+        files=["a.pdf"],
+        lang=None,
+        report="out.html",
+        csv=None,
+        json=None,
+        static_only=True,
+        with_av=False,
+        no_remediate=False,
+    )
+    main_mod._warn_ignored_options(dirty_args, "quick_scan")
+    err = capsys.readouterr().err
+    assert "--quick-scan" in err
+    assert "--report" in err
+    assert "--static-only" in err
 
 
 def test_quick_scan_qlockfile_blocks_parallel_second_instance(

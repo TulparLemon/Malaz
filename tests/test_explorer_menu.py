@@ -180,3 +180,56 @@ def test_orphan_shell_key_without_command_is_reported_inconsistent() -> None:
     assert st.supported is True
     assert st.registered is False
     assert st.inconsistent is True
+
+
+def test_non_reg_sz_values_are_flagged_inconsistent(tmp_path: Path) -> None:
+    exe = _make_fake_exe(tmp_path / "Malaz.exe")
+    backend = explorer_menu.InMemoryRegistryBackend(supported=True)
+    explorer_menu.register_explorer_menu(exe, lang="de", backend=backend)
+
+    # Tamper only file command to REG_EXPAND_SZ -> registered=False, inconsistent=True
+    cmd_key = backend._norm(explorer_menu.FILE_COMMAND_SUBKEY, "")
+    backend.value_types[cmd_key] = "REG_EXPAND_SZ"
+    st_cmd = explorer_menu.get_explorer_menu_status(backend=backend)
+    assert st_cmd.registered is False
+    assert st_cmd.inconsistent is True
+
+    # Tamper ALL entries to REG_EXPAND_SZ -> still inconsistent=True, never clean/unregistered
+    for key in list(backend.value_types):
+        backend.value_types[key] = "REG_EXPAND_SZ"
+    st_all = explorer_menu.get_explorer_menu_status(backend=backend)
+    assert st_all.registered is False
+    assert st_all.inconsistent is True
+    assert st_all.label is None
+    assert st_all.command_path is None
+
+
+def test_winreg_backend_rejects_reg_expand_sz(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("Windows-only winreg test")
+    import winreg
+
+    class _FakeKey:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(winreg, "OpenKey", lambda *_a, **_kw: _FakeKey())
+
+    # REG_SZ accepted cleanly
+    monkeypatch.setattr(winreg, "QueryValueEx", lambda _k, _v: ("Mit Malaz prüfen", winreg.REG_SZ))
+    be = explorer_menu._WinRegBackend()
+    assert be.read_value(explorer_menu.FILE_SHELL_SUBKEY, "") == "Mit Malaz prüfen"
+
+    # REG_EXPAND_SZ rejected as invalid type sentinel (treated as inconsistent)
+    monkeypatch.setattr(
+        winreg, "QueryValueEx", lambda _k, _v: (r'"%TEMP%\evil.exe" "%1"', winreg.REG_EXPAND_SZ)
+    )
+    assert (
+        be.read_value(explorer_menu.FILE_COMMAND_SUBKEY, "")
+        == explorer_menu._INVALID_VALUE_TYPE_SENTINEL
+    )

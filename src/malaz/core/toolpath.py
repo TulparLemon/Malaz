@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 from pathlib import Path
 
 
@@ -49,10 +50,17 @@ def is_unc_or_device_path(raw: str | Path) -> bool:
     return s.startswith(("\\\\", "//", "\\/", "/\\"))
 
 
+# Windows reparse tags representing filesystem redirections only (symlinks &
+# NTFS junctions/mount points). Storage/sync reparse points such as OneDrive
+# Files On-Demand (IO_REPARSE_TAG_CLOUD*) are excluded so scanned user folders
+# work normally.
+_IO_REPARSE_TAG_MOUNT_POINT = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+_IO_REPARSE_TAG_SYMLINK = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
+_SYMLINK_OR_JUNCTION_TAGS = frozenset({_IO_REPARSE_TAG_MOUNT_POINT, _IO_REPARSE_TAG_SYMLINK})
+
+
 def is_path_reparse_or_symlink(path: Path) -> bool:
     """True when ``path`` is a symlink or a Windows reparse point (junction/symlink)."""
-    import stat
-
     try:
         st = os.lstat(path)
     except OSError:
@@ -62,6 +70,24 @@ def is_path_reparse_or_symlink(path: Path) -> bool:
     attrs = getattr(st, "st_file_attributes", 0)
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     return bool(attrs & reparse_flag)
+
+
+def is_symlink_or_junction(path: Path) -> bool:
+    """True when ``path`` is a symlink or a Windows NTFS junction/mount point.
+
+    Unlike :func:`is_path_reparse_or_symlink`, non-redirection Windows reparse
+    points such as OneDrive Files On-Demand cloud placeholders
+    (``IO_REPARSE_TAG_CLOUD*``) return ``False`` so scanned user folders are
+    not silently skipped.
+    """
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_tag = getattr(st, "st_reparse_tag", 0)
+    return bool(reparse_tag and reparse_tag in _SYMLINK_OR_JUNCTION_TAGS)
 
 
 def has_reparse_point_in_ancestry(path: Path, *, stop_at: Path | None = None) -> bool:

@@ -42,7 +42,7 @@ def test_offline_packs_status_partial_selection_and_partial_success(
         config, "YARA_SIGNATURE_BASE_DIR", tmp_path / "app" / "yara" / "signature_base"
     )
     monkeypatch.setattr(config, "DIE_CANDIDATES", ())
-    monkeypatch.setattr("malaz.analysis.die.which_absolute", lambda _n: None)
+    monkeypatch.setattr("malaz.core.die_update.which_absolute", lambda _n: None)
 
     statuses = offline_packs.get_offline_packs_status()
     assert len(statuses) == 3
@@ -317,3 +317,42 @@ def test_yara_update_cancels_during_compilation_loop(
     assert res.ok is False
     assert compiled_calls[0] == 1
     assert not (ext_dir / "bundle.yarc").exists()
+
+
+def test_offline_packs_dialog_drains_pool_even_after_on_finished(
+    qapp: QApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3: closing right after _on_finished must still waitForDone before dropping _worker."""
+    dlg = OfflinePacksDialog(
+        status_provider=lambda: [
+            offline_packs.OfflinePackInfo(offline_packs.PACK_ID_DIE, "MIT", 31.4, False),
+            offline_packs.OfflinePackInfo(offline_packs.PACK_ID_YARA_RL, "MIT", 4.0, True),
+            offline_packs.OfflinePackInfo(offline_packs.PACK_ID_YARA_SB, "DRL-1.1", 14.0, True),
+        ],
+    )
+    events: list[str] = []
+
+    class _DummySignals:
+        class _Sig:
+            def disconnect(self, _slot) -> None:
+                pass
+
+        line = _Sig()
+        progress = _Sig()
+        finished = _Sig()
+
+    class _DummyWorker:
+        signals = _DummySignals()
+
+    def _fake_wait(ms: int) -> bool:
+        assert dlg._worker is not None
+        events.append(f"wait({ms})")
+        return True
+
+    monkeypatch.setattr(dlg._pool, "waitForDone", _fake_wait)
+    dlg._worker = _DummyWorker()  # type: ignore[assignment]
+    dlg._running = False  # Simulates _on_finished having already flipped _running=False
+    dlg.close()
+
+    assert events == ["wait(3000)"]
+    assert dlg._worker is None

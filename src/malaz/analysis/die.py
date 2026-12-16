@@ -19,90 +19,31 @@ Security notes (see docs/SECURITY_MODEL.md):
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
-import logging
-import os
 import subprocess
-import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 from .. import config
-from ..core.die_update import is_valid_sha256_hex
-from ..core.toolpath import (
-    has_reparse_point_in_ancestry,
-    is_path_reparse_or_symlink,
-    which_absolute,
+from ..core.die_update import (
+    clear_user_diec_cache,
+    locate_diec_binary,
 )
+from ..core.die_update import (
+    is_in_user_die_dir as _is_in_user_die_dir,
+)
+from ..core.die_update import (
+    verify_user_diec as _verify_user_diec,
+)
+from ..core.toolpath import which_absolute
 from ..procio import decode_tool_output, run_tool, tool_output_truncated
 
-log = logging.getLogger(__name__)
-
-
-# Process-local verification cache for user-installed diec.exe: keyed by
-# (normcase_path, st_size, st_mtime_ns, expected_pin) so folder quick-scans do
-# not re-hash the 8 MB binary 250 times while immediately invalidating on any
-# size/mtime/pin change.
-_USER_DIEC_CACHE: dict[tuple[str, int, int, str], bool] = {}
-_USER_DIEC_LOCK = threading.Lock()
-
-
-def clear_user_diec_cache() -> None:
-    """Clear the process-local verification cache (for tests)."""
-    with _USER_DIEC_LOCK:
-        _USER_DIEC_CACHE.clear()
-
-
-def _is_in_user_die_dir(binary: Path) -> bool:
-    try:
-        user_root = os.path.normcase(os.path.abspath(str(config.DIE_USER_DIR)))
-        bin_abs = os.path.normcase(os.path.abspath(str(binary)))
-        return bin_abs == user_root or bin_abs.startswith(user_root + os.sep)
-    except OSError:
-        return False
-
-
-def _verify_user_diec(path: Path) -> bool:
-    """Verify pinned SHA-256 and reparse-point safety of ``DIE_USER_DIR/diec.exe``."""
-    expected = (config.DIE_DIEC_EXE_SHA256 or "").strip().lower()
-    if not is_valid_sha256_hex(expected):
-        return False
-    if is_path_reparse_or_symlink(path) or has_reparse_point_in_ancestry(
-        path, stop_at=config.USER_DATA_DIR
-    ):
-        return False
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return False
-    cache_key = (
-        os.path.normcase(os.path.abspath(str(path))),
-        st.st_size,
-        st.st_mtime_ns,
-        expected,
-    )
-    with _USER_DIEC_LOCK:
-        cached = _USER_DIEC_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    h = hashlib.sha256()
-    try:
-        with open(path, "rb") as fh:
-            while True:
-                chunk = fh.read(65536)
-                if not chunk:
-                    break
-                h.update(chunk)
-    except OSError:
-        return False
-    ok = hmac.compare_digest(h.hexdigest(), expected)
-    with _USER_DIEC_LOCK:
-        if len(_USER_DIEC_CACHE) > 32:
-            _USER_DIEC_CACHE.clear()
-        _USER_DIEC_CACHE[cache_key] = ok
-    return ok
+__all__ = [
+    "DieResult",
+    "DieScanner",
+    "clear_user_diec_cache",
+    "finding_risk",
+]
 
 
 @dataclass
@@ -131,23 +72,7 @@ class DieScanner:
         return self.enabled and self.binary is not None
 
     def _locate(self) -> Path | None:
-        for candidate in config.DIE_CANDIDATES:
-            path = Path(candidate)
-            if path.is_file():
-                return path
-        user_exe = config.DIE_USER_DIR / "diec.exe"
-        if user_exe.is_file():
-            if _verify_user_diec(user_exe):
-                return user_exe
-            log.warning(
-                "User-installed diec.exe at %s failed SHA-256 / path verification — skipping (fail-closed)",
-                user_exe,
-            )
-        for name in ("diec", "diec.exe"):
-            found = which_absolute(name)
-            if found:
-                return Path(found)
-        return None
+        return locate_diec_binary(which_fn=which_absolute)
 
     def scan_path(self, path: Path | str) -> DieResult:
         """Run DIE on an existing file; returns structured findings."""
