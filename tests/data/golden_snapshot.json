@@ -349,9 +349,10 @@
     "rules": [
       "GEN_PS_ENCODED",
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 75,
+    "score": 100,
     "type": "ps1"
   },
   "malicious/cut_off.jpg": {
@@ -5328,9 +5329,10 @@
     "rules": [
       "GEN_LOLBIN_ABUSE",
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 85,
+    "score": 100,
     "type": "batch"
   },
   "v2/script_bitsadmin_5_cmd.cmd": {
@@ -5342,9 +5344,10 @@
     "rules": [
       "GEN_LOLBIN_ABUSE",
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 85,
+    "score": 100,
     "type": "batch"
   },
   "v2/script_bitsadmin_5_js.js": {
@@ -5398,9 +5401,10 @@
     "rules": [
       "GEN_LOLBIN_ABUSE",
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "YARA_Certutil_Decode_Abuse"
     ],
-    "score": 85,
+    "score": 100,
     "type": "batch"
   },
   "v2/script_certutil_2_cmd.cmd": {
@@ -5412,9 +5416,10 @@
     "rules": [
       "GEN_LOLBIN_ABUSE",
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "YARA_Certutil_Decode_Abuse"
     ],
-    "score": 85,
+    "score": 100,
     "type": "batch"
   },
   "v2/script_certutil_2_js.js": {
@@ -5538,9 +5543,10 @@
     "rules": [
       "GEN_PS_CRADLE",
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 90,
+    "score": 100,
     "type": "batch"
   },
   "v2/script_ps_cradle_1_cmd.cmd": {
@@ -5552,9 +5558,10 @@
     "rules": [
       "GEN_PS_CRADLE",
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 90,
+    "score": 100,
     "type": "batch"
   },
   "v2/script_ps_cradle_1_js.js": {
@@ -5566,9 +5573,10 @@
     "rules": [
       "GEN_PS_CRADLE",
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 90,
+    "score": 100,
     "type": "js"
   },
   "v2/script_ps_cradle_1_ps1.ps1": {
@@ -5580,9 +5588,10 @@
     "rules": [
       "GEN_PS_CRADLE",
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 90,
+    "score": 100,
     "type": "ps1"
   },
   "v2/script_ps_cradle_1_vbs.vbs": {
@@ -5594,9 +5603,10 @@
     "rules": [
       "GEN_PS_CRADLE",
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 90,
+    "score": 100,
     "type": "vbs"
   },
   "v2/script_ps_encoded_0_bat.bat": {
@@ -5642,9 +5652,10 @@
     "risk": "RED",
     "rules": [
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 60,
+    "score": 85,
     "type": "ps1"
   },
   "v2/script_ps_encoded_0_vbs.vbs": {
@@ -5859,10 +5870,11 @@
     "risk": "RED",
     "rules": [
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "SVG_SCRIPT",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 80,
+    "score": 100,
     "type": "xml"
   },
   "v2/svg_script_1.svg": {
@@ -5870,10 +5882,11 @@
     "risk": "RED",
     "rules": [
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "SVG_SCRIPT",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 80,
+    "score": 100,
     "type": "xml"
   },
   "v2/svg_script_2.svg": {
@@ -5881,10 +5894,11 @@
     "risk": "RED",
     "rules": [
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "SVG_SCRIPT",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 80,
+    "score": 100,
     "type": "xml"
   },
   "v2/svg_script_3.svg": {
@@ -5892,10 +5906,11 @@
     "risk": "RED",
     "rules": [
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "SVG_SCRIPT",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 80,
+    "score": 100,
     "type": "xml"
   },
   "v2/svg_script_4.svg": {
@@ -5903,10 +5918,11 @@
     "risk": "RED",
     "rules": [
       "GEN_SUSPICIOUS_STRINGS",
+      "SCRIPT_ML_HIGH",
       "SVG_SCRIPT",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 80,
+    "score": 100,
     "type": "xml"
   },
   "v2/swf_0.swf": {

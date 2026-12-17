@@ -43,7 +43,7 @@ When a suspicious invoice, job application, USB file, or email attachment lands 
   - **Executables (`PE` / `ELF` / `Mach-O`):** Header/section anomalies, RWX sections, overlays, Authenticode metadata, suspicious imports/strings, plus optional local **Detect It Easy** (`diec.exe`) and **capa** integration.
   - **Images & Media:** Magic-byte vs. extension mismatch (`GEN_FORMAT_MISMATCH`), appended payloads past PNG `IEND` / JPEG `EOI`, HEIC/AVIF box bounds, and EXIF inspection.
   - **Archives & Containers:** Recursive bounded inspection of `ZIP`, `TAR`/`GZIP`/`BZIP2`/`XZ`, and (via local 7-Zip CLI) `7z`, `RAR`, `CAB`, and `ISO`, hardened against Zip-Slip, junctions, and decompression bombs.
-  - **Generic & Scripts:** Vectorized Shannon entropy, bundled YARA rules (`rules/yara/malaz_*.yar`), local SHA-256/URL/domain/CIDR blocklists, `.lnk` shortcut target/argument parsing, `.rtf`, and `.swf`.
+  - **Generic & Scripts:** Offline Pure-NumPy Script & HTML ML (`rules/models/script_ml_v1.npz`, GPL-3.0-or-later, `SCRIPT_ML_HIGH`/`SCRIPT_ML_SUSPICIOUS` across `js`/`ps1`/`vbs`/`hta`/`batch`/`html`/`svg`), vectorized Shannon entropy, bundled YARA rules (`rules/yara/malaz_*.yar`), local SHA-256/URL/domain/CIDR blocklists, `.lnk` shortcut target/argument parsing, `.rtf`, and `.swf`.
 - **Multi-Engine Local Orchestration:** Runs on-demand **Windows Defender** (`MpCmdRun.exe`), **ClamAV** (`clamdscan` / `clamscan`), and **YARA** side by side with per-engine status cards (`clean` / `threat` / `unchecked`).
 - **Completeness Invariant (*"Unchecked is Never Clean"*):** Missing parsers, skipped stages, password-protected archives, size caps, or timeouts never silently pass as `GREEN`; incomplete inspections surface explicitly in the verdict badge, folder overview, detail pane, CLI exit code, and exported reports.
 - **Large Files up to 2 GB:** Files up to 64 MB are buffered in memory; files between 64 MB and 2 GB stream in 8 MB chunks for SHA-256, entropy, YARA, and raw-byte IOCs while passing file paths to ZIP/PDF/AV stages and an 8 MB prefix to deep parsers.
@@ -109,7 +109,7 @@ python -m pytest -q --basetemp=.pytest-tmp\local
 | [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) | Windows Authenticode signing policy, team roles, artifact scope (`Malaz.exe`), and privacy declaration (SignPath Foundation) |
 | [docs/RELEASING.md](docs/RELEASING.md) | Maintainer release pipeline: locked GitHub Actions tag builds, tag-tree parity gates, and OpenPGP signing |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and security hardening summary starting at `v1.0.0` |
-| [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | Developer workflow, architecture gates, 560-file golden snapshot, 68/68 mutations, and fuzzing |
+| [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | Developer workflow, architecture gates, 560-file golden snapshot, 72/72 mutations, and fuzzing |
 
 ---
 

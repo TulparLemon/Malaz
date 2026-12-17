@@ -66,10 +66,12 @@ def _isolate_user_threat_intel(tmp_path_factory, monkeypatch):
     from malaz.core import explorer_menu
     from malaz.core.pdf_ml import clear_pdf_ml_cache
     from malaz.core.pe_ml import clear_pe_ml_model_cache
+    from malaz.core.script_ml import clear_script_ml_cache
 
     clear_user_diec_cache()
     clear_pe_ml_model_cache()
     clear_pdf_ml_cache()
+    clear_script_ml_cache()
     monkeypatch.setattr(
         explorer_menu,
         "_active_backend",

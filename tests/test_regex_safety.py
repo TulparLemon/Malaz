@@ -57,6 +57,7 @@ _MODULES = (
     "core/qr_scan.py",
     "core/ember_common_features.py",
     "core/pe_ml_features.py",
+    "core/script_ml_features.py",
     "security/escaping.py",
 )
 
@@ -175,6 +176,7 @@ def test_pattern_scan_covers_the_attacker_facing_modules():
         "pipelines/generic_pipeline.py",
         "pipelines/pdf_pipeline.py",
         "pipelines/pdf_streams.py",
+        "core/script_ml_features.py",
     }
     missing = required - covered
     assert not missing, f"nicht geprüfte Module: {sorted(missing)}"

@@ -404,24 +404,31 @@ def test_tree_ref_rejects_internal_and_non_ascii_paths(tmp_path):
 
 
 def test_release_gate_validates_bundled_ml_model_and_license(tmp_path):
-    """Spec 023: rules/models/ must contain pinned PE+PDF <=3MiB .npz models + Apache-2.0 license."""
+    """Spec 024: rules/models/ must contain pinned PE+PDF+Script <=3MiB .npz models + both licenses."""
     root = tmp_path / "pkg"
     models = root / "rules" / "models"
     models.mkdir(parents=True)
     (models / "pe_ember2024_v1.npz").write_bytes(b"PK\x03\x04" + b"\x00" * 32)
-    # Missing second model & license -> blocked
+    # Missing remaining models & licenses -> blocked
     findings_incomplete = check_release.scan_directory(root)
-    assert any(f.kind == "ml-model-license-missing" for f in findings_incomplete)
+    assert sum(1 for f in findings_incomplete if f.kind == "ml-model-license-missing") == 2
     assert any(f.kind == "ml-model-count" for f in findings_incomplete)
 
-    # Both expected models + license -> passes non-require check
+    # All 3 expected models + both license files -> passes non-require check
     (models / "pdf_ember2024_v1.npz").write_bytes(b"PK\x03\x04" + b"\x01" * 32)
+    (models / "script_ml_v1.npz").write_bytes(b"PK\x03\x04" + b"\x02" * 32)
     (models / "LICENSE-Apache-2.0-EMBER2024.txt").write_text("Apache-2.0", encoding="utf-8")
+    # Missing LICENSE-Script-ML.txt alone still blocks
+    findings_no_script_lic = check_release.scan_directory(root)
+    assert [f.path for f in findings_no_script_lic if f.kind == "ml-model-license-missing"] == [
+        "rules/models/LICENSE-Script-ML.txt"
+    ]
+    (models / "LICENSE-Script-ML.txt").write_text("GPL-3.0-or-later", encoding="utf-8")
     assert check_release.scan_directory(root) == []
 
-    # --require-ml-model enforces exact pinned SHA-256 on dummy bytes -> mismatch!
+    # --require-ml-model enforces exact pinned SHA-256 on dummy bytes -> 3 mismatches!
     findings_pin = check_release.scan_directory(root, require_ml_model=True)
-    assert sum(1 for f in findings_pin if f.kind == "ml-model-sha256-mismatch") == 2
+    assert sum(1 for f in findings_pin if f.kind == "ml-model-sha256-mismatch") == 3
 
     # Extra unexpected .npz -> blocked
     (models / "extra.npz").write_bytes(b"PK\x03\x04")
@@ -450,13 +457,16 @@ def test_release_gate_decoy_npz_cannot_mask_tampered_model_pin(tmp_path):
 
     pe_bytes = (malaz_config.RULES_DIR / "models" / "pe_ember2024_v1.npz").read_bytes()
     pdf_bytes = (malaz_config.RULES_DIR / "models" / "pdf_ember2024_v1.npz").read_bytes()
+    script_bytes = (malaz_config.RULES_DIR / "models" / "script_ml_v1.npz").read_bytes()
 
     root = tmp_path / "pkg"
     models = root / "rules" / "models"
     models.mkdir(parents=True)
     (models / "pe_ember2024_v1.npz").write_bytes(pe_bytes)
     (models / "pdf_ember2024_v1.npz").write_bytes(b"TAMPERED_PDF_MODEL")
+    (models / "script_ml_v1.npz").write_bytes(script_bytes)
     (models / "LICENSE-Apache-2.0-EMBER2024.txt").write_text("Apache-2.0", encoding="utf-8")
+    (models / "LICENSE-Script-ML.txt").write_text("GPL-3.0-or-later", encoding="utf-8")
     decoy = root / "zz_decoy"
     decoy.mkdir()
     (decoy / "pdf_ember2024_v1.npz").write_bytes(pdf_bytes)
@@ -470,7 +480,9 @@ def test_release_gate_decoy_npz_cannot_mask_tampered_model_pin(tmp_path):
     with zipfile.ZipFile(zip_path, "w") as zf:
         zf.writestr("pkg/rules/models/pe_ember2024_v1.npz", pe_bytes)
         zf.writestr("pkg/rules/models/pdf_ember2024_v1.npz", b"TAMPERED_PDF_MODEL")
+        zf.writestr("pkg/rules/models/script_ml_v1.npz", script_bytes)
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
+        zf.writestr("pkg/rules/models/LICENSE-Script-ML.txt", "GPL-3.0-or-later")
         zf.writestr("pkg/zz_decoy/pdf_ember2024_v1.npz", pdf_bytes)
 
     zip_findings = check_release.scan_archive(zip_path, require_ml_model=True)
@@ -484,7 +496,9 @@ def test_release_gate_decoy_npz_cannot_mask_tampered_model_pin(tmp_path):
         zf.writestr("pkg/rules/models/pe_ember2024_v1.npz", pe_bytes)
         zf.writestr("pkg/rules/models/pdf_ember2024_v1.npz", pdf_bytes)
         zf.writestr("rules/models/pdf_ember2024_v1.npz", b"TAMPERED_DUP")
+        zf.writestr("pkg/rules/models/script_ml_v1.npz", script_bytes)
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
+        zf.writestr("pkg/rules/models/LICENSE-Script-ML.txt", "GPL-3.0-or-later")
     dup_findings = check_release.scan_archive(dup_zip, require_ml_model=True)
     assert any(f.kind == "ml-model-duplicate" for f in dup_findings)
 
@@ -534,6 +548,7 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
 
     pe_bytes = (malaz_config.RULES_DIR / "models" / "pe_ember2024_v1.npz").read_bytes()
     pdf_bytes = (malaz_config.RULES_DIR / "models" / "pdf_ember2024_v1.npz").read_bytes()
+    script_bytes = (malaz_config.RULES_DIR / "models" / "script_ml_v1.npz").read_bytes()
     oversized = b"\x00" * (check_release._ML_MODEL_MAX_BYTES + 4096)
     target_entry = "pkg/rules/models/pdf_ember2024_v1.npz"
 
@@ -542,7 +557,9 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("pkg/rules/models/pe_ember2024_v1.npz", pe_bytes)
         zf.writestr(target_entry, oversized)
+        zf.writestr("pkg/rules/models/script_ml_v1.npz", script_bytes)
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
+        zf.writestr("pkg/rules/models/LICENSE-Script-ML.txt", "GPL-3.0-or-later")
     _patch_zip_entry_header(zip_path, target_entry, 100)
 
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -561,7 +578,9 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
     with zipfile.ZipFile(hdr_mismatch_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("pkg/rules/models/pe_ember2024_v1.npz", pe_bytes)
         zf.writestr(target_entry, pdf_bytes)
+        zf.writestr("pkg/rules/models/script_ml_v1.npz", script_bytes)
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
+        zf.writestr("pkg/rules/models/LICENSE-Script-ML.txt", "GPL-3.0-or-later")
     _patch_zip_entry_header(hdr_mismatch_zip, target_entry, 100)
 
     hdr_req_kinds = {
@@ -579,7 +598,9 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
     with zipfile.ZipFile(prefix_bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("pkg/rules/models/pe_ember2024_v1.npz", pe_bytes)
         zf.writestr(target_entry, pdf_bytes + oversized)
+        zf.writestr("pkg/rules/models/script_ml_v1.npz", script_bytes)
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
+        zf.writestr("pkg/rules/models/LICENSE-Script-ML.txt", "GPL-3.0-or-later")
     _patch_zip_entry_header(
         prefix_bomb_zip,
         target_entry,
@@ -597,7 +618,9 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
     with zipfile.ZipFile(bad_crc_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("pkg/rules/models/pe_ember2024_v1.npz", pe_bytes)
         zf.writestr(target_entry, pdf_bytes)
+        zf.writestr("pkg/rules/models/script_ml_v1.npz", script_bytes)
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
+        zf.writestr("pkg/rules/models/LICENSE-Script-ML.txt", "GPL-3.0-or-later")
     _patch_zip_entry_header(bad_crc_zip, target_entry, len(pdf_bytes), new_crc=0xDEADBEEF)
     bad_crc_kinds = {
         f.kind for f in check_release.scan_archive(bad_crc_zip, require_ml_model=True)
@@ -609,7 +632,9 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
     valid_entries = [
         ("rules/models/pe_ember2024_v1.npz", 1024),
         ("rules/models/pdf_ember2024_v1.npz", 1024),
+        ("rules/models/script_ml_v1.npz", 1024),
         ("rules/models/LICENSE-Apache-2.0-EMBER2024.txt", 128),
+        ("rules/models/LICENSE-Script-ML.txt", 128),
     ]
     missing_sha_findings = check_release._check_ml_model_entries(
         valid_entries, require_model=True
@@ -620,6 +645,7 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
     assert missing_sha_paths == {
         "rules/models/pe_ember2024_v1.npz",
         "rules/models/pdf_ember2024_v1.npz",
+        "rules/models/script_ml_v1.npz",
     }
 
     # 6. Oversized entry already reported via ml-model-size is not duplicated as ml-model-sha256-missing.
@@ -627,11 +653,16 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
     oversized_entries = [
         ("rules/models/pe_ember2024_v1.npz", 1024),
         ("rules/models/pdf_ember2024_v1.npz", check_release._ML_MODEL_MAX_BYTES + 1),
+        ("rules/models/script_ml_v1.npz", 1024),
         ("rules/models/LICENSE-Apache-2.0-EMBER2024.txt", 128),
+        ("rules/models/LICENSE-Script-ML.txt", 128),
     ]
     oversized_findings = check_release._check_ml_model_entries(
         oversized_entries,
         require_model=True,
-        npz_sha256={"pe_ember2024_v1.npz": pinned["pe_ember2024_v1.npz"]},
+        npz_sha256={
+            "pe_ember2024_v1.npz": pinned["pe_ember2024_v1.npz"],
+            "script_ml_v1.npz": pinned["script_ml_v1.npz"],
+        },
     )
     assert [f.kind for f in oversized_findings] == ["ml-model-size"]

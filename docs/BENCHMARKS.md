@@ -27,7 +27,7 @@ The block below is generated and verified automatically by `python scripts/run_c
 - **Profile:** `deterministic_static_only` (offline, no external AV/CLI subprocesses)
 - **Active engines:** `static_pipelines`, `yara_builtin`
 - **Intentionally disabled/pinned engines:** `windows_defender`, `clamav`, `7zip`, `die`, `capa`, `user_threat_intel_feeds`
-- **Registered mutation checks:** 68 (verified separately in CI via `scripts/check_tests_bite.py`)
+- **Registered mutation checks:** 72 (verified separately in CI via `scripts/check_tests_bite.py`)
 
 | Synthetic Corpus | Files | RED | YELLOW | GREEN | Crashes | Unexpected Incomplete | Key Rates (denominator = all files) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -188,3 +188,25 @@ The bundled PDF-ML model (`rules/models/pdf_ember2024_v1.npz`, **0.296 MiB**, 33
 | `challenge` (`file_type == "PDF"`) | **805** (0 / 805) | - | - | - | **37.27%** (300 / 805) | **37.27%** |
 
 - **Golden Snapshot & Scoring Calibration:** On the 560-file static golden snapshot (`scripts/make_golden_snapshot.py --check`), `PDF_ML_HIGH` (`weight=35`, never solo `RED`) + `PDF_LURE_IMAGE_LINK` (`weight=25`, mutually exclusive with `PDF_FULLPAGE_PHISHING_LINK`) lifted 38 malicious PDF fixtures with **0 / 164 benign drift**.
+
+### 5.7 Offline Script & HTML ML Engine (Pure-NumPy GBDT, `DET-007b`)
+
+The bundled Script & HTML ML model (`rules/models/script_ml_v1.npz`, **0.026 MiB** / 27,301 bytes, 164 trees, `t_med = 0.721054`, `t_high = 0.738488`, SHA-256 `4b25c42a8d7fe068c3f4a360df63866ac526ab385479a9e22c48c63393ac7fd0`, license `GPL-3.0-or-later` via `rules/models/LICENSE-Script-ML.txt`) is trained strictly offline via `scripts/train_script_ml_model.py` over **160 deterministic features** (`src/malaz/core/script_ml_features.py`, 7 canonical classes: `js`, `ps1`, `vbs`, `hta`, `batch`, `html`, `svg`; bounded `256 KiB + 64 KiB` Head+Tail window, identical train/serve deobfuscation path, URL/IP/Blob masking before MurmurHash3) and executed through the shared Pure-NumPy GBDT engine (`src/malaz/core/gbdt_ml.py`, `src/malaz/core/script_ml.py`, `src/malaz/pipelines/script_ml_stage.py`).
+
+- **Zero-leakage, 100% SPDX-clean & air-gapped training data:**
+  - **Malicious vectors:** Extracted strictly inside the air-gapped Windows analyzer VM into a 5-member numeric-only `.npz` (`allow_pickle=False`, zero strings, zero SHA-256 prefixes; `N = 393` scripts across `178` disjoint clusters, SHA-256 prefix `0ed6446ba3a31018`, 100% out-of-sample relative to all `271` `mb-1k-scripts` dev+test samples).
+  - **Hard-Benign OSS scripts (`scripts/build_script_clean_set.py`):** `3,193` audited permissive OSS scripts (`MIT`/`Apache-2.0`/`BSD-2-Clause`/`BSD-3-Clause`/`ISC`/`PSF-2.0`; zero proprietary Windows OS files, zero overlap with `clean-vb100-v2`), vendor-group-disjoint `60% / 25% / 15%` split (`1,916` train / `798` + `93` `clean-cal-v1` + `24` `corpus_v2` = `915` calibration / `479` unburned Hard-Benign holdout).
+- **5-fold group-disjoint CV, ablation, calibration & parity:**
+  - **5-fold GroupKFold CV (160 dims, Block 1-5):** `ROC-AUC = 0.96890 +/- 0.03148` (`std <= 0.05`), `PR-AUC = 0.86127`.
+  - **Ablation (68 dims, Block 1-4):** `ROC-AUC = 0.96585 +/- 0.03877`, `PR-AUC = 0.85250` (Block 5 hashed tokens/bigrams adds `+0.00305` ROC-AUC, `+0.00876` PR-AUC, and reduces fold std by `-0.00728`).
+  - **Calibration (`915` benign / `79` malicious):** `ROC-AUC = 0.97626`, `max_cal_benign_prob = 0.65132`, `0 / 915` FP at `t_high` and `t_med`, `0` RED escalations at `t_med`, `TPR@t_high = 53.16%`, `TPR@t_med = 54.43%`.
+  - **LightGBM vs. Pure-NumPy parity:** `3.192e-16` maximum absolute difference (`<= 1e-6`).
+- **Unburned Hard-Benign holdout (`479` vendor-disjoint OSS scripts):** **`0 / 479` FP at `t_high`** (`0.00%`, 95% Clopper-Pearson CI `[0.00%, 0.77%]`), `0 / 479` at `t_med` (`0.00%`, `0` RED FP).
+- **Golden Snapshot (`scripts/make_golden_snapshot.py --check`):** `SCRIPT_ML_HIGH` (`MEDIUM/25`, never solo `RED`) + `SCRIPT_ML_SUSPICIOUS` (`LOW/15`) lifted 16 malicious script/SVG fixtures with **0 / 164 benign drift**.
+- **Unburned `clean-vb100-v2` single-shot evaluation (fresh Nuitka `Malaz.exe`, `--static-only`, `730.6 s`):** **`0 / 1,010` RED FP** (`0.00%`, 95% Clopper-Pearson CI `[0.00%, 0.36%]`), `5 / 1,010` YELLOW (`0.50%`, `+0.00 pp` Script-ML delta), **`0 / 200` real-script RED FP** (`0.00%`, CP95 `[0.00%, 1.83%]`; `199` GREEN / `1` pre-existing `GEN_SUSPICIOUS_STRINGS` YELLOW), `0` `SCRIPT_ML_HIGH`, `0` `SCRIPT_ML_SUSPICIOUS`, `0` `SCRIPT_ML_SKIPPED`, `0` `SCRIPT_ML_UNAVAILABLE`, `0` unexpected unchecked.
+- **Out-of-sample live-malware evaluation (`mb-1k-scripts`, 271 completely unseen MalwareBazaar scripts = 156 `dev` + 115 blind `test`, commit `3664986`, air-gapped Windows 11 24H2 KVM analyzer VM, `0 / 107` benign `RED` FP across both profiles):**
+
+| Profile | `dev` Split (`156` unseen scripts, `>= YELLOW` / `RED`) | `dev` Benign `RED` FP | Blind Holdout `--blind-gate --split test` (`115` unseen scripts) |
+| :--- | ---: | ---: | :--- |
+| `static_only` | `101/156 (64.7%, RED 73)` -> **`110/156 (70.5%, RED 91, +18 RED)`** | **0 / 107 (0.0%)** | **`passed: true`** (`recall_red_pp: +19.13 pp`, `fp_red_pp: 0.0`, `delta_unchecked: 0`, `SCRIPT_ML_HIGH` fired `102x`) |
+| `full_offline` | `113/156 (72.4%, RED 96)` -> **`120/156 (76.9%, RED 100, +7 beyond Defender+ClamAV+YARA+DIE)`** | **0 / 107 (0.0%)** | **`passed: true`** (`recall_red_pp: +3.48 pp`, `fp_red_pp: 0.0`, `delta_unchecked: -5`, `SCRIPT_ML_HIGH` fired `92x`) |

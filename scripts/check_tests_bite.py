@@ -999,6 +999,60 @@ MUTATIONS: tuple[Mutation, ...] = (
             "Bild-Koeder-Phishing-PDFs mit externem Link."
         ),
     ),
+    Mutation(
+        name="script-ml-sha256-pin-aus",
+        file="src/malaz/core/script_ml.py",
+        old=(
+            '    """TOCTOU-hardened, integrity-pinned loader for ``script_ml_*.npz``."""\n'
+            "    target = model_path if model_path is not None else config.SCRIPT_ML_MODEL_PATH\n"
+            "    pin = (\n"
+            "        expected_sha256 if expected_sha256 is not None else SCRIPT_ML_MODEL_SHA256\n"
+            "    ).strip().lower()"
+        ),
+        new=(
+            '    """TOCTOU-hardened, integrity-pinned loader for ``script_ml_*.npz``."""\n'
+            "    target = model_path if model_path is not None else config.SCRIPT_ML_MODEL_PATH\n"
+            '    pin = __import__("hashlib").sha256(target.read_bytes()).hexdigest().lower()'
+        ),
+        test="tests/test_script_ml.py::test_script_ml_tampered_sha256_returns_unavailable",
+        why=(
+            "Spec 024 (#69): ohne SHA-256-Integritaetspin wuerde eine manipulierte "
+            "script_ml_v1.npz-Datei still akzeptiert statt SCRIPT_ML_UNAVAILABLE zu melden."
+        ),
+    ),
+    Mutation(
+        name="script-ml-high-threshold-aus",
+        file="src/malaz/pipelines/script_ml_stage.py",
+        old='    if outcome.band == "high":',
+        new='    if False and outcome.band == "high":',
+        test="tests/test_script_ml.py::test_script_ml_scoring_truth_table",
+        why=(
+            "Spec 024 (#70): ohne SCRIPT_ML_HIGH-Emission verliert das Offline-Script-ML-"
+            "Modell seinen Triage-Beitrag auf boesartigen Skripten und HTML/SVG-Dateien."
+        ),
+    ),
+    Mutation(
+        name="script-ml-skipped-incomplete-aus",
+        file="src/malaz/models.py",
+        old='        "SCRIPT_ML_SKIPPED",\n        "SCRIPT_ML_UNAVAILABLE",',
+        new='        "SCRIPT_ML_UNAVAILABLE",',
+        test="tests/test_script_ml.py::test_script_ml_incomplete_rules_registered",
+        why=(
+            "Spec 024 (#71): ohne SCRIPT_ML_SKIPPED in _INCOMPLETE_RULES wuerde ein "
+            "uebersprungener Script-ML-Scan still als vollstaendig geprueft erscheinen."
+        ),
+    ),
+    Mutation(
+        name="script-ml-url-masking-aus",
+        file="src/malaz/core/script_ml_features.py",
+        old='    masked = _SCRIPT_URL_RX.sub(" __url__ ", text)',
+        new="    masked = text",
+        test="tests/test_script_ml.py::test_script_ml_url_masking_invariant",
+        why=(
+            "Spec 024 (#72): ohne URL-Maskierung vor MurmurHash3 koennte das Modell "
+            "auf konkrete URL-Hostnamen overfitten statt Strukturmerkmale zu lernen."
+        ),
+    ),
 )
 
 def _apply(text: str, mutation: Mutation) -> str | None:

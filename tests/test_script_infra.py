@@ -275,6 +275,28 @@ def test_smoke_build_rejects_pe_ml_unavailable_or_fp(tmp_path, monkeypatch, bad_
     assert smoke_build.main(["--exe", str(exe)]) == 1
 
 
+@pytest.mark.parametrize(
+    "bad_rule",
+    ["SCRIPT_ML_UNAVAILABLE", "SCRIPT_ML_SKIPPED", "SCRIPT_ML_HIGH", "SCRIPT_ML_SUSPICIOUS"],
+)
+def test_smoke_build_rejects_script_ml_unavailable_or_fp(tmp_path, monkeypatch, bad_rule):
+    """Spec 024: smoke_build must fail if benign JS probe emits Script-ML error/FP."""
+    exe = tmp_path / "Malaz.exe"
+    exe.write_bytes(b"stub")
+    monkeypatch.setattr(smoke_build, "make_pdf", lambda path: path.write_bytes(b"%PDF-1.7\n"))
+
+    def fake_run(command, **kwargs):
+        if "--version" in command:
+            return SimpleNamespace(returncode=0, stdout="2.1\n", stderr="")
+        target = str(command[-1])
+        if target.endswith("benign_probe.js"):
+            return SimpleNamespace(returncode=0, stdout=f"[GRÜN] {bad_rule}\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="[GRÜN] PDF_OBJSTM\n", stderr="")
+
+    monkeypatch.setattr(smoke_build.subprocess, "run", fake_run)
+    assert smoke_build.main(["--exe", str(exe)]) == 1
+
+
 def test_smoke_build_rejects_self_scan_crash_or_probe_nonzero_rc(tmp_path, monkeypatch):
     """Spec 021b: smoke_build must fail if self-scan crashes silently or PE probe exits nonzero."""
     exe = tmp_path / "Malaz.exe"

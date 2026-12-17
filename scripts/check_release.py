@@ -180,27 +180,41 @@ def _scan_file(path: Path, root: Path, *, source: bool) -> list[Finding]:
     return _scan_bytes(path.read_bytes(), rel, source=source)
 
 
-_ML_MODEL_LICENSE_REL = "rules/models/license-apache-2.0-ember2024.txt"
+_ML_MODEL_LICENSES: tuple[tuple[str, str, str], ...] = (
+    (
+        "rules/models/license-apache-2.0-ember2024.txt",
+        "rules/models/LICENSE-Apache-2.0-EMBER2024.txt",
+        "required Apache-2.0 license file for bundled EMBER2024 models is missing",
+    ),
+    (
+        "rules/models/license-script-ml.txt",
+        "rules/models/LICENSE-Script-ML.txt",
+        "required GPL-3.0-or-later license & provenance file for bundled Script-ML model is missing",
+    ),
+)
 _ML_MODEL_MAX_BYTES = 3 * 1024 * 1024
 _EXPECTED_ML_MODELS: frozenset[str] = frozenset(
     {
         "pe_ember2024_v1.npz",
         "pdf_ember2024_v1.npz",
+        "script_ml_v1.npz",
     }
 )
 
 
 def _pinned_ml_model_sha256s() -> dict[str, str]:
-    """Load pinned SHA-256 constants from runtime PE-ML and PDF-ML modules."""
+    """Load pinned SHA-256 constants from runtime PE-ML, PDF-ML, and Script-ML modules."""
     src_dir = str(Path(__file__).resolve().parent.parent / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
     from malaz.core.pdf_ml import PDF_ML_MODEL_SHA256
     from malaz.core.pe_ml import PE_ML_MODEL_SHA256
+    from malaz.core.script_ml import SCRIPT_ML_MODEL_SHA256
 
     return {
         "pe_ember2024_v1.npz": (PE_ML_MODEL_SHA256 or "").strip().lower(),
         "pdf_ember2024_v1.npz": (PDF_ML_MODEL_SHA256 or "").strip().lower(),
+        "script_ml_v1.npz": (SCRIPT_ML_MODEL_SHA256 or "").strip().lower(),
     }
 
 
@@ -313,14 +327,10 @@ def _check_ml_model_entries(
             )
         )
 
-    if not any(rel == _ML_MODEL_LICENSE_REL for _orig, rel, _sz in model_entries):
-        findings.append(
-            Finding(
-                "rules/models/LICENSE-Apache-2.0-EMBER2024.txt",
-                "ml-model-license-missing",
-                "required Apache-2.0 license file for bundled EMBER2024 models is missing",
-            )
-        )
+    present_rels = {rel for _orig, rel, _sz in model_entries}
+    for rel_lower, display_path, detail in _ML_MODEL_LICENSES:
+        if rel_lower not in present_rels:
+            findings.append(Finding(display_path, "ml-model-license-missing", detail))
 
     if require_model:
         pinned = _pinned_ml_model_sha256s()
@@ -572,7 +582,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--require-ml-model",
         action="store_true",
-        help="fail if pinned PE+PDF .npz models or Apache-2.0 license are missing/mismatched",
+        help="fail if pinned PE+PDF+Script .npz models or license files are missing/mismatched",
     )
     parser.add_argument("--history", action="store_true", help="scan sensitive blobs in Git history")
     parser.add_argument("--history-ref", help="scan sensitive blobs reachable from this Git ref")
