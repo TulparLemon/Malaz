@@ -617,6 +617,27 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--extract-script-features",
+        metavar="CORPUS_DIR",
+        default=None,
+        help=(
+            "Air-Gap-Labor: anonyme 160-Dim-Skript-Feature-Vektoren exportieren "
+            "(erfordert MALAZ_LAB_MODE=1, --manifest und --out)"
+        ),
+    )
+    parser.add_argument(
+        "--manifest",
+        metavar="MANIFEST.json",
+        default=None,
+        help="Korpus-Manifest fuer --extract-script-features (nur MALAZ_LAB_MODE=1)",
+    )
+    parser.add_argument(
+        "--out",
+        metavar="OUT.npz",
+        default=None,
+        help="Ziel-NPZ-Datei fuer --extract-script-features (nur MALAZ_LAB_MODE=1)",
+    )
+    parser.add_argument(
         "--lang",
         choices=("system", "de", "en", "tr"),
         default=None,
@@ -636,6 +657,53 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     config.ensure_dirs()
+
+    if args.extract_script_features is not None:
+        if os.environ.get("MALAZ_LAB_MODE") != "1":
+            print(
+                "FEHLER: --extract-script-features ist nur im isolierten Labor "
+                "erlaubt (erfordert Umgebungsvariable MALAZ_LAB_MODE=1).",
+                file=sys.stderr,
+            )
+            return 2
+        conflicting_extract = [
+            flag
+            for flag, active in (
+                ("--cli", bool(args.cli)),
+                ("--evaluate", bool(args.evaluate)),
+                ("--quick-scan", bool(args.quick_scan)),
+                ("--status", bool(args.status)),
+                ("--clamav-status", bool(args.clamav_status)),
+                ("--clamav-update-check", bool(args.clamav_update_check)),
+                ("--report", bool(args.report)),
+                ("--csv", bool(args.csv)),
+                ("--json", bool(args.json)),
+                ("--static-only", bool(args.static_only)),
+                ("--with-av", bool(args.with_av)),
+                ("--no-remediate", bool(args.no_remediate)),
+                ("DATEI", bool(args.files)),
+            )
+            if active
+        ]
+        if conflicting_extract:
+            parser.error(
+                "--extract-script-features ist nicht kombinierbar mit: "
+                + ", ".join(conflicting_extract)
+            )
+        if not args.manifest or not args.out:
+            parser.error(
+                "--extract-script-features erfordert --manifest <DATEI> und --out <NPZ>."
+            )
+        from .lab.script_ml_extract import run_extract_cli
+
+        return run_extract_cli(
+            Path(args.extract_script_features),
+            Path(args.manifest),
+            Path(args.out),
+        )
+
+    if args.manifest is not None or args.out is not None:
+        parser.error("--manifest und --out sind nur mit --extract-script-features erlaubt.")
 
     if args.quick_scan:
         conflicting = [

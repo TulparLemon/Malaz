@@ -61,6 +61,7 @@ from ..core.script_deobf import (
     deobfuscate_powershell,
     extract_vba_strings,
 )
+from ..core.script_ml_features import resolve_script_ml_route
 from ..core.suspicious_tokens import (
     SCRIPT_HIGH_SIGNAL_TOKENS as _SCRIPT_HIGH_SIGNAL_TOKENS,
 )
@@ -89,6 +90,7 @@ from ..models import (
     Severity,
 )
 from .base import Pipeline
+from .script_ml_stage import run_script_ml_stage
 
 # PowerShell download-cradle: a download primitive combined with an execution
 # primitive describes the classic "fetch & run" chain (both groups must match).
@@ -417,6 +419,14 @@ class GenericPipeline(Pipeline):
         indicators.extend(self._filename_ioc(ctx))
         indicators.extend(self._motw(ctx))
         indicators.extend(self._script_note(ctx))
+        route, script_kind = resolve_script_ml_route(
+            ctx.detected_type,
+            ctx.path.suffix.lower() if ctx.path.suffix else "",
+        )
+        if route == "generic" and script_kind is not None:
+            indicators.extend(
+                run_script_ml_stage(ctx, script_type=script_kind, source=self.name)
+            )
         if config.EMBEDDED_SIGNATURE_SCAN:
             indicators.extend(self._embedded_signatures(ctx))
         return indicators

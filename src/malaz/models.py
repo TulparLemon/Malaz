@@ -226,6 +226,8 @@ _INCOMPLETE_RULES = frozenset(
         "PE_ML_UNAVAILABLE",
         "PDF_ML_SKIPPED",
         "PDF_ML_UNAVAILABLE",
+        "SCRIPT_ML_SKIPPED",
+        "SCRIPT_ML_UNAVAILABLE",
         "HEIC_BOX_LIMIT",
         # Office
         "OFFICE_LIB_MISSING",

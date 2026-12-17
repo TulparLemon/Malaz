@@ -33,6 +33,7 @@ from ..core.js_deobf import (
 )
 from ..core.risky_types import RISKY_SUFFIXES
 from ..core.script_deobf import DeobfBudget
+from ..core.script_ml_features import resolve_script_ml_route
 from ..models import (
     CAT_CONTENT,
     CAT_IOC,
@@ -42,6 +43,7 @@ from ..models import (
     Severity,
 )
 from .base import Pipeline
+from .script_ml_stage import run_script_ml_stage
 
 _MAX_TAGS = 100_000
 _MAX_B64_CANDIDATES = 512
@@ -1358,6 +1360,16 @@ class WebContentPipeline(Pipeline):
             input_truncated=input_truncated,
         )
         indicators.extend(qr_scan.build_qr_indicators(self.name, qr_outcome))
+        # Offline Script & HTML ML runs exclusively at top-level (depth == 0).
+        route, script_kind = resolve_script_ml_route(
+            ctx.detected_type,
+            suffix,
+            is_svg=is_svg,
+        )
+        if route == "web" and script_kind is not None:
+            indicators.extend(
+                run_script_ml_stage(ctx, script_type=script_kind, source=self.name)
+            )
         return indicators
 
     def _analyze_text(
