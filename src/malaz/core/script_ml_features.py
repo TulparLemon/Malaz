@@ -835,14 +835,34 @@ def _count_api_clusters(
         if idx == 0 and "Function" in text:
             # Count bare JS Function(...) constructor calls case-sensitively
             # without counting benign lowercase function() declarations or
-            # double-counting "new Function(".
+            # double-counting "new Function(". Match the exact ASCII \bnew\s+
+            # condition of _API_CLUSTER_SPECS[0] in O(N) so Unicode JS whitespace
+            # (e.g. U+00A0 NBSP in ``new\u00a0Function(...)``) is never dropped
+            # between the two checks, non-word-boundary ``aNew Function(...)``
+            # is not suppressed, and >5 ASCII spaces do not double-count.
             bare_cnt = 0
+            prev_end = 0
             for m_idx, m in enumerate(_JS_FUNCTION_CTOR_RX.finditer(text), start=1):
                 if m_idx % _SCRIPT_ML_DEADLINE_STRIDE == 0 and _deadline_expired(deadline):
                     return counts, True
-                prefix = text[max(0, m.start() - 8) : m.start()].rstrip().lower()
-                if not prefix.endswith("new"):
+                k = m.start()
+                while k > prev_end and text[k - 1] in " \t\n\r\f\v":
+                    k -= 1
+                preceded_by_new = (
+                    k < m.start()
+                    and k >= 3
+                    and text[k - 3 : k].translate(_ASCII_LOWER_TABLE) == "new"
+                    and (
+                        k == 3
+                        or not (
+                            text[k - 4].isascii()
+                            and (text[k - 4].isalnum() or text[k - 4] == "_")
+                        )
+                    )
+                )
+                if not preceded_by_new:
                     bare_cnt += 1
+                prev_end = m.end()
             cnt += bare_cnt
         counts.append(cnt)
     return counts, False

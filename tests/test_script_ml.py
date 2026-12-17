@@ -617,6 +617,22 @@ def test_extract_script_features_cli_requires_lab_mode_and_disallows_conflicts(
         )
     assert exc_lang.value.code == 2
 
+    # Empty-string value option (--csv "") must also be rejected, not silently ignored
+    with pytest.raises(SystemExit) as exc_csv_empty:
+        cli.main(
+            [
+                "--extract-script-features",
+                str(corpus_dir),
+                "--manifest",
+                str(manifest_p),
+                "--out",
+                str(out_npz),
+                "--csv",
+                "",
+            ]
+        )
+    assert exc_csv_empty.value.code == 2
+
 
 def test_extract_script_features_strict_5member_schema_and_clustering(
     tmp_path: Path,
@@ -933,3 +949,31 @@ def test_unicode_expanding_lower_turkish_dotted_i_no_index_desync() -> None:
     counts_evasive, to_evasive = _count_api_clusters(evasive_bare, deadline=None)
     assert not to_evasive
     assert counts_evasive[0] == 1
+
+    # 6. Unicode JS whitespace (NBSP U+00A0 / LS U+2028) between new and Function(
+    #    is valid ECMAScript and must not fall through between ASCII \s and str.rstrip()
+    for ws_ch in ("\u00a0", "\u2028"):
+        counts_ws, to_ws = _count_api_clusters(
+            f"var f = new{ws_ch}Function('return 1');", deadline=None
+        )
+        assert not to_ws
+        assert counts_ws[0] == 1
+
+    # 7. >5 ASCII spaces must not double-count, and non-word-boundary suffix must not suppress
+    counts_wide, to_wide = _count_api_clusters(
+        "var f = new          Function('return 1');", deadline=None
+    )
+    assert not to_wide
+    assert counts_wide[0] == 1
+
+    counts_nonwb, to_nonwb = _count_api_clusters(
+        "aNew Function('return 1');", deadline=None
+    )
+    assert not to_nonwb
+    assert counts_nonwb[0] == 1
+
+    counts_nested, to_nested = _count_api_clusters(
+        "Function(new Function('return 1'));", deadline=None
+    )
+    assert not to_nested
+    assert counts_nested[0] == 2
