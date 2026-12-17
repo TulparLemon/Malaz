@@ -121,6 +121,7 @@ _SCRIPT_IPV4_RX = re.compile(
 )
 _VBS_CHR_CALL_RX = re.compile(r"\bchr[wb$]?\s*\(\s*(\d{1,5})\s*\)", re.IGNORECASE)
 _VBS_CONCAT_RX = re.compile(r'"\s*[&+]\s*"')
+_JS_FUNCTION_CTOR_RX = re.compile(r"(?<![A-Za-z0-9_$.])Function\s*\(", re.ASCII)
 
 _TOKEN_HASH_RX = re.compile(r"[a-z_][a-z0-9_]{1,31}")
 _STRUCT_LEXER_RX = re.compile(
@@ -134,7 +135,7 @@ _API_CLUSTER_SPECS: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
     # --- Exec / Shell (6) ---
     (
         ("eval", "function"),
-        re.compile(r"(?:\beval\s*\(|\bnew\s+function\b|\bfunction\s*\()", re.ASCII),
+        re.compile(r"(?:\beval\s*\(|\bnew\s+function\b)", re.ASCII),
     ),
     (
         ("wscript.shell", "createobject", "activexobject", "filesystemobject"),
@@ -218,7 +219,7 @@ _API_CLUSTER_SPECS: tuple[tuple[tuple[str, ...], re.Pattern[str]], ...] = (
         ),
     ),
     (
-        ("-windowstyle", "-w "),
+        ("-windowstyle", "-w"),
         re.compile(r"(?<![a-z0-9_])-(?:windowstyle\s+hidden|w\s+hidden|w\s+1)\b", re.ASCII),
     ),
     (
@@ -501,8 +502,8 @@ def _extract_web_scripts(
         deadline=deadline,
     )
     chunk_size = 32 * 1024
-    work = text[:_SCRIPT_ML_DEOBF_MAX_CHARS]
-    limit_hit = len(text) > _SCRIPT_ML_DEOBF_MAX_CHARS
+    work = text[:SCRIPT_ML_WINDOW_BYTES]
+    limit_hit = len(text) > SCRIPT_ML_WINDOW_BYTES
     try:
         for offset in range(0, len(work), chunk_size):
             if _deadline_expired(deadline):
@@ -681,7 +682,7 @@ def _count_api_clusters(
 ) -> tuple[list[int], bool]:
     low = text.lower()
     counts: list[int] = []
-    for needles, pat in _API_CLUSTER_SPECS:
+    for idx, (needles, pat) in enumerate(_API_CLUSTER_SPECS):
         if _deadline_expired(deadline):
             return counts, True
         if not any(needle in low for needle in needles):
@@ -690,6 +691,18 @@ def _count_api_clusters(
         cnt, timed_out = _count_regex_bounded(pat, low, deadline=deadline)
         if timed_out:
             return counts, True
+        if idx == 0 and "Function" in text:
+            # Count bare JS Function(...) constructor calls case-sensitively
+            # without counting benign lowercase function() declarations or
+            # double-counting "new Function(".
+            bare_cnt = 0
+            for m_idx, m in enumerate(_JS_FUNCTION_CTOR_RX.finditer(text), start=1):
+                if m_idx % _SCRIPT_ML_DEADLINE_STRIDE == 0 and _deadline_expired(deadline):
+                    return counts, True
+                prefix = low[max(0, m.start() - 8) : m.start()].rstrip()
+                if not prefix.endswith("new"):
+                    bare_cnt += 1
+            cnt += bare_cnt
         counts.append(cnt)
     return counts, False
 
@@ -870,30 +883,58 @@ def extract_script_ml_features(
 
     # ------------------------------------------------------------------ #
     # Deterministic Head + Tail text window (256 KiB + 64 KiB = 320 KiB)
+    # Detect UTF-16 BEFORE Head+Tail concatenation so a 1-byte newline never
+    # misaligns 2-byte UTF-16 code units in the 64 KiB tail.
     # ------------------------------------------------------------------ #
-    if byte_len <= SCRIPT_ML_WINDOW_BYTES:
-        window = data
-    else:
-        window = data[:SCRIPT_ML_HEAD_BYTES] + b"\n" + data[-SCRIPT_ML_TAIL_BYTES:]
-
-    utf16_decoded = decode_utf16_if_detected(window)
-    if utf16_decoded is None and len(window) >= 8:
-        probe = window[:256]
+    head_bytes = data[:SCRIPT_ML_HEAD_BYTES] if byte_len > SCRIPT_ML_WINDOW_BYTES else data
+    utf16_codec: str | None = None
+    if head_bytes.startswith(b"\xff\xfe"):
+        utf16_codec = "utf-16-le"
+    elif head_bytes.startswith(b"\xfe\xff"):
+        utf16_codec = "utf-16-be"
+    elif len(head_bytes) >= 8:
+        probe = head_bytes[:256]
         half = max(1, len(probe) // 2)
         even_nuls = probe[0::2].count(0)
         odd_nuls = probe[1::2].count(0)
         if odd_nuls >= half * 0.4 and even_nuls <= half * 0.1:
-            utf16_decoded = window.decode("utf-16-le", errors="replace").lstrip("\ufeff")
+            utf16_codec = "utf-16-le"
         elif even_nuls >= half * 0.4 and odd_nuls <= half * 0.1:
-            utf16_decoded = window.decode("utf-16-be", errors="replace").lstrip("\ufeff")
-    if utf16_decoded is not None:
+            utf16_codec = "utf-16-be"
+
+    if utf16_codec is not None:
         is_utf16 = 1.0
-        text = utf16_decoded
+        if byte_len <= SCRIPT_ML_WINDOW_BYTES:
+            decoded_full = decode_utf16_if_detected(data)
+            if decoded_full is not None:
+                text = decoded_full
+            else:
+                text = data.decode(utf16_codec, errors="replace").lstrip("\ufeff")
+        else:
+            head_dec = decode_utf16_if_detected(head_bytes)
+            if head_dec is None:
+                head_dec = head_bytes.decode(utf16_codec, errors="replace").lstrip("\ufeff")
+            # Align tail slice to 2-byte UTF-16 code-unit boundary (even offset).
+            tail_start = (byte_len - SCRIPT_ML_TAIL_BYTES) & ~1
+            tail_end = byte_len & ~1
+            tail_bytes = data[tail_start:tail_end]
+            tail_dec = tail_bytes.decode(utf16_codec, errors="replace").lstrip("\ufeff")
+            text = f"{head_dec}\n{tail_dec}"
     else:
-        is_utf16 = 0.0
-        if window.startswith(b"\xef\xbb\xbf"):
-            window = window[3:]
-        text = window.decode("utf-8", errors="replace")
+        window = (
+            data
+            if byte_len <= SCRIPT_ML_WINDOW_BYTES
+            else data[:SCRIPT_ML_HEAD_BYTES] + b"\n" + data[-SCRIPT_ML_TAIL_BYTES:]
+        )
+        utf16_fallback = decode_utf16_if_detected(window)
+        if utf16_fallback is not None:
+            is_utf16 = 1.0
+            text = utf16_fallback
+        else:
+            is_utf16 = 0.0
+            if window.startswith(b"\xef\xbb\xbf"):
+                window = window[3:]
+            text = window.decode("utf-8", errors="replace")
 
     if _deadline_expired(deadline):
         return None, SkipReason("deadline", "deadline expired after text decode")
@@ -1035,7 +1076,11 @@ def extract_script_ml_features(
     # Block 5 [68..159] (92 dims): Masked MurmurHash3 tokens & bigrams
     # ------------------------------------------------------------------ #
     if deobf_changed:
-        hash_source = f"{text}\n{deobf_text}"[:SCRIPT_ML_WINDOW_BYTES]
+        if len(text) + 1 + len(deobf_text) <= SCRIPT_ML_WINDOW_BYTES:
+            hash_source = f"{text}\n{deobf_text}"
+        else:
+            half_win = SCRIPT_ML_WINDOW_BYTES // 2
+            hash_source = f"{deobf_text[:half_win]}\n{text[:half_win]}"
     else:
         hash_source = text[:SCRIPT_ML_WINDOW_BYTES]
 

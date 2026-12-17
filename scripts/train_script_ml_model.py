@@ -61,6 +61,7 @@ if str(ROOT / "src") not in sys.path:
 
 from malaz import config  # noqa: E402
 from malaz.core import magic  # noqa: E402
+from malaz.core.scoring import compute_score  # noqa: E402
 from malaz.core.script_ml import (  # noqa: E402
     SCRIPT_ML_SCHEMA_VERSION,
     load_script_ml_model,
@@ -72,11 +73,22 @@ from malaz.core.script_ml_features import (  # noqa: E402
     extract_script_ml_features,
     resolve_script_ml_route,
 )
+from malaz.core.toolpath import is_path_reparse_or_symlink  # noqa: E402
+from malaz.core.yara_engine import is_contained  # noqa: E402
 from malaz.lab.script_ml_extract import (  # noqa: E402
     AIRGAP_NPZ_MAX_UNCOMPRESSED_BYTES,
     AIRGAP_NPZ_REQUIRED_MEMBERS,
     AIRGAP_NPZ_SCHEMA_VERSION,
 )
+from malaz.models import (  # noqa: E402
+    CAT_CONTENT,
+    AnalysisContext,
+    Indicator,
+    RiskLevel,
+    Severity,
+)
+from malaz.pipelines.generic_pipeline import GenericPipeline  # noqa: E402
+from malaz.pipelines.web_pipeline import WebContentPipeline  # noqa: E402
 
 ALLOWED_SPDX_LICENSES: frozenset[str] = frozenset(
     {"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "PSF-2.0"}
@@ -259,12 +271,70 @@ def _bucket_ratio(key: str, seed: int = SEED) -> float:
     return int.from_bytes(digest[:4], "big") / float(1 << 32)
 
 
+def assign_balanced_group_splits(
+    group_keys: list[str],
+    type_ids: np.ndarray,
+    target_fracs: tuple[float, ...],
+    *,
+    seed: int = SEED,
+) -> np.ndarray:
+    """Deterministically assign whole groups to splits matching ``target_fracs``.
+
+    Guarantees 100 % group disjointness across splits, balances total counts
+    closely around ``target_fracs`` (preventing starved holdouts on uneven
+    vendor/cluster sizes), and prefers covering missing file types per split.
+    """
+    n = len(group_keys)
+    n_splits = len(target_fracs)
+    if n == 0:
+        return np.zeros(0, dtype=np.int8)
+
+    by_group: dict[str, list[int]] = {}
+    for idx, key in enumerate(group_keys):
+        by_group.setdefault(key, []).append(idx)
+
+    # Sort largest groups first with deterministic SHA-256 tie-breaker.
+    ordered_groups = sorted(
+        by_group.items(),
+        key=lambda kv: (-len(kv[1]), hashlib.sha256(f"{seed}:{kv[0]}".encode()).hexdigest()),
+    )
+
+    counts = [0] * n_splits
+    type_counts: list[Counter[int]] = [Counter() for _ in range(n_splits)]
+    splits = np.zeros(n, dtype=np.int8)
+    total = float(n)
+
+    for _key, indices in ordered_groups:
+        grp_types = {int(type_ids[i]) for i in indices}
+        best_s = 0
+        best_score = -1e18
+        for s in range(n_splits):
+            deficit = target_fracs[s] - (counts[s] / total)
+            # Small coverage bonus if split s is missing any file_type in this group
+            # and has not already overshot its target quota.
+            missing_bonus = 0.0
+            if counts[s] <= target_fracs[s] * total * 1.05:
+                missing_types = sum(1 for t in grp_types if type_counts[s][t] == 0)
+                missing_bonus = 0.03 * missing_types
+            score = deficit + missing_bonus
+            if score > best_score:
+                best_score = score
+                best_s = s
+        for i in indices:
+            splits[i] = best_s
+            type_counts[best_s][int(type_ids[i])] += 1
+        counts[best_s] += len(indices)
+
+    return splits
+
+
 def load_hard_benign_dataset(
     benign_dir: Path,
     ram_guard: PeakRamGuard,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str], list[str]]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str], list[str], list[Path]]:
     """Extract 160-dim features for all SPDX-verified files in ``script_ml_benign_v1``."""
-    manifest_path = benign_dir / "manifest.json"
+    benign_root = benign_dir.resolve()
+    manifest_path = benign_root / "manifest.json"
     if not manifest_path.is_file():
         raise ValueError(f"Hard-Benign manifest missing: {manifest_path}")
     doc = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -277,6 +347,7 @@ def load_hard_benign_dataset(
     vgs: list[str] = []
     shas: list[str] = []
     groups: list[int] = []
+    paths: list[Path] = []
 
     for idx, entry in enumerate(files):
         spdx = str(entry.get("spdx_license", ""))
@@ -286,10 +357,15 @@ def load_hard_benign_dataset(
         if ftype not in SCRIPT_ML_TYPE_TO_ID:
             continue
         rel = str(entry.get("rel_path", ""))
-        fpath = benign_dir / rel
+        fpath = benign_root / rel
+        if not is_contained(benign_root, fpath) or is_path_reparse_or_symlink(fpath):
+            raise ValueError(f"Unsafe Hard-Benign path: {rel!r}")
         if not fpath.is_file():
             raise ValueError(f"Missing Hard-Benign file: {fpath}")
         data = fpath.read_bytes()
+        expected_sha = str(entry.get("sha256", "")).strip().lower()
+        if expected_sha and hashlib.sha256(data).hexdigest() != expected_sha:
+            raise ValueError(f"Hard-Benign SHA-256 mismatch: {rel!r}")
         vec, skip = extract_script_ml_features(
             data, file_type=ftype, max_bytes=config.SCRIPT_ML_INPUT_MAX_BYTES
         )
@@ -299,23 +375,32 @@ def load_hard_benign_dataset(
         xs.append(vec)
         tids.append(SCRIPT_ML_TYPE_TO_ID[ftype])
         vgs.append(vg)
-        shas.append(str(entry.get("sha256", "")))
+        shas.append(expected_sha)
         groups.append(_vendor_group_to_u64(vg))
+        paths.append(fpath)
         if (idx + 1) % 500 == 0:
             ram_guard.check("load_hard_benign")
 
     x_mat = np.vstack(xs).astype(np.float32, copy=False)
     tid_arr = np.array(tids, dtype=np.uint8)
     grp_arr = np.array(groups, dtype=np.uint64)
-    return x_mat, tid_arr, grp_arr, vgs, shas
+    return x_mat, tid_arr, grp_arr, vgs, shas, paths
 
 
-def _extract_benign_dir_scripts(root_dir: Path, *, max_files: int = 2000) -> tuple[np.ndarray, np.ndarray]:
+def _extract_benign_dir_scripts(
+    root_dir: Path, *, max_files: int = 2000
+) -> tuple[np.ndarray, np.ndarray, list[Path]]:
     """Extract 160-dim features from benign script/HTML/SVG files in a calibration folder."""
+    empty = (
+        np.zeros((0, SCRIPT_ML_FEATURE_DIM), dtype=np.float32),
+        np.zeros(0, dtype=np.uint8),
+        [],
+    )
     if not root_dir.is_dir():
-        return np.zeros((0, SCRIPT_ML_FEATURE_DIM), dtype=np.float32), np.zeros(0, dtype=np.uint8)
+        return empty
     xs: list[np.ndarray] = []
     tids: list[int] = []
+    paths: list[Path] = []
     for path in sorted(root_dir.rglob("*")):
         if len(xs) >= max_files:
             break
@@ -346,23 +431,33 @@ def _extract_benign_dir_scripts(root_dir: Path, *, max_files: int = 2000) -> tup
         if skip is None and vec is not None:
             xs.append(vec)
             tids.append(SCRIPT_ML_TYPE_TO_ID[kind])
+            paths.append(path)
     if not xs:
-        return np.zeros((0, SCRIPT_ML_FEATURE_DIM), dtype=np.float32), np.zeros(0, dtype=np.uint8)
-    return np.vstack(xs).astype(np.float32, copy=False), np.array(tids, dtype=np.uint8)
+        return empty
+    return np.vstack(xs).astype(np.float32, copy=False), np.array(tids, dtype=np.uint8), paths
 
 
-def _extract_corpus_v2_benign_scripts() -> tuple[np.ndarray, np.ndarray]:
+def _extract_corpus_v2_benign_scripts() -> tuple[np.ndarray, np.ndarray, list[Path]]:
     """Extract strictly benign script/HTML/SVG fixtures from tests/data/corpus_v2."""
+    empty = (
+        np.zeros((0, SCRIPT_ML_FEATURE_DIM), dtype=np.float32),
+        np.zeros(0, dtype=np.uint8),
+        [],
+    )
     manifest_p = ROOT / "tests" / "data" / "corpus_v2_manifest.json"
     corpus_dir = ROOT / "tests" / "data" / "corpus_v2"
     if not manifest_p.is_file() or not corpus_dir.is_dir():
-        return np.zeros((0, SCRIPT_ML_FEATURE_DIM), dtype=np.float32), np.zeros(0, dtype=np.uint8)
+        return empty
     doc = json.loads(manifest_p.read_text(encoding="utf-8"))
-    entries = doc.get("files") if isinstance(doc, dict) else []
+    entries = (doc.get("fixtures") or doc.get("files")) if isinstance(doc, dict) else []
     xs: list[np.ndarray] = []
     tids: list[int] = []
+    paths: list[Path] = []
     for entry in entries or []:
-        if not isinstance(entry, dict) or entry.get("label") != "benign":
+        if not isinstance(entry, dict):
+            continue
+        kind_or_label = str(entry.get("kind") or entry.get("label") or "").strip().lower()
+        if kind_or_label != "benign":
             continue
         rel = entry.get("rel_path") or entry.get("name") or ""
         fpath = corpus_dir / str(rel)
@@ -389,9 +484,83 @@ def _extract_corpus_v2_benign_scripts() -> tuple[np.ndarray, np.ndarray]:
         if skip is None and vec is not None:
             xs.append(vec)
             tids.append(SCRIPT_ML_TYPE_TO_ID[kind])
+            paths.append(fpath)
     if not xs:
-        return np.zeros((0, SCRIPT_ML_FEATURE_DIM), dtype=np.float32), np.zeros(0, dtype=np.uint8)
-    return np.vstack(xs).astype(np.float32, copy=False), np.array(tids, dtype=np.uint8)
+        return empty
+    return np.vstack(xs).astype(np.float32, copy=False), np.array(tids, dtype=np.uint8), paths
+
+
+def _check_t_med_pipeline_red_escalation(
+    cal_ben_paths: list[Path],
+    cal_ben_probs: np.ndarray,
+    t_med: float,
+    t_high: float,
+) -> tuple[float, int, int]:
+    """Ensure ``t_med`` causes 0 combined RED-FP escalations in static pipeline scoring.
+
+    Implements Spec 024 §D.3: evaluates every calibration benign file scoring
+    ``>= t_med`` through GenericPipeline/WebContentPipeline + SCRIPT_ML_SUSPICIOUS
+    (weight 15). If any file escalates to RED, raises ``t_med`` above the highest
+    escalating score (capped at ``t_high``).
+    """
+    flagged_indices = np.where(cal_ben_probs >= t_med)[0].tolist()
+    if not flagged_indices:
+        return t_med, 0, 0
+
+    generic_pipe = GenericPipeline()
+    web_pipe = WebContentPipeline()
+    prev_enabled = config.SCRIPT_ML_ENABLED
+    escalating_probs: list[float] = []
+    try:
+        config.SCRIPT_ML_ENABLED = False
+        for idx in flagged_indices:
+            fpath = cal_ben_paths[idx]
+            try:
+                data = fpath.read_bytes()
+            except OSError:
+                continue
+            suffix = fpath.suffix.lower()
+            ft = magic.detect(data)
+            ft = magic.refine_text_type(ft, suffix)
+            ft = magic.refine_script_content(ft, data)
+            ctx = AnalysisContext(
+                path=fpath,
+                data=data,
+                size=len(data),
+                detected_type=ft.type,
+            )
+            inds: list[Indicator] = generic_pipe.analyze(ctx)
+            if (
+                ft.type in ("html", "xml")
+                or suffix in (".html", ".htm", ".shtml", ".xhtml", ".xht", ".hta", ".mht", ".mhtml", ".svg")
+            ):
+                inds.extend(web_pipe.analyze(ctx))
+            base_score = compute_score(inds)
+            with_ml = compute_score(
+                [
+                    *inds,
+                    Indicator(
+                        rule_id="SCRIPT_ML_SUSPICIOUS",
+                        title="Offline-Skript-ML: Auffällig",
+                        detail="Calibration RED-FP escalation guard",
+                        severity=Severity.LOW,
+                        category=CAT_CONTENT,
+                        weight=15,
+                        source="script_ml_cal",
+                    ),
+                ]
+            )
+            if with_ml.risk_level == RiskLevel.RED and base_score.risk_level != RiskLevel.RED:
+                escalating_probs.append(float(cal_ben_probs[idx]))
+    finally:
+        config.SCRIPT_ML_ENABLED = prev_enabled
+
+    if not escalating_probs:
+        return t_med, 0, 0
+
+    raised = min(t_high, max(escalating_probs) + 1e-6)
+    remaining = sum(1 for pr in escalating_probs if pr >= raised)
+    return raised, len(escalating_probs), remaining
 
 
 # --------------------------------------------------------------------------- #
@@ -527,7 +696,7 @@ def export_lightgbm_to_npz(
     t_high: float,
     meta_extra: dict[str, Any],
     val_parity_x: np.ndarray,
-) -> tuple[str, int, float]:
+) -> tuple[str, int, float, int]:
     """Export LightGBM booster to Pure-NumPy .npz (<= 0.8 MiB) and enforce <= 1e-6 parity."""
     dump = booster.dump_model(num_iteration=best_iteration)
     objective = str(dump.get("objective", ""))
@@ -535,6 +704,8 @@ def export_lightgbm_to_npz(
         raise ValueError(f"Unsupported LightGBM objective: {objective}")
     if dump.get("average_output", False):
         raise ValueError("average_output=True is not supported")
+    if float(dump.get("base_score", 0.0)) != 0.0:
+        raise ValueError(f"Unsupported non-zero base_score: {dump.get('base_score')}")
 
     left_child: list[int] = []
     right_child: list[int] = []
@@ -636,7 +807,7 @@ def export_lightgbm_to_npz(
     max_diff = float(np.max(np.abs(lgb_probs - np_probs))) if len(val_parity_x) else 0.0
     if max_diff > 1e-6:
         raise RuntimeError(f"LightGBM vs Pure-NumPy parity violation: {max_diff:.3e} > 1e-6")
-    return sha_hex, model_size, max_diff
+    return sha_hex, model_size, max_diff, len(tree_offsets)
 
 
 # --------------------------------------------------------------------------- #
@@ -717,30 +888,35 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         # 2. Load SPDX-clean Hard-Benign dataset & vendor-disjoint 60/25/15 split
-        x_ben, t_ben, g_ben, vgs_ben, _shas_ben = load_hard_benign_dataset(
+        x_ben, t_ben, g_ben, vgs_ben, _shas_ben, paths_ben = load_hard_benign_dataset(
             args.benign_dir, ram_guard
         )
         ram_guard.check("after_load_hard_benign")
 
-        ben_split = np.empty(len(x_ben), dtype=np.int8)  # 0=train, 1=cal, 2=holdout
-        for i, vg in enumerate(vgs_ben):
-            r = _bucket_ratio(f"ben:{vg}")
-            if r < 0.60:
-                ben_split[i] = 0
-            elif r < 0.85:
-                ben_split[i] = 1
-            else:
-                ben_split[i] = 2
+        ben_split = assign_balanced_group_splits(
+            vgs_ben, t_ben, (0.60, 0.25, 0.15), seed=SEED
+        )
+        # Assert strict vendor_group disjointness across train/cal/holdout.
+        vg_sets = [
+            {vgs_ben[i] for i in range(len(vgs_ben)) if ben_split[i] == s}
+            for s in (0, 1, 2)
+        ]
+        if (vg_sets[0] & vg_sets[1]) or (vg_sets[0] & vg_sets[2]) or (vg_sets[1] & vg_sets[2]):
+            raise RuntimeError("Vendor-group disjointness violation in Hard-Benign split")
 
         # Group-disjoint malicious split: 80% train/CV, 20% calibration
-        mal_split = np.empty(len(x_mal), dtype=np.int8)  # 0=train, 1=cal
-        for i, grp in enumerate(g_mal.tolist()):
-            r = _bucket_ratio(f"mal:{grp}")
-            mal_split[i] = 0 if r < 0.80 else 1
+        mal_split = assign_balanced_group_splits(
+            [f"mal:{grp}" for grp in g_mal.tolist()],
+            t_mal,
+            (0.80, 0.20),
+            seed=SEED,
+        )
 
         # Extra calibration benign scripts (clean-cal-v1 + corpus_v2 benign)
-        x_cal_extra_1, t_cal_extra_1 = _extract_benign_dir_scripts(args.clean_cal_dir)
-        x_cal_extra_2, t_cal_extra_2 = _extract_corpus_v2_benign_scripts()
+        x_cal_extra_1, t_cal_extra_1, p_cal_extra_1 = _extract_benign_dir_scripts(
+            args.clean_cal_dir
+        )
+        x_cal_extra_2, t_cal_extra_2, p_cal_extra_2 = _extract_corpus_v2_benign_scripts()
 
         # Combine train sets
         tr_ben_mask = ben_split == 0
@@ -780,9 +956,17 @@ def main(argv: list[str] | None = None) -> int:
         ram_guard.check("after_cv_and_ablation")
 
         # 4. Final train with internal group-disjoint early-stopping validation (85/15 of train)
-        es_mask = np.array(
-            [_bucket_ratio(f"es:{g}") >= 0.85 for g in g_tr_all.tolist()], dtype=bool
-        )
+        # Split malicious and benign groups separately so both classes are guaranteed in es_mask.
+        es_mask = np.zeros(len(y_tr_all), dtype=bool)
+        for cls_val in (0, 1):
+            cls_idx = np.where(y_tr_all == cls_val)[0]
+            cls_splits = assign_balanced_group_splits(
+                [f"es:{cls_val}:{int(g_tr_all[i])}" for i in cls_idx.tolist()],
+                t_tr_all[cls_idx],
+                (0.85, 0.15),
+                seed=SEED + 1,
+            )
+            es_mask[cls_idx] = cls_splits == 1
         fit_mask = ~es_mask
         w_fit = compute_per_type_sample_weights(y_tr_all[fit_mask], t_tr_all[fit_mask])
         w_es = compute_per_type_sample_weights(y_tr_all[es_mask], t_tr_all[es_mask])
@@ -799,12 +983,17 @@ def main(argv: list[str] | None = None) -> int:
         # 5. Quantified Threshold Calibration on strictly disjoint calibration split
         cal_ben_parts = [x_ben[cal_ben_mask]]
         cal_ben_t_parts = [t_ben[cal_ben_mask]]
+        cal_ben_paths: list[Path] = [
+            paths_ben[i] for i in range(len(paths_ben)) if cal_ben_mask[i]
+        ]
         if len(x_cal_extra_1):
             cal_ben_parts.append(x_cal_extra_1)
             cal_ben_t_parts.append(t_cal_extra_1)
+            cal_ben_paths.extend(p_cal_extra_1)
         if len(x_cal_extra_2):
             cal_ben_parts.append(x_cal_extra_2)
             cal_ben_t_parts.append(t_cal_extra_2)
+            cal_ben_paths.extend(p_cal_extra_2)
 
         x_cal_ben = np.vstack(cal_ben_parts)
         t_cal_ben = np.concatenate(cal_ben_t_parts)
@@ -820,7 +1009,10 @@ def main(argv: list[str] | None = None) -> int:
 
         max_cal_ben_prob = float(np.max(cal_ben_probs))
         t_high = min(0.995, max_cal_ben_prob + 0.25 * (1.0 - max_cal_ben_prob))
-        t_med = min(t_high, float(np.percentile(cal_ben_probs, 99.5)))
+        t_med_raw_p995 = max(1e-6, min(t_high, float(np.percentile(cal_ben_probs, 99.5))))
+        t_med, red_esc_before, red_esc_after = _check_t_med_pipeline_red_escalation(
+            cal_ben_paths, cal_ben_probs, t_med_raw_p995, t_high
+        )
 
         cal_ben_fp_high = int(np.sum(cal_ben_probs >= t_high))
         cal_ben_fp_med = int(np.sum(cal_ben_probs >= t_med))
@@ -859,7 +1051,7 @@ def main(argv: list[str] | None = None) -> int:
 
         # 6. Export Pure-NumPy .npz + Parity check
         parity_x = np.vstack([x_cal_mal[:256], x_cal_ben[:256]])
-        sha_hex, model_size, max_parity_diff = export_lightgbm_to_npz(
+        sha_hex, model_size, max_parity_diff, exported_trees = export_lightgbm_to_npz(
             booster,
             args.output,
             best_iteration=best_iter,
@@ -925,7 +1117,10 @@ def main(argv: list[str] | None = None) -> int:
             "calibration": {
                 "roc_auc": round(cal_roc, 6),
                 "max_cal_benign_prob": round(max_cal_ben_prob, 6),
+                "t_med_raw_p995": round(t_med_raw_p995, 6),
                 "t_med": round(t_med, 6),
+                "t_med_red_escalations_before": red_esc_before,
+                "t_med_red_escalations_after": red_esc_after,
                 "t_high": round(t_high, 6),
                 "fp_at_t_high": cal_ben_fp_high,
                 "fp_at_t_med": cal_ben_fp_med,
@@ -938,7 +1133,7 @@ def main(argv: list[str] | None = None) -> int:
                 "sha256": sha_hex,
                 "size_bytes": model_size,
                 "size_mib": round(model_size / (1024 * 1024), 4),
-                "n_trees": int(booster.num_trees()),
+                "n_trees": exported_trees,
                 "best_iteration": best_iter,
                 "feature_dim": SCRIPT_ML_FEATURE_DIM,
                 "t_med": t_med,

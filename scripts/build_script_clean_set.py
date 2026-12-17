@@ -182,27 +182,17 @@ GITHUB_SOURCES: tuple[GitHubZipSource, ...] = (
     GitHubZipSource("expressjs", "express", "refs/tags/4.21.1", "4.21.1", "MIT", "oss_express", 65),
     # --- PowerShell OSS modules (real admin, testing, installer, linter scripts) ---
     GitHubZipSource("pester", "Pester", "refs/tags/5.6.1", "5.6.1", "Apache-2.0", "oss_pester", 90),
-    GitHubZipSource("PowerShell", "PSReadLine", "refs/tags/v2.3.6", "2.3.6", "MIT", "oss_psreadline", 80),
+    GitHubZipSource(
+        "PowerShell", "PSReadLine", "refs/tags/v2.3.6", "2.3.6",
+        "BSD-2-Clause", "oss_psreadline", 80,
+    ),
     GitHubZipSource(
         "PowerShell", "PSScriptAnalyzer", "refs/tags/1.23.0", "1.23.0",
         "MIT", "oss_psscriptanalyzer", 90,
     ),
     GitHubZipSource("ScoopInstaller", "Scoop", "refs/tags/v0.5.2", "0.5.2", "MIT", "oss_scoop", 90),
     GitHubZipSource("dahlbyk", "posh-git", "refs/tags/v1.1.0", "1.1.0", "MIT", "oss_posh_git", 60),
-    GitHubZipSource("PowerShell", "platyPS", "refs/tags/v0.14.2", "0.14.2", "MIT", "oss_platyps", 70),
-    GitHubZipSource(
-        "PowerShell", "PowerShellGet", "refs/tags/v2.2.5", "2.2.5",
-        "MIT", "oss_powershellget", 70,
-    ),
     GitHubZipSource("chocolatey", "choco", "refs/tags/2.3.0", "2.3.0", "Apache-2.0", "oss_chocolatey", 90),
-    GitHubZipSource(
-        "PowerShell", "Win32-OpenSSH", "refs/tags/v9.5.0.0p1-Beta", "9.5.0.0p1",
-        "BSD-2-Clause", "oss_win32_openssh", 60,
-    ),
-    GitHubZipSource(
-        "PowerShell", "SecretManagement", "refs/tags/v1.1.2", "1.1.2",
-        "MIT", "oss_ps_secretmgmt", 60,
-    ),
     GitHubZipSource("EvotecIT", "PSWriteHTML", "refs/tags/v1.29.0", "1.29.0", "MIT", "oss_pswritehtml", 80),
     # --- HTML templates, docs & SVG icon/UI libraries ---
     GitHubZipSource("twbs", "icons", "refs/tags/v1.11.3", "1.11.3", "MIT", "oss_bootstrap_icons", 60),
@@ -215,7 +205,6 @@ GITHUB_SOURCES: tuple[GitHubZipSource, ...] = (
     ),
     GitHubZipSource("pallets", "flask", "refs/tags/3.0.3", "3.0.3", "BSD-3-Clause", "oss_flask", 60),
     GitHubZipSource("sphinx-doc", "sphinx", "refs/tags/v8.1.3", "8.1.3", "BSD-2-Clause", "oss_sphinx", 80),
-    GitHubZipSource("tabler", "tabler", "refs/tags/v1.0.0-beta20", "1.0.0-beta20", "MIT", "oss_tabler", 80),
     # --- Windows Batch / CMD / VBS / PS1 OSS tooling ---
     GitHubZipSource("python", "cpython", "refs/tags/v3.12.7", "3.12.7", "PSF-2.0", "oss_cpython", 90),
     GitHubZipSource("apache", "ant", "refs/tags/rel/1.10.15", "1.10.15", "Apache-2.0", "oss_apache_ant", 80),
@@ -261,7 +250,6 @@ CDN_MINIFIED_SOURCES: tuple[CdnMinifiedSource, ...] = (
     CdnMinifiedSource("fuse.js", "7.0.0", "dist/fuse.min.js", "Apache-2.0", "oss_fusejs_cdn"),
     CdnMinifiedSource("rxjs", "7.8.1", "dist/bundles/rxjs.umd.min.js", "Apache-2.0", "oss_rxjs_cdn"),
     CdnMinifiedSource("alpinejs", "3.14.3", "dist/cdn.min.js", "MIT", "oss_alpinejs"),
-    CdnMinifiedSource("three", "0.169.0", "build/three.min.js", "MIT", "oss_threejs_cdn"),
     CdnMinifiedSource("htmx.org", "2.0.3", "dist/htmx.min.js", "BSD-2-Clause", "oss_htmx_cdn"),
     CdnMinifiedSource("sortablejs", "1.15.3", "Sortable.min.js", "MIT", "oss_sortablejs_cdn"),
     CdnMinifiedSource("leaflet", "1.9.4", "dist/leaflet.js", "BSD-2-Clause", "oss_leaflet_cdn"),
