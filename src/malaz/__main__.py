@@ -681,6 +681,7 @@ def main(argv: list[str] | None = None) -> int:
                 ("--static-only", bool(args.static_only)),
                 ("--with-av", bool(args.with_av)),
                 ("--no-remediate", bool(args.no_remediate)),
+                ("--lang", args.lang is not None),
                 ("DATEI", bool(args.files)),
             )
             if active

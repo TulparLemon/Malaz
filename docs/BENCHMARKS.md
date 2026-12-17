@@ -204,3 +204,9 @@ The bundled Script & HTML ML model (`rules/models/script_ml_v1.npz`, **0.026 MiB
 - **Unburned Hard-Benign holdout (`479` vendor-disjoint OSS scripts):** **`0 / 479` FP at `t_high`** (`0.00%`, 95% Clopper-Pearson CI `[0.00%, 0.77%]`), `0 / 479` at `t_med` (`0.00%`, `0` RED FP).
 - **Golden Snapshot (`scripts/make_golden_snapshot.py --check`):** `SCRIPT_ML_HIGH` (`MEDIUM/25`, never solo `RED`) + `SCRIPT_ML_SUSPICIOUS` (`LOW/15`) lifted 16 malicious script/SVG fixtures with **0 / 164 benign drift**.
 - **Unburned `clean-vb100-v2` single-shot evaluation (fresh Nuitka `Malaz.exe`, `--static-only`, `730.6 s`):** **`0 / 1,010` RED FP** (`0.00%`, 95% Clopper-Pearson CI `[0.00%, 0.36%]`), `5 / 1,010` YELLOW (`0.50%`, `+0.00 pp` Script-ML delta), **`0 / 200` real-script RED FP** (`0.00%`, CP95 `[0.00%, 1.83%]`; `199` GREEN / `1` pre-existing `GEN_SUSPICIOUS_STRINGS` YELLOW), `0` `SCRIPT_ML_HIGH`, `0` `SCRIPT_ML_SUSPICIOUS`, `0` `SCRIPT_ML_SKIPPED`, `0` `SCRIPT_ML_UNAVAILABLE`, `0` unexpected unchecked.
+- **Out-of-sample live-malware evaluation (`mb-1k-scripts`, 271 completely unseen MalwareBazaar scripts = 156 `dev` + 115 blind `test`, commit `3664986`, air-gapped Windows 11 24H2 KVM analyzer VM, `0 / 107` benign `RED` FP across both profiles):**
+
+| Profile | `dev` Split (`156` unseen scripts, `>= YELLOW` / `RED`) | `dev` Benign `RED` FP | Blind Holdout `--blind-gate --split test` (`115` unseen scripts) |
+| :--- | ---: | ---: | :--- |
+| `static_only` | `101/156 (64.7%, RED 73)` -> **`110/156 (70.5%, RED 91, +18 RED)`** | **0 / 107 (0.0%)** | **`passed: true`** (`recall_red_pp: +19.13 pp`, `fp_red_pp: 0.0`, `delta_unchecked: 0`, `SCRIPT_ML_HIGH` fired `102x`) |
+| `full_offline` | `113/156 (72.4%, RED 96)` -> **`120/156 (76.9%, RED 100, +7 beyond Defender+ClamAV+YARA+DIE)`** | **0 / 107 (0.0%)** | **`passed: true`** (`recall_red_pp: +3.48 pp`, `fp_red_pp: 0.0`, `delta_unchecked: -5`, `SCRIPT_ML_HIGH` fired `92x`) |

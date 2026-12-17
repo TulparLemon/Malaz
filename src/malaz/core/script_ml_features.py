@@ -352,22 +352,19 @@ def _signed_log1p(delta: int | float) -> float:
     return math.copysign(math.log1p(abs(float(delta))), float(delta))
 
 
+_ASCII_DIGIT_RX = re.compile(r"[0-9]", re.ASCII)
+_ASCII_ALPHA_RX = re.compile(r"[A-Za-z]", re.ASCII)
+
+
 def _is_blob_token(tok: str) -> bool:
     """True for long Base64/Hex-like tokens (>= 40 chars) while preserving CamelCase JS IDs."""
-    has_digit = False
-    has_alpha = False
-    has_b64_sym = False
-    for ch in tok:
-        o = ord(ch)
-        if 48 <= o <= 57:
-            has_digit = True
-        elif (65 <= o <= 90) or (97 <= o <= 122):
-            has_alpha = True
-        elif ch in "+/=":
-            has_b64_sym = True
-        if has_digit and has_alpha:
-            return True
-    return has_b64_sym and (has_digit or has_alpha)
+    has_digit = _ASCII_DIGIT_RX.search(tok) is not None
+    has_alpha = _ASCII_ALPHA_RX.search(tok) is not None
+    if has_digit and has_alpha:
+        return True
+    if not (has_digit or has_alpha):
+        return False
+    return ("+" in tok) or ("/" in tok) or ("=" in tok)
 
 
 def _count_regex_bounded(
@@ -420,6 +417,10 @@ _HTML_WS: str = " \t\r\n\f"
 _HTML_ATTR_NAME_STOP: str = " \t\r\n\f=/>\"'<"
 _HTML_ATTR_UNQUOTED_STOP: str = " \t\r\n\f><"
 _HTML_SCRIPT_END_FOLLOW: str = ">/ \t\n\r\f"
+_ASCII_LOWER_TABLE: dict[int, int] = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
 
 
 def _scan_open_tag_linear(
@@ -505,7 +506,7 @@ def _scan_open_tag_linear(
             extracted.append(val)
         elif attr_name in ("href", "src", "xlink:href", "action"):
             stripped = val.lstrip()
-            low_val = stripped[:16].lower()
+            low_val = stripped[:16].translate(_ASCII_LOWER_TABLE)
             if low_val.startswith(("javascript:", "vbscript:")):
                 extracted.append(stripped)
 
@@ -527,7 +528,9 @@ def _extract_web_scripts(
     """
     window_truncated = len(text) > SCRIPT_ML_WINDOW_BYTES
     work = text[: SCRIPT_ML_WINDOW_BYTES + 1]
-    low_work = work.lower()
+    # Length-preserving 1:1 ASCII fold: Unicode .lower() expands chars like
+    # U+0130 ("\u0130" -> "i\u0307"), which would desynchronize work/low_work indices.
+    low_work = work.translate(_ASCII_LOWER_TABLE)
     n = len(work)
     scan_limit_hit = False
     chunks: list[str] = []
@@ -837,7 +840,7 @@ def _count_api_clusters(
             for m_idx, m in enumerate(_JS_FUNCTION_CTOR_RX.finditer(text), start=1):
                 if m_idx % _SCRIPT_ML_DEADLINE_STRIDE == 0 and _deadline_expired(deadline):
                     return counts, True
-                prefix = low[max(0, m.start() - 8) : m.start()].rstrip()
+                prefix = text[max(0, m.start() - 8) : m.start()].rstrip().lower()
                 if not prefix.endswith("new"):
                     bare_cnt += 1
             cnt += bare_cnt

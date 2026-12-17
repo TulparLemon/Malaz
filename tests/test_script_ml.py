@@ -601,6 +601,22 @@ def test_extract_script_features_cli_requires_lab_mode_and_disallows_conflicts(
         )
     assert exc_info.value.code == 2
 
+    # Combined with --lang under MALAZ_LAB_MODE=1 -> Exit 2 (not silently ignored)
+    with pytest.raises(SystemExit) as exc_lang:
+        cli.main(
+            [
+                "--extract-script-features",
+                str(corpus_dir),
+                "--manifest",
+                str(manifest_p),
+                "--out",
+                str(out_npz),
+                "--lang",
+                "en",
+            ]
+        )
+    assert exc_lang.value.code == 2
+
 
 def test_extract_script_features_strict_5member_schema_and_clustering(
     tmp_path: Path,
@@ -863,3 +879,57 @@ def test_web_script_extractor_evasion_and_quote_fidelity() -> None:
     nested = '<div id="c" data-bs-parent="<img src=1 onerror=alert(123)>" role="tab">'
     ext_n, lim_n, _ = _extract_web_scripts(nested, deadline=None)
     assert not lim_n and ext_n == ""
+
+
+def test_unicode_expanding_lower_turkish_dotted_i_no_index_desync() -> None:
+    """U+0130 ("\u0130".lower() -> 2 chars) must never desync HTML or API indices."""
+    from malaz.core.script_ml_features import _count_api_clusters, _extract_web_scripts
+
+    # 1. 1-char evasion <!--\u0130--> before <script> / <SCRIPT> must still extract
+    html_comment = "<!--\u0130--><SCRIPT>eval(atob('YWxlcnQoMSk='))</SCRIPT>"
+    ext_1, lim_1, to_1 = _extract_web_scripts(html_comment, deadline=None)
+    assert not to_1 and not lim_1
+    assert ext_1 == "eval(atob('YWxlcnQoMSk='))"
+    vec_1, skip_1 = extract_script_ml_features(
+        html_comment.encode("utf-8"), file_type="html"
+    )
+    assert skip_1 is None and vec_1 is not None
+    assert vec_1[32] == pytest.approx(1.0)  # deobf_changed
+    assert float(vec_1[44]) > 0.0  # Block 4 exec/eval cluster
+
+    # 2. Turkish <title>\u0130stanbul</title> before <body onload=...> and HREF=javascript:
+    html_tr = (
+        "<title>\u0130stanbul</title>"
+        "<body ONLOAD=\"eval(atob('YWxlcnQoMSk='))\">"
+        "<a HREF=\"JAVASCRIPT:alert(1)\">link</a>"
+    )
+    ext_2, lim_2, to_2 = _extract_web_scripts(html_tr, deadline=None)
+    assert not to_2 and not lim_2
+    assert "eval(atob('YWxlcnQoMSk='))" in ext_2
+    assert "JAVASCRIPT:alert(1)" in ext_2
+
+    # 3. \u0130 inside first <script> must NOT corrupt </script> or swallow second <script>
+    html_multi = '<script>var c="\u0130stanbul";</script><script>evil()</script>'
+    ext_3, lim_3, to_3 = _extract_web_scripts(html_multi, deadline=None)
+    assert not to_3 and not lim_3
+    assert ext_3 == 'var c="\u0130stanbul";\nevil()'
+
+    # 4. \u0130 before new Function(...) must NOT double-count Exec cluster (idx 0)
+    counts_new, to_new = _count_api_clusters(
+        'var c = "\u0130stanbul"; var f = new Function("return 1");', deadline=None
+    )
+    assert not to_new
+    assert counts_new[0] == 1
+
+    # 5. \u0130 before bare Function(...) must count 1, even when earlier "new" would align
+    #    into the shifted low[...] slice under Unicode .lower() expansion
+    counts_bare, to_bare = _count_api_clusters(
+        'var c = "\u0130stanbul"; var f = Function("return 1");', deadline=None
+    )
+    assert not to_bare
+    assert counts_bare[0] == 1
+
+    evasive_bare = ("\u0130" * 10) + "new; var x = Function('evil')"
+    counts_evasive, to_evasive = _count_api_clusters(evasive_bare, deadline=None)
+    assert not to_evasive
+    assert counts_evasive[0] == 1
