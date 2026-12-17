@@ -208,14 +208,14 @@ class GbdtModel:
     def __post_init__(self) -> None:
         if self.feature_dim <= 0:
             dim = self.meta.get("feature_dim")
-            if isinstance(dim, int) and dim > 0:
+            if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0:
                 object.__setattr__(self, "feature_dim", dim)
         if not self.model_version:
             mv = self.meta.get("model_version")
             if isinstance(mv, str):
                 object.__setattr__(self, "model_version", mv)
         sv = self.meta.get("schema_version")
-        if isinstance(sv, int) and sv > 0:
+        if isinstance(sv, int) and not isinstance(sv, bool) and sv > 0:
             object.__setattr__(self, "schema_version", sv)
 
     def predict_margin(self, features: np.ndarray) -> float:
@@ -498,14 +498,12 @@ def load_gbdt_npz(
         raise error_cls(f"Malformed meta_json in {label} model: {exc}") from exc
     if not isinstance(meta, dict):
         raise error_cls("meta_json must decode to a JSON object")
-    if meta.get("schema_version") != expected_schema_version:
-        raise error_cls(
-            f"Unsupported {label} schema_version: {meta.get('schema_version')}"
-        )
-    if meta.get("feature_dim") != expected_feature_dim:
-        raise error_cls(
-            f"Unsupported {label} feature_dim: {meta.get('feature_dim')}"
-        )
+    raw_sv = meta.get("schema_version")
+    if isinstance(raw_sv, bool) or raw_sv != expected_schema_version:
+        raise error_cls(f"Unsupported {label} schema_version: {raw_sv}")
+    raw_fd = meta.get("feature_dim")
+    if isinstance(raw_fd, bool) or raw_fd != expected_feature_dim:
+        raise error_cls(f"Unsupported {label} feature_dim: {raw_fd}")
 
     actual_max_depth = _validate_tree_graph(
         left_child,
@@ -549,13 +547,16 @@ def load_gbdt_npz(
     )
 
 
+_CacheKey = tuple[str, str, str, int, int, type[GbdtModelError]]
+
+
 class GbdtModelCache:
     """Thread-safe cache for loaded GBDT models with negative-error caching."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._models: dict[tuple[str, str], GbdtModel] = {}
-        self._errors: dict[tuple[str, str], GbdtModelError] = {}
+        self._models: dict[_CacheKey, GbdtModel] = {}
+        self._errors: dict[_CacheKey, GbdtModelError] = {}
 
     def clear(self) -> None:
         with self._lock:
@@ -579,19 +580,14 @@ class GbdtModelCache:
         label: str = "GBDT",
     ) -> GbdtModel:
         pin = (expected_sha256 or "").strip().lower()
-        # Check path safety before computing cache key so reparse-point swaps never hit cache.
-        try:
-            resolved = check_model_path_safety(
-                rules_root, model_path, error_cls=error_cls, label=label
-            )
-        except GbdtModelError as exc:
-            # Negative-cache missing/unsafe paths keyed on normalized raw path + pin.
-            neg_key = (os.path.abspath(str(model_path)), pin)
-            with self._lock:
-                self._errors[neg_key] = exc
-            raise
-
-        cache_key = (str(resolved), pin)
+        cache_key: _CacheKey = (
+            os.path.normcase(os.path.abspath(str(rules_root))),
+            os.path.normcase(os.path.abspath(str(model_path))),
+            pin,
+            expected_feature_dim,
+            expected_schema_version,
+            error_cls,
+        )
         with self._lock:
             cached_model = self._models.get(cache_key)
             if cached_model is not None:
@@ -600,6 +596,8 @@ class GbdtModelCache:
             if cached_err is not None:
                 raise cached_err
 
+        # Cache miss: load_gbdt_npz enforces full path safety, reparse/symlink
+        # checks, S_ISREG, SHA-256 pinning, and tree validation before returning.
         try:
             loaded = load_gbdt_npz(
                 rules_root=rules_root,

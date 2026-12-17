@@ -485,3 +485,79 @@ def test_pdf_lure_image_link_positive_and_evasion(
         num_pages=3, image_size=(400, 400), uri="https://catalog.example/more"
     )
     assert "PDF_LURE_IMAGE_LINK" not in _rule_ids(three_pages)
+
+
+def test_pdf_inline_image_linear_time_and_compact_delimiter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """has_pdf_inline_image must be strictly O(N) and detect compact ]ID syntax."""
+    from malaz.pipelines.pdf_streams import has_pdf_inline_image
+
+    monkeypatch.setattr(config, "PDF_ML_ENABLED", False)
+
+    # Adversarial streams that would be O(N^2) under naive BI->EI re-scanning
+    bomb_ei_first = b"EI " + b" BI ID " * 35_000
+    t0 = time.monotonic()
+    assert has_pdf_inline_image(bomb_ei_first) is False
+    assert (time.monotonic() - t0) < 0.5
+
+    bomb_bi_many = b" BI" * 80_000 + b" EI"
+    t1 = time.monotonic()
+    assert has_pdf_inline_image(bomb_bi_many) is False
+    assert (time.monotonic() - t1) < 0.5
+
+    # Valid compact inline image where ID directly follows ']' delimiter
+    compact_stream = b"q 200 0 0 200 0 0 cm BI/W 200/H 200/CS/G/BPC 8/F[/Fl]ID \x00\x01 EI Q"
+    assert has_pdf_inline_image(compact_stream) is True
+    compact_pdf = _make_pdf_bytes(
+        num_pages=1,
+        image_size=None,
+        content_stream=compact_stream,
+        uri="https://lure-compact.example/login",
+    )
+    ctx = AnalysisContext(
+        path=Path("compact_inline.pdf"),
+        size=len(compact_pdf),
+        data=compact_pdf,
+        detected_type="pdf",
+    )
+    inds = PdfPipeline().analyze(ctx)
+    assert "PDF_LURE_IMAGE_LINK" in {i.rule_id for i in inds}
+
+
+def test_ember_large_single_string_deadline_and_chunk_boundary_parity() -> None:
+    """64 MiB single printable string respects deadline; >512 KiB chunk boundaries are exact."""
+    from malaz.core.ember_common_features import _raw_strings
+
+    # 64 MiB single-string bomb with ':' triggers IPv6/MAC regexes; must abort at deadline
+    bomb = b"http://a" * (8 * 1024 * 1024)
+    t0 = time.monotonic()
+    vec, skip = extract_ember_non_pe_features(
+        bomb, max_bytes=64 * 1024 * 1024, deadline=t0 + 0.5
+    )
+    elapsed = time.monotonic() - t0
+    assert vec is None
+    assert skip is not None and skip.code == "deadline"
+    assert elapsed < 2.0, f"64 MiB single-string bomb overshot 0.5s deadline: {elapsed:.2f}s"
+
+    # Chunk-straddling patterns at 512 KiB boundary + artificial left-boundary trap
+    step = 524_288
+    straddle = (
+        b"a" * (step - 5)
+        + b" 192.168.1.10 http://evil.example/a 00:11:22:33:44:55 Invoke-Expression Click "
+        + b"z" * 1000
+    )
+    raw, skip2 = _raw_strings(straddle)
+    assert skip2 is None and raw is not None
+    sc = raw["string_counts"]
+    assert sc.get("ipv4_addr") == 1
+    assert sc.get("url") == 1
+    assert sc.get("mac_addr") == 1
+    assert sc.get("Invoke-Expression") == 1
+    assert sc.get(".click(") == 1
+
+    # Non-word-boundary at exact chunk boundary must NOT create a false match
+    trap = b"a" * step + b"192.168.1.10 " + b"z" * 1000
+    raw_trap, skip3 = _raw_strings(trap)
+    assert skip3 is None and raw_trap is not None
+    assert "ipv4_addr" not in raw_trap["string_counts"]

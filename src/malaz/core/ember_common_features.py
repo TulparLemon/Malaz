@@ -476,16 +476,28 @@ def _raw_strings(
         return None, skip
 
     c = np.zeros(96, dtype=np.int64)
+    large_str_threshold = 262_144
+    large_hist_chunk = 2 * 1024 * 1024
     if numstrings:
         avlength = total_len / numstrings
         single_buf = bytearray()
-        single_flush_limit = 262_144
+        single_flush_limit = large_str_threshold
         for idx_c, (raw_s, freq) in enumerate(unique_counts.items()):
             if deadline is not None and (idx_c & 4095) == 0:
                 skip = _check_deadline(deadline)
                 if skip is not None:
                     return None, skip
-            if freq == 1:
+            if len(raw_s) > large_str_threshold:
+                mv = memoryview(raw_s)
+                for off in range(0, len(raw_s), large_hist_chunk):
+                    skip = _check_deadline(deadline)
+                    if skip is not None:
+                        return None, skip
+                    shifted = np.frombuffer(
+                        mv[off : off + large_hist_chunk], dtype=np.uint8
+                    ) - np.uint8(0x20)
+                    c += np.bincount(shifted, minlength=96) * freq
+            elif freq == 1:
                 single_buf += raw_s
                 if len(single_buf) >= single_flush_limit:
                     shifted = np.frombuffer(single_buf, dtype=np.uint8) - np.uint8(0x20)
@@ -512,44 +524,154 @@ def _raw_strings(
     if skip is not None:
         return None, skip
 
+    def _chunk_regex_hit(
+        rx: re.Pattern[str],
+        chunk_s: str,
+        *,
+        clip_left: bool,
+        clip_right: bool,
+    ) -> bool:
+        clen = len(chunk_s)
+        pos = 0
+        while pos < clen:
+            m = rx.search(chunk_s, pos)
+            if m is None:
+                return False
+            if clip_left and m.start() == 0:
+                pos = 1
+                continue
+            return not (clip_right and m.end() == clen)
+        return False
+
     counts: dict[str, int] = {}
+    scan_step = 524_288
+    scan_overlap = 128
     for idx_s, (raw_s, freq) in enumerate(unique_counts.items()):
         if deadline is not None and (idx_s & 4095) == 0:
             skip = _check_deadline(deadline)
             if skip is not None:
                 return None, skip
-        s = raw_s.decode("ascii")
-        s_low = s.lower()
+        if len(raw_s) <= large_str_threshold:
+            s = raw_s.decode("ascii")
+            s_low = s.lower()
 
-        if "://" in s and _EMBER_URL_RE.search(s):
-            counts["url"] = counts.get("url", 0) + freq
-        if "." in s and _EMBER_IPV4_RE.search(s):
-            counts["ipv4_addr"] = counts.get("ipv4_addr", 0) + freq
-        if ":" in s and _EMBER_IPV6_RE.search(s):
-            counts["ipv6_addr"] = counts.get("ipv6_addr", 0) + freq
-        if (":" in s or "-" in s) and _EMBER_MAC_RE.search(s):
-            counts["mac_addr"] = counts.get("mac_addr", 0) + freq
-            counts["email_addr"] = counts.get("email_addr", 0) + freq
-        if ("1" in s or "3" in s) and _EMBER_BTC_RE.search(s):
-            counts["btc_wallet"] = counts.get("btc_wallet", 0) + freq
-        if "C:/" in s and _EMBER_FILEPATH_RE.search(s):
-            counts["file_path"] = counts.get("file_path", 0) + freq
-        if ("KHEY_" in s or "KHLM" in s or "HKCU" in s) and _EMBER_REGKEY_RE.search(s):
-            counts["registry_key"] = counts.get("registry_key", 0) + freq
-        if (
-            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" in s
-            and _EMBER_BASE64STR_RE.search(s)
-        ):
-            counts["base64string"] = counts.get("base64string", 0) + freq
-        if "click" in s_low[1:]:
-            counts[".click("] = counts.get(".click(", 0) + freq
+            if "://" in s and _EMBER_URL_RE.search(s):
+                counts["url"] = counts.get("url", 0) + freq
+            if "." in s and _EMBER_IPV4_RE.search(s):
+                counts["ipv4_addr"] = counts.get("ipv4_addr", 0) + freq
+            if ":" in s and _EMBER_IPV6_RE.search(s):
+                counts["ipv6_addr"] = counts.get("ipv6_addr", 0) + freq
+            if (":" in s or "-" in s) and _EMBER_MAC_RE.search(s):
+                counts["mac_addr"] = counts.get("mac_addr", 0) + freq
+                counts["email_addr"] = counts.get("email_addr", 0) + freq
+            if ("1" in s or "3" in s) and _EMBER_BTC_RE.search(s):
+                counts["btc_wallet"] = counts.get("btc_wallet", 0) + freq
+            if "C:/" in s and _EMBER_FILEPATH_RE.search(s):
+                counts["file_path"] = counts.get("file_path", 0) + freq
+            if ("KHEY_" in s or "KHLM" in s or "HKCU" in s) and _EMBER_REGKEY_RE.search(s):
+                counts["registry_key"] = counts.get("registry_key", 0) + freq
+            if (
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" in s
+                and _EMBER_BASE64STR_RE.search(s)
+            ):
+                counts["base64string"] = counts.get("base64string", 0) + freq
+            if "click" in s_low[1:]:
+                counts[".click("] = counts.get(".click(", 0) + freq
 
-        for key, needle in _EMBER_STR_EXACT_CS:
-            if needle in s:
-                counts[key] = counts.get(key, 0) + freq
-        for key, needle in _EMBER_STR_EXACT_CI:
-            if needle in s_low:
-                counts[key] = counts.get(key, 0) + freq
+            for key, needle in _EMBER_STR_EXACT_CS:
+                if needle in s:
+                    counts[key] = counts.get(key, 0) + freq
+            for key, needle in _EMBER_STR_EXACT_CI:
+                if needle in s_low:
+                    counts[key] = counts.get(key, 0) + freq
+            continue
+
+        # Chunked streaming scan for giant printable strings (>256 KiB):
+        # preserves bit-exact thrember parity while bounding peak RAM and
+        # enforcing per-chunk deadline checks against 64 MiB single-string DoS.
+        raw_len = len(raw_s)
+        mv_s = memoryview(raw_s)
+        matched: set[str] = set()
+        for c_start in range(0, raw_len, scan_step):
+            skip = _check_deadline(deadline)
+            if skip is not None:
+                return None, skip
+            c_end = min(raw_len, c_start + scan_step + scan_overlap)
+            clip_l = c_start > 0
+            clip_r = c_end < raw_len
+            chunk_s = mv_s[c_start:c_end].tobytes().decode("ascii")
+            chunk_low = chunk_s.lower()
+
+            if (
+                "url" not in matched
+                and "://" in chunk_s
+                and _chunk_regex_hit(_EMBER_URL_RE, chunk_s, clip_left=clip_l, clip_right=False)
+            ):
+                matched.add("url")
+            if (
+                "ipv4_addr" not in matched
+                and "." in chunk_s
+                and _chunk_regex_hit(_EMBER_IPV4_RE, chunk_s, clip_left=clip_l, clip_right=clip_r)
+            ):
+                matched.add("ipv4_addr")
+            if (
+                "ipv6_addr" not in matched
+                and ":" in chunk_s
+                and _chunk_regex_hit(_EMBER_IPV6_RE, chunk_s, clip_left=clip_l, clip_right=clip_r)
+            ):
+                matched.add("ipv6_addr")
+            if (
+                "mac_addr" not in matched
+                and (":" in chunk_s or "-" in chunk_s)
+                and _chunk_regex_hit(_EMBER_MAC_RE, chunk_s, clip_left=clip_l, clip_right=clip_r)
+            ):
+                matched.add("mac_addr")
+                matched.add("email_addr")
+            if (
+                "btc_wallet" not in matched
+                and ("1" in chunk_s or "3" in chunk_s)
+                and _EMBER_BTC_RE.search(chunk_s)
+            ):
+                matched.add("btc_wallet")
+            if (
+                "file_path" not in matched
+                and "C:/" in chunk_s
+                and _chunk_regex_hit(
+                    _EMBER_FILEPATH_RE, chunk_s, clip_left=clip_l, clip_right=False
+                )
+            ):
+                matched.add("file_path")
+            if (
+                "registry_key" not in matched
+                and ("KHEY_" in chunk_s or "KHLM" in chunk_s or "HKCU" in chunk_s)
+                and _chunk_regex_hit(
+                    _EMBER_REGKEY_RE, chunk_s, clip_left=clip_l, clip_right=False
+                )
+            ):
+                matched.add("registry_key")
+            if (
+                "base64string" not in matched
+                and "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" in chunk_s
+                and _EMBER_BASE64STR_RE.search(chunk_s)
+            ):
+                matched.add("base64string")
+            if ".click(" not in matched and (
+                (c_start == 0 and "click" in chunk_low[1:])
+                or (c_start > 0 and "click" in chunk_low)
+            ):
+                matched.add(".click(")
+
+            for key, needle in _EMBER_STR_EXACT_CS:
+                if key not in matched and needle in chunk_s:
+                    matched.add(key)
+            for key, needle in _EMBER_STR_EXACT_CI:
+                if key not in matched and needle in chunk_low:
+                    matched.add(key)
+            if c_end >= raw_len:
+                break
+
+        for key in matched:
+            counts[key] = counts.get(key, 0) + freq
 
     return {
         "numstrings": numstrings,

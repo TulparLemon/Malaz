@@ -206,6 +206,40 @@ def _is_valid_sha256_hex(pin: str) -> bool:
     return len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)
 
 
+def _normalize_ml_rel(raw_name: str) -> str:
+    low = raw_name.replace("\\", "/").lstrip("/").lower()
+    parts = low.split("/")
+    # Allow direct rules/models/... or a single top-level archive folder.
+    is_single_prefixed = len(parts) >= 4 and parts[1] == "rules" and parts[2] == "models"
+    return "/".join(parts[1:]) if is_single_prefixed else low
+
+
+def _direct_ml_model_name(raw_name: str) -> str | None:
+    rel = _normalize_ml_rel(raw_name)
+    if not rel.startswith("rules/models/") or not rel.endswith(".npz"):
+        return None
+    sub = rel[len("rules/models/") :]
+    if "/" in sub:
+        return None
+    return sub
+
+
+def _bounded_zip_sha256(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str | None:
+    """Hash a ZIP entry up to ``_ML_MODEL_MAX_BYTES``; return None if it exceeds cap."""
+    h = hashlib.sha256()
+    total = 0
+    with archive.open(info, "r") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _ML_MODEL_MAX_BYTES:
+                return None
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
 def _check_ml_model_entries(
     entries: list[tuple[str, int]],
     *,
@@ -215,12 +249,7 @@ def _check_ml_model_entries(
     """Verify bundled ML model set, size caps, license, and SHA-256 pins."""
     normalized: list[tuple[str, str, int]] = []
     for raw_name, size in entries:
-        low = raw_name.replace("\\", "/").lstrip("/").lower()
-        parts = low.split("/")
-        # Allow direct rules/models/... or a single top-level archive folder.
-        is_single_prefixed = len(parts) >= 4 and parts[1] == "rules" and parts[2] == "models"
-        rel = "/".join(parts[1:]) if is_single_prefixed else low
-        normalized.append((raw_name, rel, size))
+        normalized.append((raw_name, _normalize_ml_rel(raw_name), size))
 
     model_entries = [(orig, rel, sz) for orig, rel, sz in normalized if rel.startswith("rules/models/")]
     npz_everywhere = [(orig, rel, sz) for orig, rel, sz in normalized if rel.endswith(".npz")]
@@ -241,6 +270,11 @@ def _check_ml_model_entries(
         if "/" in sub:
             findings.append(
                 Finding(orig, "unexpected-ml-model", "Nested NPZ model under rules/models/")
+            )
+            continue
+        if sub in found_names:
+            findings.append(
+                Finding(orig, "ml-model-duplicate", f"duplicate ML model entry for {sub}")
             )
             continue
         found_names[sub] = (orig, sz)
@@ -313,9 +347,11 @@ def scan_directory(
     npz_sha256: dict[str, str] = {}
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         rel = path.relative_to(root).as_posix()
-        entries.append((rel, path.stat().st_size))
-        if require_ml_model and path.suffix.lower() == ".npz":
-            npz_sha256[path.name.lower()] = hashlib.sha256(path.read_bytes()).hexdigest().lower()
+        size = path.stat().st_size
+        entries.append((rel, size))
+        model_name = _direct_ml_model_name(rel) if require_ml_model else None
+        if model_name is not None and model_name not in npz_sha256 and size <= _ML_MODEL_MAX_BYTES:
+            npz_sha256[model_name] = hashlib.sha256(path.read_bytes()).hexdigest().lower()
         findings.extend(_scan_file(path, root, source=source))
     findings.extend(
         _check_ml_model_entries(entries, require_model=require_ml_model, npz_sha256=npz_sha256)
@@ -340,10 +376,12 @@ def scan_archive(
             if _is_forbidden(name, source=source):
                 findings.append(Finding(name, "forbidden-runtime-file", "must not ship"))
                 continue
-            if require_ml_model and Path(name).suffix.lower() == ".npz":
-                npz_sha256[Path(name).name.lower()] = (
-                    hashlib.sha256(archive.read(info)).hexdigest().lower()
-                )
+            model_name = _direct_ml_model_name(name) if require_ml_model else None
+            if model_name is not None:
+                if model_name not in npz_sha256 and info.file_size <= _ML_MODEL_MAX_BYTES:
+                    digest = _bounded_zip_sha256(archive, info)
+                    if digest is not None:
+                        npz_sha256[model_name] = digest
                 continue
             if Path(name).suffix.lower() not in _TEXT_SUFFIXES:
                 continue

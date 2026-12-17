@@ -269,3 +269,73 @@ def test_gbdt_model_cache_positive_and_negative(tmp_path: Path) -> None:
         max_uncompressed_bytes=4 * 1024 * 1024,
     )
     assert m3 is not m1
+
+
+def test_gbdt_model_cache_avoids_repeated_disk_stats_and_rejects_bool_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing/valid cache hits must not re-stat disk; JSON bool schema_version rejected."""
+    from malaz.core import gbdt_ml
+
+    rules = tmp_path / "rules"
+    valid_path = rules / "models" / "valid.npz"
+    missing_path = rules / "models" / "missing.npz"
+    sha = _write_gbdt_npz(valid_path)
+
+    calls = [0]
+    orig_check = gbdt_ml.check_model_path_safety
+
+    def _counting_check(*args: object, **kwargs: object) -> Path:
+        calls[0] += 1
+        return orig_check(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(gbdt_ml, "check_model_path_safety", _counting_check)
+    cache = GbdtModelCache()
+
+    # 10 missing-model lookups -> exactly 1 disk safety check, identical cached error
+    errs: list[GbdtModelError] = []
+    for _ in range(10):
+        with pytest.raises(GbdtModelError) as exc_info:
+            cache.get_or_load(
+                rules_root=rules,
+                model_path=missing_path,
+                expected_sha256=sha,
+                expected_feature_dim=8,
+                max_zip_bytes=1024 * 1024,
+                max_uncompressed_bytes=4 * 1024 * 1024,
+            )
+        errs.append(exc_info.value)
+    assert calls[0] == 1
+    assert all(e is errs[0] for e in errs)
+
+    # 10 valid-model lookups -> exactly 1 disk safety check, identical cached model
+    calls[0] = 0
+    models = [
+        cache.get_or_load(
+            rules_root=rules,
+            model_path=valid_path,
+            expected_sha256=sha,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=4 * 1024 * 1024,
+        )
+        for _ in range(10)
+    ]
+    assert calls[0] == 1
+    assert all(m is models[0] for m in models)
+
+    # JSON bool schema_version (True == 1 in Python) must be rejected
+    bool_path = rules / "models" / "bool_sv.npz"
+    bool_sha = _write_gbdt_npz(
+        bool_path,
+        meta_override={"schema_version": True},
+    )
+    with pytest.raises(GbdtModelError, match="schema_version"):
+        load_gbdt_npz(
+            rules_root=rules,
+            model_path=bool_path,
+            expected_sha256=bool_sha,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=4 * 1024 * 1024,
+        )

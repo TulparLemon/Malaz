@@ -439,3 +439,50 @@ def test_release_gate_validates_bundled_ml_model_and_license(tmp_path):
     (sneaky / "foo" / "bar" / "rules" / "models" / "evil.npz").write_bytes(b"PK\x03\x04")
     findings_sneaky = check_release.scan_directory(sneaky)
     assert any(f.kind == "unexpected-ml-model" for f in findings_sneaky)
+
+
+def test_release_gate_decoy_npz_cannot_mask_tampered_model_pin(tmp_path):
+    """A valid decoy .npz elsewhere must never mask a tampered rules/models/*.npz pin."""
+    import zipfile
+
+    from malaz import config as malaz_config
+
+    pe_bytes = (malaz_config.RULES_DIR / "models" / "pe_ember2024_v1.npz").read_bytes()
+    pdf_bytes = (malaz_config.RULES_DIR / "models" / "pdf_ember2024_v1.npz").read_bytes()
+
+    root = tmp_path / "pkg"
+    models = root / "rules" / "models"
+    models.mkdir(parents=True)
+    (models / "pe_ember2024_v1.npz").write_bytes(pe_bytes)
+    (models / "pdf_ember2024_v1.npz").write_bytes(b"TAMPERED_PDF_MODEL")
+    (models / "LICENSE-Apache-2.0-EMBER2024.txt").write_text("Apache-2.0", encoding="utf-8")
+    decoy = root / "zz_decoy"
+    decoy.mkdir()
+    (decoy / "pdf_ember2024_v1.npz").write_bytes(pdf_bytes)
+
+    dir_findings = check_release.scan_directory(root, require_ml_model=True)
+    dir_kinds = {f.kind for f in dir_findings}
+    assert "ml-model-sha256-mismatch" in dir_kinds
+    assert "unexpected-ml-model" in dir_kinds
+
+    zip_path = tmp_path / "pkg.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("pkg/rules/models/pe_ember2024_v1.npz", pe_bytes)
+        zf.writestr("pkg/rules/models/pdf_ember2024_v1.npz", b"TAMPERED_PDF_MODEL")
+        zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
+        zf.writestr("pkg/zz_decoy/pdf_ember2024_v1.npz", pdf_bytes)
+
+    zip_findings = check_release.scan_archive(zip_path, require_ml_model=True)
+    zip_kinds = {f.kind for f in zip_findings}
+    assert "ml-model-sha256-mismatch" in zip_kinds
+    assert "unexpected-ml-model" in zip_kinds
+
+    # Duplicate normalized model entry inside archive must be flagged
+    dup_zip = tmp_path / "dup.zip"
+    with zipfile.ZipFile(dup_zip, "w") as zf:
+        zf.writestr("pkg/rules/models/pe_ember2024_v1.npz", pe_bytes)
+        zf.writestr("pkg/rules/models/pdf_ember2024_v1.npz", pdf_bytes)
+        zf.writestr("rules/models/pdf_ember2024_v1.npz", b"TAMPERED_DUP")
+        zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
+    dup_findings = check_release.scan_archive(dup_zip, require_ml_model=True)
+    assert any(f.kind == "ml-model-duplicate" for f in dup_findings)
