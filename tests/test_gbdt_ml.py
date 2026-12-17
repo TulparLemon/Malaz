@@ -407,3 +407,100 @@ def test_gbdt_rejects_float_meta_and_cache_key_includes_caps(tmp_path: Path) -> 
         }
         with pytest.raises(GbdtModelError):
             cache.get_or_load(**kwargs)
+
+
+def test_gbdt_rejects_spoofed_zip_header_forged_crc_bomb(tmp_path: Path) -> None:
+    """Spoofed ZIP file_size + forged prefix CRC cannot bypass load_gbdt_npz cap."""
+    import hashlib
+    import io
+    import struct
+    import zipfile
+    import zlib
+
+    rules = tmp_path / "rules"
+    models = rules / "models"
+    models.mkdir(parents=True)
+
+    def _npy_bytes(arr: np.ndarray) -> bytes:
+        buf = io.BytesIO()
+        np.save(buf, arr, allow_pickle=False)
+        return buf.getvalue()
+
+    def _patch_entry(
+        zip_path: Path, entry_name: str, new_size: int, *, new_crc: int | None = None
+    ) -> None:
+        raw = bytearray(zip_path.read_bytes())
+        target = entry_name.encode("utf-8")
+        for sig, flen_off, name_off, crc_off, sz_off in (
+            (b"PK\x03\x04", 26, 30, 14, 22),
+            (b"PK\x01\x02", 28, 46, 16, 24),
+        ):
+            pos = raw.find(sig)
+            patched = False
+            while pos != -1:
+                flen = struct.unpack_from("<H", raw, pos + flen_off)[0]
+                if raw[pos + name_off : pos + name_off + flen] == target:
+                    if new_crc is not None:
+                        struct.pack_into("<I", raw, pos + crc_off, new_crc)
+                    struct.pack_into("<I", raw, pos + sz_off, new_size)
+                    patched = True
+                    break
+                pos = raw.find(sig, pos + 4)
+            assert patched
+        zip_path.write_bytes(bytes(raw))
+
+    valid_left = _npy_bytes(np.array([-1], dtype=np.int32))
+    other_members = {
+        "right_child.npy": _npy_bytes(np.array([-1], dtype=np.int32)),
+        "split_feature.npy": _npy_bytes(np.array([0], dtype=np.uint16)),
+        "threshold.npy": _npy_bytes(np.array([0.0], dtype=np.float64)),
+        "leaf_value.npy": _npy_bytes(np.array([0.0], dtype=np.float64)),
+        "default_left.npy": _npy_bytes(np.array([0], dtype=np.uint8)),
+        "tree_offsets.npy": _npy_bytes(np.array([0], dtype=np.int32)),
+        "base_score.npy": _npy_bytes(np.array([0.0], dtype=np.float64)),
+        "thresholds.npy": _npy_bytes(np.array([0.5, 0.8], dtype=np.float64)),
+        "meta_json.npy": _npy_bytes(
+            np.frombuffer(b'{"schema_version":1,"feature_dim":8}', dtype=np.uint8)
+        ),
+    }
+
+    # Case 1: Valid prefix + 2 MiB hidden deflate bomb with forged size & CRC.
+    bomb_path = models / "forged_bomb.npz"
+    with zipfile.ZipFile(bomb_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("left_child.npy", valid_left + b"\x00" * (2 * 1024 * 1024))
+        for mname, mdata in other_members.items():
+            zf.writestr(mname, mdata)
+    _patch_entry(
+        bomb_path,
+        "left_child.npy",
+        len(valid_left),
+        new_crc=zlib.crc32(valid_left) & 0xFFFFFFFF,
+    )
+    bomb_sha = hashlib.sha256(bomb_path.read_bytes()).hexdigest()
+    with pytest.raises(GbdtModelError, match="uncompressed payload exceeds safety cap"):
+        load_gbdt_npz(
+            rules_root=rules,
+            model_path=bomb_path,
+            expected_sha256=bomb_sha,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=512 * 1024,
+        )
+
+    # Case 2: Spoofed file_size header on an in-cap member fails closed.
+    hdr_path = models / "header_mismatch.npz"
+    with zipfile.ZipFile(hdr_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("left_child.npy", valid_left)
+        for mname, mdata in other_members.items():
+            zf.writestr(mname, mdata)
+    _patch_entry(hdr_path, "left_child.npy", len(valid_left) - 4)
+    hdr_sha = hashlib.sha256(hdr_path.read_bytes()).hexdigest()
+    with pytest.raises(GbdtModelError, match="header mismatch"):
+        load_gbdt_npz(
+            rules_root=rules,
+            model_path=hdr_path,
+            expected_sha256=hdr_sha,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=512 * 1024,
+        )

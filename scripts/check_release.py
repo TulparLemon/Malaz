@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import zipfile
+import zlib
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -226,7 +227,11 @@ def _direct_ml_model_name(raw_name: str) -> str | None:
 
 
 def _bounded_zip_sha256(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str | None:
-    """Hash a ZIP entry up to ``_ML_MODEL_MAX_BYTES``; return None if it exceeds cap."""
+    """Hash a ZIP entry up to ``_ML_MODEL_MAX_BYTES``; return None if it exceeds cap.
+
+    Raises ``zipfile.BadZipFile`` if actual decompressed size disagrees with
+    ``info.file_size`` or if decompression / CRC verification fails.
+    """
     # Do not let a spoofed header file_size clamp ZipExtFile decompression early.
     probe = copy.copy(info)
     probe.file_size = _ML_MODEL_MAX_BYTES + 65536 + 1
@@ -241,6 +246,10 @@ def _bounded_zip_sha256(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str 
             if total > _ML_MODEL_MAX_BYTES:
                 return None
             h.update(chunk)
+    if total != info.file_size:
+        raise zipfile.BadZipFile(
+            f"ZIP header file_size ({info.file_size}) disagrees with decompressed size ({total})"
+        )
     return h.hexdigest().lower()
 
 
@@ -381,6 +390,7 @@ def scan_archive(
         return [Finding(str(path), "invalid-target", "target must be an existing archive")]
     entries: list[tuple[str, int]] = []
     npz_sha256: dict[str, str] = {}
+    seen_model_names: set[str] = set()
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
             if info.is_dir():
@@ -390,21 +400,39 @@ def scan_archive(
             if _is_forbidden(name, source=source):
                 findings.append(Finding(name, "forbidden-runtime-file", "must not ship"))
                 continue
-            model_name = _direct_ml_model_name(name) if require_ml_model else None
+            model_name = _direct_ml_model_name(name)
             if model_name is not None:
-                if model_name not in npz_sha256 and info.file_size <= _ML_MODEL_MAX_BYTES:
-                    digest = _bounded_zip_sha256(archive, info)
-                    if digest is None:
+                is_first = model_name not in seen_model_names
+                seen_model_names.add(model_name)
+                if info.file_size <= _ML_MODEL_MAX_BYTES:
+                    try:
+                        digest = _bounded_zip_sha256(archive, info)
+                    except (
+                        zipfile.BadZipFile,
+                        zlib.error,
+                        EOFError,
+                        RuntimeError,
+                        NotImplementedError,
+                    ) as exc:
                         findings.append(
                             Finding(
                                 name,
-                                "ml-model-too-large",
-                                "bundled ML model exceeds 3 MiB cap when decompressed "
-                                f"(>{_ML_MODEL_MAX_BYTES} bytes)",
+                                "ml-model-corrupt",
+                                f"bundled ML model ZIP entry is corrupt or header-mismatched: {exc}",
                             )
                         )
                     else:
-                        npz_sha256[model_name] = digest
+                        if digest is None:
+                            findings.append(
+                                Finding(
+                                    name,
+                                    "ml-model-too-large",
+                                    "bundled ML model exceeds 3 MiB cap when decompressed "
+                                    f"(>{_ML_MODEL_MAX_BYTES} bytes)",
+                                )
+                            )
+                        elif require_ml_model and is_first:
+                            npz_sha256[model_name] = digest
                 continue
             if Path(name).suffix.lower() not in _TEXT_SUFFIXES:
                 continue

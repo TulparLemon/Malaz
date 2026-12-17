@@ -9,6 +9,7 @@ acyclic tree-graph verification, and thread-safe positive/negative caching.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import hmac
 import io
@@ -368,11 +369,16 @@ def load_gbdt_npz(
             member_blobs: dict[str, bytes] = {}
             for zi in infos:
                 chunks: list[bytes] = []
-                with zf.open(zi, "r") as mfh:
+                member_actual = 0
+                # Do not let a spoofed header file_size clamp ZipExtFile decompression early.
+                probe = copy.copy(zi)
+                probe.file_size = max_uncompressed_bytes + 65536 + 1
+                with zf.open(probe, "r") as mfh:
                     while True:
                         chunk = mfh.read(65536)
                         if not chunk:
                             break
+                        member_actual += len(chunk)
                         total_actual_uncompressed += len(chunk)
                         if total_actual_uncompressed > max_uncompressed_bytes:
                             raise error_cls(
@@ -380,6 +386,10 @@ def load_gbdt_npz(
                                 f"({max_uncompressed_bytes} bytes)"
                             )
                         chunks.append(chunk)
+                if member_actual != zi.file_size:
+                    raise error_cls(
+                        f"{label} model member size header mismatch for {zi.filename}"
+                    )
                 if zi.filename.endswith(".npy"):
                     member_blobs[zi.filename[:-4]] = b"".join(chunks)
 
