@@ -486,3 +486,91 @@ def test_release_gate_decoy_npz_cannot_mask_tampered_model_pin(tmp_path):
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
     dup_findings = check_release.scan_archive(dup_zip, require_ml_model=True)
     assert any(f.kind == "ml-model-duplicate" for f in dup_findings)
+
+
+def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_path):
+    """M1: Spoofed ZIP file_size (>3 MiB decompressed) and omitted SHA-256 fail closed."""
+    import struct
+
+    from malaz import config as malaz_config
+
+    pe_bytes = (malaz_config.RULES_DIR / "models" / "pe_ember2024_v1.npz").read_bytes()
+    oversized = b"\x00" * (check_release._ML_MODEL_MAX_BYTES + 4096)
+    target_entry = "pkg/rules/models/pdf_ember2024_v1.npz"
+
+    zip_path = tmp_path / "spoofed_size.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("pkg/rules/models/pe_ember2024_v1.npz", pe_bytes)
+        zf.writestr(target_entry, oversized)
+        zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
+
+    # Spoof the ZIP header uncompressed_size to 100 bytes in both LFH and CDH.
+    raw = bytearray(zip_path.read_bytes())
+    target_bytes = target_entry.encode("utf-8")
+    real_size_le = struct.pack("<I", len(oversized))
+    spoof_size_le = struct.pack("<I", 100)
+
+    lfh_pos = raw.find(b"PK\x03\x04")
+    patched_lfh = False
+    while lfh_pos != -1:
+        fname_len = struct.unpack_from("<H", raw, lfh_pos + 26)[0]
+        if raw[lfh_pos + 30 : lfh_pos + 30 + fname_len] == target_bytes:
+            assert bytes(raw[lfh_pos + 22 : lfh_pos + 26]) == real_size_le
+            raw[lfh_pos + 22 : lfh_pos + 26] = spoof_size_le
+            patched_lfh = True
+            break
+        lfh_pos = raw.find(b"PK\x03\x04", lfh_pos + 4)
+
+    cdh_pos = raw.find(b"PK\x01\x02")
+    patched_cdh = False
+    while cdh_pos != -1:
+        fname_len = struct.unpack_from("<H", raw, cdh_pos + 28)[0]
+        if raw[cdh_pos + 46 : cdh_pos + 46 + fname_len] == target_bytes:
+            assert bytes(raw[cdh_pos + 24 : cdh_pos + 28]) == real_size_le
+            raw[cdh_pos + 24 : cdh_pos + 28] = spoof_size_le
+            patched_cdh = True
+            break
+        cdh_pos = raw.find(b"PK\x01\x02", cdh_pos + 4)
+
+    assert patched_lfh and patched_cdh
+    zip_path.write_bytes(bytes(raw))
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        spoof_info = zf.getinfo(target_entry)
+        assert spoof_info.file_size == 100 <= check_release._ML_MODEL_MAX_BYTES
+
+    zip_findings = check_release.scan_archive(zip_path, require_ml_model=True)
+    zip_kinds = {f.kind for f in zip_findings}
+    assert "ml-model-too-large" in zip_kinds
+    assert "ml-model-sha256-missing" in zip_kinds
+
+    # Direct call to _check_ml_model_entries(require_model=True) without npz_sha256 fails closed.
+    valid_entries = [
+        ("rules/models/pe_ember2024_v1.npz", 1024),
+        ("rules/models/pdf_ember2024_v1.npz", 1024),
+        ("rules/models/LICENSE-Apache-2.0-EMBER2024.txt", 128),
+    ]
+    missing_sha_findings = check_release._check_ml_model_entries(
+        valid_entries, require_model=True
+    )
+    missing_sha_paths = {
+        f.path for f in missing_sha_findings if f.kind == "ml-model-sha256-missing"
+    }
+    assert missing_sha_paths == {
+        "rules/models/pe_ember2024_v1.npz",
+        "rules/models/pdf_ember2024_v1.npz",
+    }
+
+    # Oversized entry already reported via ml-model-size is not duplicated as ml-model-sha256-missing.
+    pinned = check_release._pinned_ml_model_sha256s()
+    oversized_entries = [
+        ("rules/models/pe_ember2024_v1.npz", 1024),
+        ("rules/models/pdf_ember2024_v1.npz", check_release._ML_MODEL_MAX_BYTES + 1),
+        ("rules/models/LICENSE-Apache-2.0-EMBER2024.txt", 128),
+    ]
+    oversized_findings = check_release._check_ml_model_entries(
+        oversized_entries,
+        require_model=True,
+        npz_sha256={"pe_ember2024_v1.npz": pinned["pe_ember2024_v1.npz"]},
+    )
+    assert [f.kind for f in oversized_findings] == ["ml-model-size"]

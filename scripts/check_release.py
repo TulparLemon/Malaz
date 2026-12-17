@@ -8,6 +8,7 @@ publication.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import re
 import shutil
@@ -226,9 +227,12 @@ def _direct_ml_model_name(raw_name: str) -> str | None:
 
 def _bounded_zip_sha256(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str | None:
     """Hash a ZIP entry up to ``_ML_MODEL_MAX_BYTES``; return None if it exceeds cap."""
+    # Do not let a spoofed header file_size clamp ZipExtFile decompression early.
+    probe = copy.copy(info)
+    probe.file_size = _ML_MODEL_MAX_BYTES + 65536 + 1
     h = hashlib.sha256()
     total = 0
-    with archive.open(info, "r") as fh:
+    with archive.open(probe, "r") as fh:
         while True:
             chunk = fh.read(65536)
             if not chunk:
@@ -311,7 +315,7 @@ def _check_ml_model_entries(
 
     if require_model:
         pinned = _pinned_ml_model_sha256s()
-        sha_lookup = npz_sha256 or {}
+        sha_lookup = {k.lower(): v for k, v in (npz_sha256 or {}).items()}
         for model_name, expected_pin in sorted(pinned.items()):
             if not _is_valid_sha256_hex(expected_pin):
                 findings.append(
@@ -322,9 +326,19 @@ def _check_ml_model_entries(
                     )
                 )
                 continue
-            actual_sha = sha_lookup.get(model_name.lower())
+            model_key = model_name.lower()
+            actual_sha = sha_lookup.get(model_key)
             if actual_sha is None:
-                continue  # Already reported via ml-model-count
+                if model_key not in found_names or found_names[model_key][1] > _ML_MODEL_MAX_BYTES:
+                    continue  # Already reported via ml-model-count or ml-model-size
+                findings.append(
+                    Finding(
+                        f"rules/models/{model_name}",
+                        "ml-model-sha256-missing",
+                        f"SHA-256 digest missing for {model_name}",
+                    )
+                )
+                continue
             if actual_sha != expected_pin:
                 findings.append(
                     Finding(
@@ -380,7 +394,16 @@ def scan_archive(
             if model_name is not None:
                 if model_name not in npz_sha256 and info.file_size <= _ML_MODEL_MAX_BYTES:
                     digest = _bounded_zip_sha256(archive, info)
-                    if digest is not None:
+                    if digest is None:
+                        findings.append(
+                            Finding(
+                                name,
+                                "ml-model-too-large",
+                                "bundled ML model exceeds 3 MiB cap when decompressed "
+                                f"(>{_ML_MODEL_MAX_BYTES} bytes)",
+                            )
+                        )
+                    else:
                         npz_sha256[model_name] = digest
                 continue
             if Path(name).suffix.lower() not in _TEXT_SUFFIXES:

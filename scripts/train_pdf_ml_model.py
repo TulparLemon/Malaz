@@ -6,14 +6,14 @@ Run exclusively inside the separate training venv ``C:\\MalazData\\.venv-ml-trai
 ``C:\\Malaz\\.venv``.
 
 Strict 3-Way Chronological Split (ZERO Test-Set Leakage):
-  1. Weeks 1-44 of ``PDF_train.zip`` (~44,000 PDFs): LightGBM training.
-  2. Weeks 45-48 of ``PDF_train.zip`` (~4,000 PDFs): Early stopping & selection.
-  3. Weeks 49-52 of ``PDF_train.zip`` (~4,000 PDFs, ~2,000 benign)
-     + ``clean-cal-v1`` benign PDFs + ``corpus_v2``/``benign`` PDFs:
+  1. Weeks 1-44 of ``PDF_train.zip`` (88,000 of 104,000 PDFs): LightGBM training.
+  2. Weeks 45-48 of ``PDF_train.zip`` (8,000 PDFs): Early stopping & selection.
+  3. Weeks 49-52 of ``PDF_train.zip`` (8,000 PDFs, 4,000 benign)
+     + ``clean-cal-v1`` benign PDFs + ``corpus_v2``/``benign`` PDFs (60):
      Exclusive calibration of ``(t_med, t_high)``.
   4. Single unburned final evaluation AFTER freezing model & thresholds:
-     - ``PDF_test.zip`` (12,000 chronological PDFs, Weeks 53-64, 6,000 benign)
-     - ``challenge.zip`` (filter ``file_type == "PDF"``, ~805 evasive PDFs)
+     - ``PDF_test.zip`` (24,000 chronological PDFs, Weeks 53-64, 12,000 benign / 12,000 malicious)
+     - ``challenge.zip`` (filter ``file_type == "PDF"``, 805 evasive PDFs)
      - SHA-256 overlap audit against local benign/corpus sets.
 """
 

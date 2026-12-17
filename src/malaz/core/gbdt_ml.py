@@ -499,10 +499,18 @@ def load_gbdt_npz(
     if not isinstance(meta, dict):
         raise error_cls("meta_json must decode to a JSON object")
     raw_sv = meta.get("schema_version")
-    if isinstance(raw_sv, bool) or raw_sv != expected_schema_version:
+    if (
+        not isinstance(raw_sv, int)
+        or isinstance(raw_sv, bool)
+        or raw_sv != expected_schema_version
+    ):
         raise error_cls(f"Unsupported {label} schema_version: {raw_sv}")
     raw_fd = meta.get("feature_dim")
-    if isinstance(raw_fd, bool) or raw_fd != expected_feature_dim:
+    if (
+        not isinstance(raw_fd, int)
+        or isinstance(raw_fd, bool)
+        or raw_fd != expected_feature_dim
+    ):
         raise error_cls(f"Unsupported {label} feature_dim: {raw_fd}")
 
     actual_max_depth = _validate_tree_graph(
@@ -547,7 +555,19 @@ def load_gbdt_npz(
     )
 
 
-_CacheKey = tuple[str, str, str, int, int, type[GbdtModelError]]
+_CacheKey = tuple[
+    str,
+    str,
+    str,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    type[GbdtModelError],
+]
 
 
 class GbdtModelCache:
@@ -586,6 +606,11 @@ class GbdtModelCache:
             pin,
             expected_feature_dim,
             expected_schema_version,
+            max_zip_bytes,
+            max_uncompressed_bytes,
+            max_depth,
+            max_trees,
+            max_nodes,
             error_cls,
         )
         with self._lock:

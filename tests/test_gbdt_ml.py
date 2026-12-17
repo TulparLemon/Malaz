@@ -339,3 +339,71 @@ def test_gbdt_model_cache_avoids_repeated_disk_stats_and_rejects_bool_meta(
             max_zip_bytes=1024 * 1024,
             max_uncompressed_bytes=4 * 1024 * 1024,
         )
+
+
+def test_gbdt_rejects_float_meta_and_cache_key_includes_caps(tmp_path: Path) -> None:
+    """N2: Float schema_version/feature_dim rejected; cache key distinguishes cap bounds."""
+    rules = tmp_path / "rules"
+
+    float_sv_path = rules / "models" / "float_sv.npz"
+    float_sv_sha = _write_gbdt_npz(float_sv_path, meta_override={"schema_version": 1.0})
+    with pytest.raises(GbdtModelError, match="schema_version"):
+        load_gbdt_npz(
+            rules_root=rules,
+            model_path=float_sv_path,
+            expected_sha256=float_sv_sha,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=4 * 1024 * 1024,
+        )
+
+    float_fd_path = rules / "models" / "float_fd.npz"
+    float_fd_sha = _write_gbdt_npz(float_fd_path, meta_override={"feature_dim": 8.0})
+    with pytest.raises(GbdtModelError, match="feature_dim"):
+        load_gbdt_npz(
+            rules_root=rules,
+            model_path=float_fd_path,
+            expected_sha256=float_fd_sha,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=4 * 1024 * 1024,
+        )
+
+    valid_path = rules / "models" / "caps.npz"
+    valid_sha = _write_gbdt_npz(valid_path)
+    cache = GbdtModelCache()
+    loaded = cache.get_or_load(
+        rules_root=rules,
+        model_path=valid_path,
+        expected_sha256=valid_sha,
+        expected_feature_dim=8,
+        max_zip_bytes=1024 * 1024,
+        max_uncompressed_bytes=4 * 1024 * 1024,
+        max_depth=32,
+        max_trees=4096,
+        max_nodes=250_000,
+    )
+    assert len(loaded.tree_offsets) >= 1
+
+    # Each tightened cap must miss the permissive cache entry and fail closed.
+    for cap_kwargs in (
+        {"max_zip_bytes": 16},
+        {"max_uncompressed_bytes": 16},
+        {"max_depth": 0},
+        {"max_trees": 0},
+        {"max_nodes": 1},
+    ):
+        kwargs = {
+            "rules_root": rules,
+            "model_path": valid_path,
+            "expected_sha256": valid_sha,
+            "expected_feature_dim": 8,
+            "max_zip_bytes": 1024 * 1024,
+            "max_uncompressed_bytes": 4 * 1024 * 1024,
+            "max_depth": 32,
+            "max_trees": 4096,
+            "max_nodes": 250_000,
+            **cap_kwargs,
+        }
+        with pytest.raises(GbdtModelError):
+            cache.get_or_load(**kwargs)
