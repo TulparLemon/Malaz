@@ -485,11 +485,12 @@
       "PDF_KW_EmbeddedFile",
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
-      "PDF_EMBEDDED_FILES"
+      "PDF_EMBEDDED_FILES",
+      "PDF_ML_HIGH"
     ],
-    "score": 20,
+    "score": 55,
     "type": "pdf"
   },
   "malicious/encrypted_aes.zip": {
@@ -605,11 +606,12 @@
     "notes": [
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
-      "PDF_KW_JavaScript"
+      "PDF_KW_JavaScript",
+      "PDF_ML_HIGH"
     ],
-    "score": 20,
+    "score": 55,
     "type": "pdf"
   },
   "malicious/js_obfuscated.pdf": {
@@ -625,7 +627,8 @@
       "PDF_JS_SUSPICIOUS",
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
-      "PDF_KW_OpenAction"
+      "PDF_KW_OpenAction",
+      "PDF_ML_HIGH"
     ],
     "score": 100,
     "type": "pdf"
@@ -4064,9 +4067,10 @@
       "PDF_KW_AA",
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 70,
+    "score": 100,
     "type": "pdf"
   },
   "v2/pdf_aa_1.pdf": {
@@ -4078,9 +4082,10 @@
       "PDF_KW_AA",
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 70,
+    "score": 100,
     "type": "pdf"
   },
   "v2/pdf_aa_2.pdf": {
@@ -4092,9 +4097,10 @@
       "PDF_KW_AA",
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 70,
+    "score": 100,
     "type": "pdf"
   },
   "v2/pdf_action_0.pdf": {
@@ -4102,12 +4108,13 @@
       "BINARY_IOC",
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
       "PDF_KW_SubmitForm",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 40,
+    "score": 75,
     "type": "pdf"
   },
   "v2/pdf_action_1.pdf": {
@@ -4115,12 +4122,13 @@
       "BINARY_IOC",
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
       "PDF_KW_SubmitForm",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 40,
+    "score": 75,
     "type": "pdf"
   },
   "v2/pdf_action_2.pdf": {
@@ -4128,36 +4136,39 @@
       "BINARY_IOC",
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
       "PDF_KW_SubmitForm",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 40,
+    "score": 75,
     "type": "pdf"
   },
   "v2/pdf_appended_0.pdf": {
     "notes": [
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN",
       "YARA_Generic_Shellcode_Nopsled"
     ],
-    "score": 40,
+    "score": 75,
     "type": "pdf"
   },
   "v2/pdf_appended_1.pdf": {
     "notes": [
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN",
       "YARA_Generic_Shellcode_Nopsled"
     ],
-    "score": 40,
+    "score": 75,
     "type": "pdf"
   },
   "v2/pdf_appended_2.pdf": {
@@ -4176,57 +4187,62 @@
     "notes": [
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN",
       "YARA_Generic_Shellcode_Nopsled"
     ],
-    "score": 40,
+    "score": 75,
     "type": "pdf"
   },
   "v2/pdf_appended_4.pdf": {
     "notes": [
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN",
       "YARA_Generic_Shellcode_Nopsled"
     ],
-    "score": 40,
+    "score": 75,
     "type": "pdf"
   },
   "v2/pdf_embedded_0.pdf": {
     "notes": [
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 25,
+    "score": 60,
     "type": "pdf"
   },
   "v2/pdf_embedded_1.pdf": {
     "notes": [
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 25,
+    "score": 60,
     "type": "pdf"
   },
   "v2/pdf_embedded_2.pdf": {
     "notes": [
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 25,
+    "score": 60,
     "type": "pdf"
   },
   "v2/pdf_js_0.pdf": {
@@ -4237,9 +4253,10 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 65,
+    "score": 100,
     "type": "pdf"
   },
   "v2/pdf_js_1.pdf": {
@@ -4250,9 +4267,10 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 65,
+    "score": 100,
     "type": "pdf"
   },
   "v2/pdf_js_2.pdf": {
@@ -4263,9 +4281,10 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 65,
+    "score": 100,
     "type": "pdf"
   },
   "v2/pdf_launch_0.pdf": {
@@ -4275,9 +4294,10 @@
     "risk": "RED",
     "rules": [
       "PDF_KW_Launch",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 75,
+    "score": 100,
     "type": "pdf"
   },
   "v2/pdf_launch_1.pdf": {
@@ -4287,9 +4307,10 @@
     "risk": "RED",
     "rules": [
       "PDF_KW_Launch",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 75,
+    "score": 100,
     "type": "pdf"
   },
   "v2/pdf_launch_2.pdf": {
@@ -4299,9 +4320,10 @@
     "risk": "RED",
     "rules": [
       "PDF_KW_Launch",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 75,
+    "score": 100,
     "type": "pdf"
   },
   "v2/pdf_obfuscated_0.pdf": {
@@ -4312,9 +4334,10 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript_OBF",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 65,
+    "score": 100,
     "type": "pdf"
   },
   "v2/pdf_obfuscated_1.pdf": {
@@ -4325,9 +4348,10 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript_OBF",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 65,
+    "score": 100,
     "type": "pdf"
   },
   "v2/pdf_obfuscated_2.pdf": {
@@ -4338,9 +4362,10 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript_OBF",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 65,
+    "score": 100,
     "type": "pdf"
   },
   "v2/pdf_objstm_0.pdf": {
@@ -4348,11 +4373,12 @@
       "PDF_KW_ObjStm",
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 25,
+    "score": 60,
     "type": "pdf"
   },
   "v2/pdf_objstm_1.pdf": {
@@ -4360,11 +4386,12 @@
       "PDF_KW_ObjStm",
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 25,
+    "score": 60,
     "type": "pdf"
   },
   "v2/pdf_objstm_2.pdf": {
@@ -4372,35 +4399,38 @@
       "PDF_KW_ObjStm",
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 25,
+    "score": 60,
     "type": "pdf"
   },
   "v2/pdf_openaction_0.pdf": {
     "notes": [
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
       "PDF_KW_OpenAction",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 40,
+    "score": 75,
     "type": "pdf"
   },
   "v2/pdf_openaction_1.pdf": {
     "notes": [
       "PDF_KW_Page"
     ],
-    "risk": "YELLOW",
+    "risk": "RED",
     "rules": [
       "PDF_KW_OpenAction",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 40,
+    "score": 75,
     "type": "pdf"
   },
   "v2/pdf_openaction_2.pdf": {
@@ -4422,9 +4452,10 @@
     "risk": "RED",
     "rules": [
       "PDF_KW_RichMedia",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 55,
+    "score": 90,
     "type": "pdf"
   },
   "v2/pdf_richmedia_1.pdf": {
@@ -4434,9 +4465,10 @@
     "risk": "RED",
     "rules": [
       "PDF_KW_RichMedia",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 55,
+    "score": 90,
     "type": "pdf"
   },
   "v2/pdf_richmedia_2.pdf": {
@@ -4446,9 +4478,10 @@
     "risk": "RED",
     "rules": [
       "PDF_KW_RichMedia",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN"
     ],
-    "score": 55,
+    "score": 90,
     "type": "pdf"
   },
   "v2/pdf_uri_0.pdf": {
@@ -6162,11 +6195,12 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN",
       "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 95,
+    "score": 100,
     "type": "zip"
   },
   "v2/zip_exe_1.zip": {
@@ -6180,11 +6214,12 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN",
       "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 95,
+    "score": 100,
     "type": "zip"
   },
   "v2/zip_exe_2.zip": {
@@ -6198,11 +6233,12 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN",
       "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 95,
+    "score": 100,
     "type": "zip"
   },
   "v2/zip_exe_3.zip": {
@@ -6216,11 +6252,12 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN",
       "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 95,
+    "score": 100,
     "type": "zip"
   },
   "v2/zip_exe_4.zip": {
@@ -6234,11 +6271,12 @@
     "rules": [
       "PDF_KW_JS",
       "PDF_KW_JavaScript",
+      "PDF_ML_HIGH",
       "PDF_PARSE_WARN",
       "PE_ML_HIGH",
       "PE_UNSIGNED"
     ],
-    "score": 95,
+    "score": 100,
     "type": "zip"
   },
   "v2/zip_many_0.zip": {

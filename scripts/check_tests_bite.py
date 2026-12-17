@@ -874,7 +874,7 @@ MUTATIONS: tuple[Mutation, ...] = (
     ),
     Mutation(
         name="pe-ml-sha256-pin-aus",
-        file="src/malaz/core/pe_ml.py",
+        file="src/malaz/core/gbdt_ml.py",
         old="    if not hmac.compare_digest(actual_sha, pin):",
         new="    if False and not hmac.compare_digest(actual_sha, pin):",
         test="tests/test_pe_ml.py::test_pe_ml_tampered_sha256_returns_unavailable",
@@ -949,8 +949,57 @@ MUTATIONS: tuple[Mutation, ...] = (
             "QuickScanPopup niemals als GRUEN erscheinen (§3.1-Vollstaendigkeitsinvariante)."
         ),
     ),
+    Mutation(
+        name="pdf-ml-sha256-pin-aus",
+        file="src/malaz/core/pdf_ml.py",
+        old=(
+            "    pin = (\n"
+            "        expected_sha256 if expected_sha256 is not None else PDF_ML_MODEL_SHA256\n"
+            "    ).strip().lower()"
+        ),
+        new=(
+            '    pin = __import__("hashlib").sha256(target.read_bytes()).hexdigest().lower()'
+        ),
+        test="tests/test_pdf_ml.py::test_pdf_ml_tampered_sha256_returns_unavailable",
+        why=(
+            "Spec 023 (#65): ohne SHA-256-Pinning in pdf_ml.py koennte ein "
+            "manipuliertes pdf_ember2024_v1.npz-Modell still geladen werden statt PDF_ML_UNAVAILABLE."
+        ),
+    ),
+    Mutation(
+        name="pdf-ml-high-threshold-aus",
+        file="src/malaz/pipelines/pdf_pipeline.py",
+        old='        if outcome.band == "high":',
+        new='        if False and outcome.band == "high":',
+        test="tests/test_pdf_ml.py::test_pdf_ml_pipeline_high_and_scoring",
+        why=(
+            "Spec 023 (#66): ohne PDF_ML_HIGH-Emission verliert das Offline-PDF-ML-"
+            "Modell seinen Triage-Beitrag auf boesartigen PDFs."
+        ),
+    ),
+    Mutation(
+        name="pdf-ml-skipped-incomplete-aus",
+        file="src/malaz/models.py",
+        old='        "PDF_ML_SKIPPED",\n        "PDF_ML_UNAVAILABLE",',
+        new='        "PDF_ML_UNAVAILABLE",',
+        test="tests/test_pdf_ml.py::test_pdf_ml_incomplete_rules_registered",
+        why=(
+            "Spec 023 (#67): ohne PDF_ML_SKIPPED in _INCOMPLETE_RULES wuerde ein "
+            "uebersprungener PDF-ML-Scan still als vollstaendig geprueft erscheinen."
+        ),
+    ),
+    Mutation(
+        name="pdf-lure-image-link-aus",
+        file="src/malaz/pipelines/pdf_pipeline.py",
+        old="                lure_ind = detect_lure_image_link(pdf, walk, source=self.name)",
+        new="                lure_ind = None",
+        test="tests/test_pdf_ml.py::test_pdf_lure_image_link_positive_and_evasion",
+        why=(
+            "Spec 023 (#68): ohne PDF_LURE_IMAGE_LINK entkommen textlose 1-2-seitige "
+            "Bild-Koeder-Phishing-PDFs mit externem Link."
+        ),
+    ),
 )
-
 
 def _apply(text: str, mutation: Mutation) -> str | None:
     """Ersetzt genau ein Vorkommen — oder meldet, dass der Anker fehlt."""

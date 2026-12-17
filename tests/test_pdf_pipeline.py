@@ -1154,13 +1154,16 @@ def test_formatuebliche_schluesselwoerter_tragen_kein_gewicht():
         assert regeln[regel].detail, "der Befund bleibt trotzdem sichtbar"
 
 
-def test_javascript_praesenz_ist_gelb_nicht_gruen():
+def test_javascript_praesenz_ist_gelb_nicht_gruen(monkeypatch):
     """Mit Gewicht 0 wurde ein JS-PDF KOMPLETT GRUEN — das war zu weit.
 
     Ein PDF, das JavaScript enthaelt, ist ein "schau hin", kein Freibrief.
     Gemessen am Fixture js_no_autostart.pdf: YELLOW 30 -> GRUEN 0 mit
     Gewicht 0, mit 10 wieder YELLOW.
     """
+    # Isolate JS keyword-weight verdict from Offline PDF-ML (Spec 023), otherwise
+    # PDF_ML_HIGH (+35) would both elevate this stub to RED and mask a weight-0 regression.
+    monkeypatch.setattr(config, "PDF_ML_ENABLED", False)
     roh = _pdf(b"<</S/JavaScript/JS(app.alert\\(1\\);)>>")
     inds = PdfPipeline().analyze(_ctx(roh))
     js = [i for i in inds if i.rule_id in ("PDF_KW_JS", "PDF_KW_JavaScript")]

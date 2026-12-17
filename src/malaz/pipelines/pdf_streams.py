@@ -26,6 +26,57 @@ def has_pdf_text_ops(data: bytes) -> bool:
     """Return True if a PDF content/form stream contains text-showing operators."""
     return bool(data and PDF_TEXT_OP_RE.search(data))
 
+
+# Linear O(N) inline-image operator tokens (BI ... ID ... EI).
+_PDF_INLINE_BI_RE = re.compile(rb"(?:^|[\s\r\n])BI(?=[\s\r\n/])")
+_PDF_INLINE_ID_RE = re.compile(rb"(?:^|[\s\r\n\]\)>])ID(?=[\s\r\n])")
+_PDF_WS_BYTES = frozenset(b" \t\r\n\f\x00")
+
+
+def _find_last_pdf_ei(data: bytes) -> int:
+    """Return start index of the rightmost whitespace-delimited ``EI`` token, or -1."""
+    limit = len(data)
+    search_end = limit
+    while search_end >= 2:
+        idx = data.rfind(b"EI", 0, search_end)
+        if idx < 0:
+            return -1
+        before_ok = idx == 0 or data[idx - 1] in _PDF_WS_BYTES
+        after_ok = (idx + 2) == limit or data[idx + 2] in _PDF_WS_BYTES
+        if before_ok and after_ok:
+            return idx
+        search_end = idx + 1
+    return -1
+
+
+def has_pdf_inline_image(data: bytes) -> bool:
+    """Return True if a PDF content/form stream contains an inline image (BI..ID..EI).
+
+    Strictly O(N) single-pass: locates the rightmost valid ``EI`` token once and
+    advances a monotonic ``ID`` pointer alongside ``BI`` matches so adversarial
+    ``EI + (BI ID)*N`` or ``(BI)*N + EI`` streams never trigger quadratic scans.
+    """
+    if not data or b"BI" not in data or b"ID" not in data or b"EI" not in data:
+        return False
+    last_ei = _find_last_pdf_ei(data)
+    if last_ei < 0:
+        return False
+
+    next_id_start = -1
+    next_id_end = -1
+    for m_bi in _PDF_INLINE_BI_RE.finditer(data, 0, last_ei):
+        bi_end = m_bi.end()
+        if next_id_start < bi_end:
+            m_id = _PDF_INLINE_ID_RE.search(data, bi_end, last_ei)
+            if m_id is None:
+                return False
+            next_id_start = m_id.start()
+            next_id_end = m_id.end()
+        if (next_id_start - bi_end) <= 512 and next_id_end <= last_ei:
+            return True
+    return False
+
+
 # Upper bound for ONE decompressed stream (JS payload / content stream).
 # pikepdf's read_bytes() materialises the FULL decompressed stream — a
 # FlateDecode bomb (tiny file, gigabytes expanded) would otherwise OOM or

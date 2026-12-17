@@ -16,11 +16,14 @@ remain bound on this facade module.
 from __future__ import annotations
 
 import io
+import logging
 import re
+import time
 from contextlib import suppress
 from pathlib import PurePosixPath
 
 from .. import config
+from ..core.pdf_ml import PDF_ML_DEADLINE_SECONDS, score_pdf_bytes
 from ..core.risky_types import RISKY_SUFFIXES
 from ..models import (
     CAT_SCRIPT,
@@ -53,6 +56,7 @@ from .pdf_links import (
     build_link_indicators,
     decode_pdf_uri,
     detect_fullpage_phishing_link,
+    detect_lure_image_link,
     walk_action_graph,
 )
 from .pdf_links import (
@@ -68,6 +72,8 @@ from .pdf_streams import (
     read_stream_bounded,
     warn_is_bomb,
 )
+
+logger = logging.getLogger(__name__)
 
 # Compatibility bindings on the facade module (PEP-484 / Ruff F401 safe).
 _MAX_STREAM_BYTES = MAX_STREAM_BYTES
@@ -349,6 +355,10 @@ class PdfPipeline(Pipeline):
         # Stage 1 works on raw bytes and therefore also runs on encrypted PDFs.
         indicators.extend(self._keyword_triage(ctx))
 
+        # Offline PDF-ML (Spec 023) operates on raw bytes independently of _open_pdf
+        # so encrypted and structurally broken malware PDFs are still scored.
+        indicators.extend(self._pdf_ml(ctx))
+
         pdf, enc_indicator = self._open_pdf(ctx)
         if enc_indicator is not None:
             indicators.append(enc_indicator)
@@ -520,6 +530,128 @@ class PdfPipeline(Pipeline):
                 weight=0,
             )
         return pdf, None
+
+
+    # -- stage 1b: offline PDF-ML (Spec 023, EMBER2024 Apache-2.0) ---------- #
+
+    def _pdf_ml(self, ctx: AnalysisContext) -> list[Indicator]:
+        if not config.PDF_ML_ENABLED:
+            return []
+
+        data = ctx.data
+        if (
+            len(data) == 0
+            or len(data) < ctx.size
+            or len(data) > config.PDF_ML_INPUT_MAX_BYTES
+        ):
+            return [
+                self._indicator(
+                    "PDF_ML_SKIPPED",
+                    "Offline-PDF-ML übersprungen",
+                    detail=(
+                        "Offline-PDF-ML wurde uebersprungen (leere, gekuerzte oder zu "
+                        f"grosse PDF-Datei: {ctx.size} Bytes; Limit "
+                        f"{config.PDF_ML_INPUT_MAX_BYTES} Bytes)."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        now = time.monotonic()
+        if ctx.deadline is not None:
+            if now >= ctx.deadline:
+                return [
+                    self._indicator(
+                        "PDF_ML_SKIPPED",
+                        "Offline-PDF-ML übersprungen",
+                        detail="Offline-PDF-ML uebersprungen (Scan-Zeitbudget erschoepft).",
+                        severity=Severity.INFO,
+                        category=CAT_STRUCTURE,
+                        weight=0,
+                    )
+                ]
+            eff_deadline = min(ctx.deadline, now + PDF_ML_DEADLINE_SECONDS)
+        else:
+            eff_deadline = now + PDF_ML_DEADLINE_SECONDS
+
+        try:
+            outcome = score_pdf_bytes(data, deadline=eff_deadline)
+        except Exception as exc:
+            logger.warning("Offline PDF-ML failed: %s", exc)
+            return [
+                self._indicator(
+                    "PDF_ML_UNAVAILABLE",
+                    "Offline-PDF-ML nicht verfügbar",
+                    detail=f"Offline-PDF-ML-Auswertung fehlgeschlagen ({type(exc).__name__}: {exc}).",
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        if outcome.status == "unavailable":
+            return [
+                self._indicator(
+                    "PDF_ML_UNAVAILABLE",
+                    "Offline-PDF-ML nicht verfügbar",
+                    detail=(
+                        "Offline-PDF-ML-Modell konnte nicht geladen oder verifiziert werden "
+                        f"({outcome.skip_reason or 'unbekannter Fehler'})."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        if outcome.status == "skipped":
+            return [
+                self._indicator(
+                    "PDF_ML_SKIPPED",
+                    "Offline-PDF-ML übersprungen",
+                    detail=(
+                        "Offline-PDF-ML-Merkmalsextraktion uebersprungen "
+                        f"({outcome.skip_reason or 'Limit erreicht'})."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        prob = outcome.probability if outcome.probability is not None else 0.0
+        thr = outcome.threshold if outcome.threshold is not None else 0.0
+        if outcome.band == "high":
+            return [
+                self._indicator(
+                    "PDF_ML_HIGH",
+                    "Offline-PDF-ML: Hohes Risiko",
+                    detail=(
+                        f"Offline-PDF-ML-Modell (EMBER2024) meldet hohes Risiko "
+                        f"({prob * 100:.1f} %, Schwelle {thr * 100:.1f} %)."
+                    ),
+                    severity=Severity.HIGH,
+                    category=CAT_STRUCTURE,
+                    weight=35,
+                )
+            ]
+        if outcome.band == "medium":
+            return [
+                self._indicator(
+                    "PDF_ML_SUSPICIOUS",
+                    "Offline-PDF-ML: Auffällig",
+                    detail=(
+                        f"Offline-PDF-ML-Modell (EMBER2024) meldet auffaellige "
+                        f"PDF-Merkmale ({prob * 100:.1f} %, Schwelle {thr * 100:.1f} %)."
+                    ),
+                    severity=Severity.MEDIUM,
+                    category=CAT_STRUCTURE,
+                    weight=20,
+                )
+            ]
+        return []
 
     # -- stage 1: keyword triage ------------------------------------------- #
 
@@ -878,6 +1010,10 @@ class PdfPipeline(Pipeline):
             )
             if fullpage_ind is not None:
                 out.append(fullpage_ind)
+            else:
+                lure_ind = detect_lure_image_link(pdf, walk, source=self.name)
+                if lure_ind is not None:
+                    out.append(lure_ind)
         except Exception as exc:
             out.append(
                 self._indicator(
