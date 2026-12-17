@@ -64,6 +64,7 @@ When a stage cannot inspect file bytes, Malaz never silently emits `GREEN`:
 | `MAX_FORMULA_CELLS` / `MAX_FORMULA_MEMBER_SIZE` | `250,000` / `64 MB` | `.xlsx` XML & formula scan caps |
 | `MAX_QR_FILE_BYTES` / `MAX_QR_PIXELS` / `MAX_PDF_QR_DECODED_BYTES` | `16 MiB` / `16 MP` / `64 MiB` | Offline QR/MicroQR (`zxing-cpp`) image, Data-URI & PDF filter-bomb caps (`QR_SCAN_INCOMPLETE` fail-closed) |
 | `MAX_DEOBF_INPUT` / `MAX_TOTAL_DECODED_CHARS` / `MAX_DECOMPRESSED_BYTES` | `512 KiB` / `512 KiB` / `512 KiB` | Static PowerShell/Batch/JS deobfuscation input, expansion, pass (`3`) & GZip/Deflate bomb caps (`GEN_DEOBF_LIMIT` / `PDF_JS_PARSE_WARN` / `WEB_PARSE_LIMIT` fail-closed) |
+| `PDF_ML_INPUT_MAX_BYTES` / `PDF_ML_MODEL_MAX_BYTES` / `PDF_ML_MODEL_ZIP_MAX_UNCOMPRESSED_BYTES` | `64 MiB` / `2 MiB` / `16 MiB` | Offline PDF-ML (`src/malaz/core/pdf_ml.py`, `src/malaz/core/gbdt_ml.py`, `src/malaz/core/ember_common_features.py`) input, streaming-regex (`MAX_RAW_STRING_MATCHES=2_000_000`, `MAX_UNIQUE_STRINGS=500_000`), `2.5 s` deadline, SHA-256 pin & ZIP-bomb caps (`PDF_ML_SKIPPED` / `PDF_ML_UNAVAILABLE` fail-closed; deliberate opt-out via `config.PDF_ML_ENABLED = False`) |
 
 ---
 

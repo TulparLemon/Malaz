@@ -8,6 +8,7 @@ publication.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import re
 import shutil
 import subprocess
@@ -179,14 +180,39 @@ def _scan_file(path: Path, root: Path, *, source: bool) -> list[Finding]:
 
 _ML_MODEL_LICENSE_REL = "rules/models/license-apache-2.0-ember2024.txt"
 _ML_MODEL_MAX_BYTES = 3 * 1024 * 1024
+_EXPECTED_ML_MODELS: frozenset[str] = frozenset(
+    {
+        "pe_ember2024_v1.npz",
+        "pdf_ember2024_v1.npz",
+    }
+)
+
+
+def _pinned_ml_model_sha256s() -> dict[str, str]:
+    """Load pinned SHA-256 constants from runtime PE-ML and PDF-ML modules."""
+    src_dir = str(Path(__file__).resolve().parent.parent / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from malaz.core.pdf_ml import PDF_ML_MODEL_SHA256
+    from malaz.core.pe_ml import PE_ML_MODEL_SHA256
+
+    return {
+        "pe_ember2024_v1.npz": (PE_ML_MODEL_SHA256 or "").strip().lower(),
+        "pdf_ember2024_v1.npz": (PDF_ML_MODEL_SHA256 or "").strip().lower(),
+    }
+
+
+def _is_valid_sha256_hex(pin: str) -> bool:
+    return len(pin) == 64 and all(c in "0123456789abcdef" for c in pin)
 
 
 def _check_ml_model_entries(
     entries: list[tuple[str, int]],
     *,
     require_model: bool = False,
+    npz_sha256: dict[str, str] | None = None,
 ) -> list[Finding]:
-    """Verify bundled ML model license and single-NPZ invariant when present/required."""
+    """Verify bundled ML model set, size caps, license, and SHA-256 pins."""
     normalized: list[tuple[str, str, int]] = []
     for raw_name, size in entries:
         low = raw_name.replace("\\", "/").lstrip("/").lower()
@@ -209,16 +235,15 @@ def _check_ml_model_entries(
             )
 
     model_npzs = [(orig, rel, sz) for orig, rel, sz in model_entries if rel.endswith(".npz")]
-    if len(model_npzs) != 1:
-        findings.append(
-            Finding(
-                "rules/models",
-                "ml-model-count",
-                f"expected exactly 1 .npz model under rules/models/, found {len(model_npzs)}",
+    found_names: dict[str, tuple[str, int]] = {}
+    for orig, rel, sz in model_npzs:
+        sub = rel[len("rules/models/") :]
+        if "/" in sub:
+            findings.append(
+                Finding(orig, "unexpected-ml-model", "Nested NPZ model under rules/models/")
             )
-        )
-    else:
-        orig, _rel, sz = model_npzs[0]
+            continue
+        found_names[sub] = (orig, sz)
         if sz > _ML_MODEL_MAX_BYTES:
             findings.append(
                 Finding(
@@ -228,14 +253,53 @@ def _check_ml_model_entries(
                 )
             )
 
+    expected_lower = {name.lower() for name in _EXPECTED_ML_MODELS}
+    if set(found_names) != expected_lower:
+        missing = sorted(expected_lower - set(found_names))
+        extra = sorted(set(found_names) - expected_lower)
+        findings.append(
+            Finding(
+                "rules/models",
+                "ml-model-count",
+                f"expected models {sorted(expected_lower)} under rules/models/ "
+                f"(missing={missing}, extra={extra})",
+            )
+        )
+
     if not any(rel == _ML_MODEL_LICENSE_REL for _orig, rel, _sz in model_entries):
         findings.append(
             Finding(
                 "rules/models/LICENSE-Apache-2.0-EMBER2024.txt",
                 "ml-model-license-missing",
-                "required Apache-2.0 license file for bundled EMBER2024 model is missing",
+                "required Apache-2.0 license file for bundled EMBER2024 models is missing",
             )
         )
+
+    if require_model:
+        pinned = _pinned_ml_model_sha256s()
+        sha_lookup = npz_sha256 or {}
+        for model_name, expected_pin in sorted(pinned.items()):
+            if not _is_valid_sha256_hex(expected_pin):
+                findings.append(
+                    Finding(
+                        f"rules/models/{model_name}",
+                        "ml-model-pin-invalid",
+                        f"pinned SHA-256 for {model_name} is missing or malformed",
+                    )
+                )
+                continue
+            actual_sha = sha_lookup.get(model_name.lower())
+            if actual_sha is None:
+                continue  # Already reported via ml-model-count
+            if actual_sha != expected_pin:
+                findings.append(
+                    Finding(
+                        f"rules/models/{model_name}",
+                        "ml-model-sha256-mismatch",
+                        f"SHA-256 mismatch for {model_name} "
+                        f"(got {actual_sha[:12]}..., expected {expected_pin[:12]}...)",
+                    )
+                )
     return findings
 
 
@@ -246,11 +310,16 @@ def scan_directory(
     if not root.is_dir():
         return [Finding(str(root), "invalid-target", "target must be an existing directory")]
     entries: list[tuple[str, int]] = []
+    npz_sha256: dict[str, str] = {}
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         rel = path.relative_to(root).as_posix()
         entries.append((rel, path.stat().st_size))
+        if require_ml_model and path.suffix.lower() == ".npz":
+            npz_sha256[path.name.lower()] = hashlib.sha256(path.read_bytes()).hexdigest().lower()
         findings.extend(_scan_file(path, root, source=source))
-    findings.extend(_check_ml_model_entries(entries, require_model=require_ml_model))
+    findings.extend(
+        _check_ml_model_entries(entries, require_model=require_ml_model, npz_sha256=npz_sha256)
+    )
     return findings
 
 
@@ -261,6 +330,7 @@ def scan_archive(
     if not path.is_file():
         return [Finding(str(path), "invalid-target", "target must be an existing archive")]
     entries: list[tuple[str, int]] = []
+    npz_sha256: dict[str, str] = {}
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
             if info.is_dir():
@@ -270,10 +340,17 @@ def scan_archive(
             if _is_forbidden(name, source=source):
                 findings.append(Finding(name, "forbidden-runtime-file", "must not ship"))
                 continue
+            if require_ml_model and Path(name).suffix.lower() == ".npz":
+                npz_sha256[Path(name).name.lower()] = (
+                    hashlib.sha256(archive.read(info)).hexdigest().lower()
+                )
+                continue
             if Path(name).suffix.lower() not in _TEXT_SUFFIXES:
                 continue
             findings.extend(_scan_bytes(archive.read(info), name, source=source))
-    findings.extend(_check_ml_model_entries(entries, require_model=require_ml_model))
+    findings.extend(
+        _check_ml_model_entries(entries, require_model=require_ml_model, npz_sha256=npz_sha256)
+    )
     return findings
 
 
@@ -406,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--require-ml-model",
         action="store_true",
-        help="fail if rules/models/ (1 <=3MiB .npz + Apache-2.0 license) is missing",
+        help="fail if pinned PE+PDF .npz models or Apache-2.0 license are missing/mismatched",
     )
     parser.add_argument("--history", action="store_true", help="scan sensitive blobs in Git history")
     parser.add_argument("--history-ref", help="scan sensitive blobs reachable from this Git ref")

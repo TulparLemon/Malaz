@@ -1,8 +1,9 @@
-EMBER2024 Feature Schema & Offline PE-ML Model Attribution
-========================================================
+EMBER2024 Feature Schema & Offline PE-ML / PDF-ML Model Attribution
+===================================================================
 
-This directory contains Malaz's compact offline PE-ML model trained exclusively
-on the public EMBER2024 PE benchmark dataset and derived from the EMBER2024
+This directory contains Malaz's compact offline PE-ML (pe_ember2024_v1.npz) and
+PDF-ML (pdf_ember2024_v1.npz) models trained exclusively on the public EMBER2024
+PE and PDF benchmark datasets and derived from the EMBER2024
 (`thrember` v3) feature schema (Apache License 2.0, compatible with Malaz's
 GPL-3.0-or-later license).
 
@@ -22,6 +23,8 @@ Pinned Upstream Provenance:
       Win64_test.zip    : 52a5a05c1bfa5bb021bb8b44c2e0afcf8983dfa1c6c0a9d76db393e5c682ce10
       Dot_Net_train.zip : b9f6e90ab75293a7ceb9339700586dd033a03d19766282755ee31dfa0836e625
       Dot_Net_test.zip  : b74c4181dbd77565fce16ba47c8ab0f7c7044ae6d880d859ec2c27365dea6299
+      PDF_train.zip     : 83a52378e9e5ea2478832443ff449ecba85050bbda111df074b633f822c8a2de
+      PDF_test.zip      : 953742edb8bbe1f729f32b546c142f8600811a16652822473222e48fc9e826dc
       challenge.zip     : dd215997b10596e4397d2b305d54afe9678e91e3051918262f0172b36e40baf1
 
 ========================================================================

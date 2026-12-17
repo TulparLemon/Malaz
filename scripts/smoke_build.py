@@ -164,6 +164,13 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            if "PDF_ML_UNAVAILABLE" in output or "PDF_ML_SKIPPED" in output:
+                print(
+                    "FEHLER: Offline-PDF-ML auf PDF-Probe ausgefallen oder übersprungen "
+                    "(PDF_ML_UNAVAILABLE/PDF_ML_SKIPPED) — Modell/Pin im Build prüfen.",
+                    file=sys.stderr,
+                )
+                return 1
             # 2. Unsigned benign PE probe: bundled PE-ML model must load cleanly
             #    (PE_ML_UNAVAILABLE must NOT appear).
             pe_probe = Path(tmp) / "benign_probe.exe"
@@ -221,7 +228,10 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
-        print("OK: PDF-Strukturstufe, Offline-PE-ML und Malaz.exe-Selbstscan (0 FP) im gebauten EXE gruen.")
+        print(
+            "OK: PDF-Strukturstufe, Offline-PDF-ML, Offline-PE-ML und "
+            "Malaz.exe-Selbstscan (0 FP) im gebauten EXE gruen."
+        )
         return 0
     finally:
         _remove_new_logs(exe, before)

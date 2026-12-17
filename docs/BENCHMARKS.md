@@ -27,13 +27,13 @@ The block below is generated and verified automatically by `python scripts/run_c
 - **Profile:** `deterministic_static_only` (offline, no external AV/CLI subprocesses)
 - **Active engines:** `static_pipelines`, `yara_builtin`
 - **Intentionally disabled/pinned engines:** `windows_defender`, `clamav`, `7zip`, `die`, `capa`, `user_threat_intel_feeds`
-- **Registered mutation checks:** 64 (verified separately in CI via `scripts/check_tests_bite.py`)
+- **Registered mutation checks:** 68 (verified separately in CI via `scripts/check_tests_bite.py`)
 
 | Synthetic Corpus | Files | RED | YELLOW | GREEN | Crashes | Unexpected Incomplete | Key Rates (denominator = all files) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| Malicious fixtures (`scripts/make_test_corpus_extended.py`) | 69 | 25 | 32 | 12 | 0 | 0 | 82.6% flagged (`RED+YELLOW`), 36.2% `RED` |
+| Malicious fixtures (`scripts/make_test_corpus_extended.py`) | 69 | 27 | 30 | 12 | 0 | 0 | 82.6% flagged (`RED+YELLOW`), 39.1% `RED` |
 | Benign fixtures (`scripts/make_benign_corpus.py`) | 28 | 0 | 0 | 28 | 0 | 0 | 0.0% `RED` FP, 0.0% `YELLOW` |
-| Broad corpus v2 - malicious (`scripts/make_corpus_v2.py`) | 283 | 178 | 105 | 0 | 0 | 0 | 100.0% flagged (`RED+YELLOW`), 62.9% `RED` |
+| Broad corpus v2 - malicious (`scripts/make_corpus_v2.py`) | 283 | 193 | 90 | 0 | 0 | 0 | 100.0% flagged (`RED+YELLOW`), 68.2% `RED` |
 | Broad corpus v2 - benign (`scripts/make_corpus_v2.py`) | 136 | 0 | 0 | 136 | 0 | 0 | 0.0% `RED` FP, 0.0% `YELLOW` |
 | Broad corpus v2 - edge cases (`scripts/make_corpus_v2.py`) | 39 | 2 | 26 | 11 | 0 | 0 | 71.8% flagged (`RED+YELLOW`), 5.1% `RED` |
 <!-- BENCHMARK_STATS_END -->
@@ -167,3 +167,24 @@ Evaluated on the compiled Nuitka standalone bundle (`a60e90f`, PE-ML active) vs.
 | `clean-vb100-v2` (Unburned Single-Shot, `std` 860 + `hardpe` 150) | `a60e90f` PE-ML (`static_only`) | **1,010** (`766.7 MiB`, 481 fresh vendors; 449 PEs incl. 296 verified unsigned & 150 `2-10 MiB` Hard-PEs) | **0 / 1,010 (0.00%, `[0.00%, 0.36%]`)** | **5 / 1,010 (`+0.00 pp`, 0 PE-ML FPs)** | **0 / 0** | **PASS** |
 
 - **Zero PE-ML false positives on unburned real-world software:** `clean-vb100-v2` has `0` SHA-256 overlap and `0` vendor overlap with `clean-cal-v1` and `clean-vb100-v1`, and explicitly includes **150 verified unsigned OSS PEs `<= 2 MiB`** plus **146 verified unsigned Hard-Benign OSS PEs `2-10 MiB`** (`clean-vb100-v2-hardpe`: **150 / 150 clean, 0 RED, 0 YELLOW**). Total runtime overhead of PE-ML across all 1,010 files was `+2.4 min` (`31.1 min` vs. `28.7 min` baseline).
+
+### 5.6 Offline PDF-ML Engine (`EMBER2024` Pure-NumPy GBDT, `DET-007a`)
+
+The bundled PDF-ML model (`rules/models/pdf_ember2024_v1.npz`, **0.296 MiB**, 339 trees, `t_med = 0.880192`, `t_high = 0.880193`, SHA-256 `83ff133df2bdfff01b11fa25e925897494709e7faf1744c85a25ec34b4e9b21c`) is trained strictly offline via `scripts/train_pdf_ml_model.py` on the Apache-2.0 `EMBER2024` PDF dataset (`joyce8/EMBER2024` revision `3d23efef7c0f`, feature extractor `FutureComputing4AI/EMBER2024` commit `0ef753e81d98`) over **696 format-agnostic features** (`src/malaz/core/ember_common_features.py`, zero `pefile` imports) and executed through the shared Pure-NumPy GBDT engine (`src/malaz/core/gbdt_ml.py`, `src/malaz/core/pdf_ml.py`).
+
+- **Pinned dataset archive SHA-256 checksums:**
+  - `PDF_train.zip`: `83a52378e9e5ea2478832443ff449ecba85050bbda111df074b633f822c8a2de` (52 chronological weeks, 104,000 PDFs; strict 3-way split: Weeks 1-44 train `88,000`, Weeks 45-48 early stopping `8,000`, Weeks 49-52 + `clean-cal-v1`/`corpus_v2` benign calibration `8,000 + 60`)
+  - `PDF_test.zip`: `953742edb8bbe1f729f32b546c142f8600811a16652822473222e48fc9e826dc` (Weeks 53-64, 24,000 chronological PDFs: 12,000 benign + 12,000 malicious; `0` SHA-256 overlap with train)
+  - `challenge.zip`: `dd215997b10596e4397d2b305d54afe9678e91e3051918262f0172b36e40baf1` (`805` PDFs with `file_type == "PDF"`; `0` SHA-256 overlap with train)
+- **Feature & inference parity:**
+  - `src/malaz/core/ember_common_features.py` vs. upstream `thrember` v3 across 79 real benign PDFs + synthetic edge cases: **`0.000e+00` maximum absolute difference** (`64 MiB` adversarial `b"aaaaa\x00"` string-flood bomb safely rejected in `1.20 s` via `PDF_ML_SKIPPED`).
+  - LightGBM vs. Pure-NumPy (`src/malaz/core/gbdt_ml.py`) across 1,010 calibration + NaN/boundary vectors: **`6.106e-16` maximum absolute difference**.
+  - Top-5 gain features: `strings.count./URI` (48.82%), `byteentropy.bin_66` (5.80%), `byteentropy.bin_70` (3.74%), `strings.count.javascript` (3.74%), `strings.count.https://` (2.84%); `general.size` gain share is only `0.48%`.
+- **Single-shot unburned `EMBER2024` `PDF_test` & `challenge` evaluation:**
+
+| Dataset | PDFs (Benign / Malicious) | ROC-AUC | PR-AUC | `FPR` @ `t_high` (95% Clopper-Pearson CI) | `TPR` @ `t_high` (`>= 70%`) | `TPR` @ `t_med` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `PDF_test` (Weeks 53-64) | **24,000** (12,000 / 12,000) | **0.99035** | **0.99249** | **12 / 12,000 = 0.1000%** (`[0.0517%, 0.1746%]`) | **84.33%** (10,120 / 12,000) | **84.33%** |
+| `challenge` (`file_type == "PDF"`) | **805** (0 / 805) | - | - | - | **37.27%** (300 / 805) | **37.27%** |
+
+- **Golden Snapshot & Scoring Calibration:** On the 560-file static golden snapshot (`scripts/make_golden_snapshot.py --check`), `PDF_ML_HIGH` (`weight=35`, never solo `RED`) + `PDF_LURE_IMAGE_LINK` (`weight=25`, mutually exclusive with `PDF_FULLPAGE_PHISHING_LINK`) lifted 38 malicious PDF fixtures with **0 / 164 benign drift**.

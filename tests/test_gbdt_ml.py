@@ -1,0 +1,271 @@
+"""Unit tests for the shared Pure-NumPy GBDT engine (src/malaz/core/gbdt_ml.py)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import struct
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from malaz.core.gbdt_ml import (
+    GbdtModel,
+    GbdtModelCache,
+    GbdtModelError,
+    load_gbdt_npz,
+)
+
+
+def _write_gbdt_npz(
+    path: Path,
+    *,
+    feature_dim: int = 8,
+    left_child: list[int] | None = None,
+    right_child: list[int] | None = None,
+    split_feature: list[int] | None = None,
+    threshold: list[float] | None = None,
+    leaf_value: list[float] | None = None,
+    default_left: list[int] | None = None,
+    tree_offsets: list[int] | None = None,
+    base_score: float = 0.0,
+    t_med: float = 0.60,
+    t_high: float = 0.85,
+    meta_override: dict | None = None,
+    extra_members: dict[str, bytes] | None = None,
+) -> str:
+    lc = left_child if left_child is not None else [1, -1, -1]
+    rc = right_child if right_child is not None else [2, -1, -1]
+    sf = split_feature if split_feature is not None else [0, 0, 0]
+    th = threshold if threshold is not None else [0.5, 0.0, 0.0]
+    lv = leaf_value if leaf_value is not None else [0.0, -1.0, 2.0]
+    dl = default_left if default_left is not None else [1, 0, 0]
+    to = tree_offsets if tree_offsets is not None else [0]
+
+    meta = {
+        "schema_version": 1,
+        "feature_dim": feature_dim,
+        "n_trees": len(to),
+        "model_version": "unit_gbdt_v1",
+    }
+    if meta_override:
+        meta.update(meta_override)
+    meta_bytes = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        path,
+        left_child=np.asarray(lc, dtype=np.int32),
+        right_child=np.asarray(rc, dtype=np.int32),
+        split_feature=np.asarray(sf, dtype=np.uint16),
+        threshold=np.asarray(th, dtype=np.float64),
+        leaf_value=np.asarray(lv, dtype=np.float64),
+        default_left=np.asarray(dl, dtype=np.uint8),
+        tree_offsets=np.asarray(to, dtype=np.int32),
+        base_score=np.asarray([base_score], dtype=np.float64),
+        thresholds=np.asarray([t_med, t_high], dtype=np.float64),
+        meta_json=meta_bytes,
+    )
+    if extra_members:
+        with zipfile.ZipFile(path, "a", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, payload in extra_members.items():
+                zf.writestr(name, payload)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_gbdt_model_inference_nan_batch_and_overflow(tmp_path: Path) -> None:
+    rules = tmp_path / "rules"
+    mp = rules / "models" / "m.npz"
+    sha = _write_gbdt_npz(
+        mp,
+        feature_dim=8,
+        left_child=[1, -1, -1, 4, -1, -1],
+        right_child=[2, -1, -1, 5, -1, -1],
+        split_feature=[0, 0, 0, 3, 0, 0],
+        threshold=[0.5, 0.0, 0.0, -2.0, 0.0, 0.0],
+        leaf_value=[0.0, -1.5, 2.5, 0.0, 0.75, -0.25],
+        default_left=[1, 0, 0, 0, 0, 0],
+        tree_offsets=[0, 3],
+        base_score=0.1,
+    )
+    model = load_gbdt_npz(
+        rules_root=rules,
+        model_path=mp,
+        expected_sha256=sha,
+        expected_feature_dim=8,
+        max_zip_bytes=1024 * 1024,
+        max_uncompressed_bytes=4 * 1024 * 1024,
+    )
+    assert isinstance(model, GbdtModel)
+    assert model.feature_dim == 8
+    assert model.schema_version == 1
+    assert model.model_version == "unit_gbdt_v1"
+
+    # NaN routing: tree0 default_left=1 (-1.5), tree1 default_left=0 (-0.25), base=0.1
+    x_nan = np.zeros(8, dtype=np.float32)
+    x_nan[0] = np.nan
+    x_nan[3] = np.nan
+    assert abs(model.predict_margin(x_nan) - (0.1 - 1.5 - 0.25)) < 1e-12
+
+    # Normal values: tree0 right (2.5), tree1 left (0.75), base=0.1
+    x_ok = np.zeros(8, dtype=np.float32)
+    x_ok[0] = 1.0
+    x_ok[3] = -5.0
+    batch = np.vstack([x_nan, x_ok])
+    p_batch = model.predict_proba_batch(batch)
+    assert abs(p_batch[0] - model.predict_proba(x_nan)) < 1e-12
+    assert abs(p_batch[1] - model.predict_proba(x_ok)) < 1e-12
+    assert model.predict_proba_batch(np.empty((0, 8), dtype=np.float32)).shape == (0,)
+
+    # Dimension validation
+    with pytest.raises(ValueError, match="length 8"):
+        model.predict_proba(np.zeros(4, dtype=np.float32))
+    with pytest.raises(ValueError, match="2D matrix"):
+        model.predict_proba_batch(np.zeros((2, 4), dtype=np.float32))
+
+
+def test_gbdt_loader_security_bounds_and_custom_error(tmp_path: Path) -> None:
+    class CustomErr(GbdtModelError):
+        pass
+
+    rules = tmp_path / "rules"
+    models = rules / "models"
+    models.mkdir(parents=True)
+
+    # 1. Path escape
+    outside = tmp_path / "outside.npz"
+    sha_out = _write_gbdt_npz(outside)
+    with pytest.raises(CustomErr, match="escapes"):
+        load_gbdt_npz(
+            rules_root=rules,
+            model_path=outside,
+            expected_sha256=sha_out,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=4 * 1024 * 1024,
+            error_cls=CustomErr,
+        )
+
+    # 2. Extra unexpected archive member rejected (strict allowlist)
+    extra_p = models / "extra.npz"
+    sha_extra = _write_gbdt_npz(extra_p, extra_members={"evil.txt": b"nope"})
+    with pytest.raises(CustomErr, match="unexpected archive members"):
+        load_gbdt_npz(
+            rules_root=rules,
+            model_path=extra_p,
+            expected_sha256=sha_extra,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=4 * 1024 * 1024,
+            error_cls=CustomErr,
+        )
+
+    # 3. max_nodes and max_trees limits enforced
+    m_p = models / "limits.npz"
+    sha_m = _write_gbdt_npz(m_p)
+    with pytest.raises(CustomErr, match="node count"):
+        load_gbdt_npz(
+            rules_root=rules,
+            model_path=m_p,
+            expected_sha256=sha_m,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=4 * 1024 * 1024,
+            max_nodes=2,
+            error_cls=CustomErr,
+        )
+    with pytest.raises(CustomErr, match="tree count"):
+        load_gbdt_npz(
+            rules_root=rules,
+            model_path=m_p,
+            expected_sha256=sha_m,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=4 * 1024 * 1024,
+            max_trees=0,
+            error_cls=CustomErr,
+        )
+
+    # 4. Spoofed-header ZIP bomb blocked before decompression OOM
+    spoof_block = bytes((i * 41 + 9) & 0xFF for i in range(4096)) + b"\x00" * 61440
+    spoof_payload = spoof_block * 64  # 4 MiB uncompressed
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        zf.writestr("zeros.npy", spoof_payload)
+    spoof_raw = bytearray(buf.getvalue()).replace(
+        struct.pack("<I", len(spoof_payload)),
+        struct.pack("<I", 16),
+    )
+    spoof_p = models / "spoof.npz"
+    spoof_p.write_bytes(bytes(spoof_raw))
+    sha_spoof = hashlib.sha256(bytes(spoof_raw)).hexdigest()
+    with pytest.raises(CustomErr, match=r"uncompressed|valid NPZ/ZIP"):
+        load_gbdt_npz(
+            rules_root=rules,
+            model_path=spoof_p,
+            expected_sha256=sha_spoof,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=1024 * 1024,
+            error_cls=CustomErr,
+        )
+
+
+def test_gbdt_model_cache_positive_and_negative(tmp_path: Path) -> None:
+    rules = tmp_path / "rules"
+    mp = rules / "models" / "cached.npz"
+    sha = _write_gbdt_npz(mp)
+
+    cache = GbdtModelCache()
+    m1 = cache.get_or_load(
+        rules_root=rules,
+        model_path=mp,
+        expected_sha256=sha,
+        expected_feature_dim=8,
+        max_zip_bytes=1024 * 1024,
+        max_uncompressed_bytes=4 * 1024 * 1024,
+    )
+    m2 = cache.get_or_load(
+        rules_root=rules,
+        model_path=mp,
+        expected_sha256=sha,
+        expected_feature_dim=8,
+        max_zip_bytes=1024 * 1024,
+        max_uncompressed_bytes=4 * 1024 * 1024,
+    )
+    assert m1 is m2
+
+    # Wrong pin -> raises and negative-caches the exact error instance
+    bad_pin = "b" * 64
+    with pytest.raises(GbdtModelError, match="SHA-256") as exc1:
+        cache.get_or_load(
+            rules_root=rules,
+            model_path=mp,
+            expected_sha256=bad_pin,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=4 * 1024 * 1024,
+        )
+    with pytest.raises(GbdtModelError, match="SHA-256") as exc2:
+        cache.get_or_load(
+            rules_root=rules,
+            model_path=mp,
+            expected_sha256=bad_pin,
+            expected_feature_dim=8,
+            max_zip_bytes=1024 * 1024,
+            max_uncompressed_bytes=4 * 1024 * 1024,
+        )
+    assert exc1.value is exc2.value
+
+    cache.clear()
+    m3 = cache.get_or_load(
+        rules_root=rules,
+        model_path=mp,
+        expected_sha256=sha,
+        expected_feature_dim=8,
+        max_zip_bytes=1024 * 1024,
+        max_uncompressed_bytes=4 * 1024 * 1024,
+    )
+    assert m3 is not m1

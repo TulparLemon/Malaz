@@ -55,6 +55,7 @@ _MODULES = (
     "pipelines/pdf_streams.py",
     "pipelines/web_pipeline.py",
     "core/qr_scan.py",
+    "core/ember_common_features.py",
     "core/pe_ml_features.py",
     "security/escaping.py",
 )

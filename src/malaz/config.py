@@ -674,10 +674,16 @@ PE_ML_SKIP_SIGNED = True
 PE_ML_MAX_BYTES = MAX_READ_SIZE
 PE_ML_MODEL_PATH = RULES_DIR / "models" / "pe_ember2024_v1.npz"
 
+# Offline PDF-ML (Spec 023, EMBER2024 Apache-2.0, 696-dim Pure-NumPy GBDT).
+PDF_ML_ENABLED = True
+PDF_ML_INPUT_MAX_BYTES = MAX_READ_SIZE
+PDF_ML_MODEL_PATH = RULES_DIR / "models" / "pdf_ember2024_v1.npz"
+
 ENGINE_STATUS_RULE_IDS = frozenset(
     {
         "CAPA_UNAVAILABLE",
         "PE_ML_UNAVAILABLE",
+        "PDF_ML_UNAVAILABLE",
         # Die drei Listen-Marker sind derselbe Fall: sie sagen etwas ueber den
         # IMPORT-STAND dieser Maschine, nicht ueber die Datei. Im
         # Golden-Snapshot wuerden sie in JEDEM Eintrag stehen, sobald eine

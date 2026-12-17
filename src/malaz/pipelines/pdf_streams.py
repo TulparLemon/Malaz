@@ -26,6 +26,30 @@ def has_pdf_text_ops(data: bytes) -> bool:
     """Return True if a PDF content/form stream contains text-showing operators."""
     return bool(data and PDF_TEXT_OP_RE.search(data))
 
+
+# Linear O(N) inline-image operator tokens (BI ... ID ... EI).
+_PDF_INLINE_BI_RE = re.compile(rb"(?:^|[\s\r\n])BI(?=[\s\r\n/])")
+_PDF_INLINE_ID_RE = re.compile(rb"(?:^|[\s\r\n])ID(?=[\s\r\n])")
+_PDF_INLINE_EI_RE = re.compile(rb"(?:^|[\s\r\n])EI(?:$|[\s\r\n])")
+
+
+def has_pdf_inline_image(data: bytes) -> bool:
+    """Return True if a PDF content/form stream contains an inline image (BI..ID..EI)."""
+    if not data or b"BI" not in data or b"ID" not in data or b"EI" not in data:
+        return False
+    pos = 0
+    limit = len(data)
+    while pos < limit:
+        m_bi = _PDF_INLINE_BI_RE.search(data, pos)
+        if m_bi is None:
+            return False
+        m_id = _PDF_INLINE_ID_RE.search(data, m_bi.end(), min(limit, m_bi.end() + 512))
+        if m_id is not None and _PDF_INLINE_EI_RE.search(data, m_id.end()) is not None:
+            return True
+        pos = m_bi.end()
+    return False
+
+
 # Upper bound for ONE decompressed stream (JS payload / content stream).
 # pikepdf's read_bytes() materialises the FULL decompressed stream — a
 # FlateDecode bomb (tiny file, gigabytes expanded) would otherwise OOM or

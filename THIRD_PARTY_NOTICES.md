@@ -87,6 +87,7 @@ In Nuitka standalone builds, compiled Python modules and Qt/PySide6 libraries ar
 | Component | License | Provenance & Role |
 |---|---|---|
 | `rules/models/pe_ember2024_v1.npz` & `src/malaz/core/pe_ml_features.py` | **Apache-2.0** (`rules/models/LICENSE-Apache-2.0-EMBER2024.txt`; GPLv3-compatible) | Compact Pure-NumPy PE GBDT trained offline on `joyce8/EMBER2024` (revision `3d23efef7c0f0b702c5024400cfff4c3744a3832`) and derived non-signature `thrember` v3 feature schema (`FutureComputing4AI/EMBER2024`, commit `0ef753e81d98bf209f71b03cd331dfc190b5b54d`; Joyce et al., arXiv:2506.05074). Zero additional runtime dependencies (`lightgbm`/`scipy`/`scikit-learn` are training-only in `scripts/requirements-ml-train.txt` and never shipped). |
+| `rules/models/pdf_ember2024_v1.npz` & `src/malaz/core/ember_common_features.py` | **Apache-2.0** (`rules/models/LICENSE-Apache-2.0-EMBER2024.txt`; GPLv3-compatible) | Compact Pure-NumPy PDF GBDT (`0.296 MiB`, 339 trees, SHA-256 `83ff133df2bdfff01b11fa25e925897494709e7faf1744c85a25ec34b4e9b21c`) trained offline on `joyce8/EMBER2024` `PDF_train.zip` (revision `3d23efef7c0f0b702c5024400cfff4c3744a3832`) and hardened 696-dim format-agnostic `thrember` v3 feature extractor (`FutureComputing4AI/EMBER2024`, commit `0ef753e81d98bf209f71b03cd331dfc190b5b54d`; Joyce et al., arXiv:2506.05074; zero `pefile`/ML runtime dependencies). |
 
 ## Rules & Optional Threat Feeds
 

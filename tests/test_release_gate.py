@@ -403,23 +403,29 @@ def test_tree_ref_rejects_internal_and_non_ascii_paths(tmp_path):
 
 
 def test_release_gate_validates_bundled_ml_model_and_license(tmp_path):
-    """Spec 021b: rules/models/ must contain exactly 1 <=3MiB .npz + Apache-2.0 license."""
+    """Spec 023: rules/models/ must contain pinned PE+PDF <=3MiB .npz models + Apache-2.0 license."""
     root = tmp_path / "pkg"
     models = root / "rules" / "models"
     models.mkdir(parents=True)
     (models / "pe_ember2024_v1.npz").write_bytes(b"PK\x03\x04" + b"\x00" * 32)
-    # Missing license -> blocked
-    findings_no_lic = check_release.scan_directory(root)
-    assert any(f.kind == "ml-model-license-missing" for f in findings_no_lic)
+    # Missing second model & license -> blocked
+    findings_incomplete = check_release.scan_directory(root)
+    assert any(f.kind == "ml-model-license-missing" for f in findings_incomplete)
+    assert any(f.kind == "ml-model-count" for f in findings_incomplete)
 
-    # With license -> passes
+    # Both expected models + license -> passes non-require check
+    (models / "pdf_ember2024_v1.npz").write_bytes(b"PK\x03\x04" + b"\x01" * 32)
     (models / "LICENSE-Apache-2.0-EMBER2024.txt").write_text("Apache-2.0", encoding="utf-8")
     assert check_release.scan_directory(root) == []
 
-    # Second .npz -> blocked
+    # --require-ml-model enforces exact pinned SHA-256 on dummy bytes -> mismatch!
+    findings_pin = check_release.scan_directory(root, require_ml_model=True)
+    assert sum(1 for f in findings_pin if f.kind == "ml-model-sha256-mismatch") == 2
+
+    # Extra unexpected .npz -> blocked
     (models / "extra.npz").write_bytes(b"PK\x03\x04")
-    findings_two = check_release.scan_directory(root)
-    assert any(f.kind == "ml-model-count" for f in findings_two)
+    findings_extra = check_release.scan_directory(root)
+    assert any(f.kind == "ml-model-count" for f in findings_extra)
 
     # --require-ml-model blocks release directory missing rules/models/ completely
     empty_pkg = tmp_path / "empty_pkg"

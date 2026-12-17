@@ -21,9 +21,10 @@ from ..core.binary_iocs import (
 )
 from ..core.eml_parser import classify_url
 from ..core.url_view import defang_url
-from ..models import CAT_IOC, CAT_STRUCTURE, Indicator, Severity
+from ..models import CAT_CONTENT, CAT_IOC, CAT_STRUCTURE, Indicator, Severity
 from .pdf_streams import (
     ACROFORM_MAX_DEPTH,
+    has_pdf_inline_image,
     has_pdf_text_ops,
     make_pdf_indicator,
     read_stream_bounded,
@@ -1258,5 +1259,242 @@ def detect_fullpage_phishing_link(
         ),
         severity=Severity.MEDIUM,
         category=CAT_IOC,
+        weight=25,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Spec 023 (Paket C): Textless image-lure PDF with external link
+# --------------------------------------------------------------------------- #
+
+_LURE_MIN_IMAGE_AREA = 40_000  # e.g. >= 200x200 px; ignores 1x1 trackers / tiny icons
+_LURE_MAX_PAGES = 2
+_LURE_MAX_FORMS = 16
+
+
+def _extract_external_lure_targets(walk: _GraphWalk) -> list[str]:
+    """Return unique external non-namespace URIs from ``walk.uri_values``."""
+    urls: list[str] = []
+    seen: set[str] = set()
+    for raw in walk.uri_values[:4_000]:
+        url = decode_pdf_uri(raw)
+        if not url:
+            continue
+        low = url.lower()
+        is_ext = is_external_non_benign_http_url(url) or (
+            low.startswith(("ftp://", "smb://", "file://")) and not is_namespace_host(url)
+        )
+        if not is_ext:
+            continue
+        if low not in seen:
+            seen.add(low)
+            urls.append(url)
+    return urls
+
+
+def _check_pages_image_lure_no_text(pages: list[Any], pikepdf: Any) -> bool | None:
+    """Return True iff pages have a large/inline image AND zero rendered text ops.
+
+    Tri-state return:
+      - ``True``: >= 1 large ``/Image`` XObject (Width*Height >= 40,000) or inline
+        image (``BI..ID..EI``) AND every readable page/form content stream has 0
+        text-showing operators.
+      - ``False``: rendered text was found OR no large/inline image is present.
+      - ``None``: unreadable/encrypted/capped stream or cyclic/deep form graph
+        (fail-safe: caller must NEVER fire the lure heuristic).
+    """
+    has_large_image = False
+    total_streams = 0
+    total_content_bytes = 0
+    forms_checked = [0]
+    active_form_og: set[tuple[int, int]] = set()
+    active_form_py: set[int] = set()
+
+    def _inspect_xobject_dict(
+        res_dict: Any, depth: int, form_queue: list[tuple[Any, int]]
+    ) -> bool | None:
+        nonlocal has_large_image
+        try:
+            xobjs = res_dict.get(pikepdf.Name.XObject)
+        except Exception:
+            return None
+        if not isinstance(xobjs, pikepdf.Dictionary):
+            return True
+        try:
+            keys = list(xobjs.keys())
+        except Exception:
+            return None
+        for k in keys:
+            try:
+                xo = xobjs[k]
+            except Exception:
+                return None
+            if not isinstance(xo, pikepdf.Stream):
+                continue
+            try:
+                subtype = str(xo.get(pikepdf.Name.Subtype) or "")
+            except Exception:
+                continue
+            if subtype == "/Image":
+                if not has_large_image:
+                    try:
+                        w = int(xo.get(pikepdf.Name.Width) or 0)
+                        h = int(xo.get(pikepdf.Name.Height) or 0)
+                        if w > 0 and h > 0 and (w * h) >= _LURE_MIN_IMAGE_AREA:
+                            has_large_image = True
+                    except Exception:
+                        pass
+            elif subtype == "/Form":
+                form_queue.append((xo, depth))
+        return True
+
+    def _check_form(form_stream: Any, depth: int) -> bool | None:
+        """Return True if text-free, False if text found, None on error/cap/cycle."""
+        nonlocal has_large_image
+        if depth > _G2_MAX_FORM_DEPTH:
+            return None
+        forms_checked[0] += 1
+        if forms_checked[0] > _LURE_MAX_FORMS:
+            return None
+        og = _obj_identity(form_stream)
+        py_id = id(form_stream)
+        if (og is not None and og in active_form_og) or py_id in active_form_py:
+            return None
+        if og is not None:
+            active_form_og.add(og)
+        active_form_py.add(py_id)
+        try:
+            raw, err = read_stream_bounded(
+                form_stream, pikepdf, max_stream_bytes=_G2_MAX_FORM_BYTES
+            )
+            if err is not None or raw is None:
+                return None
+            if has_pdf_text_ops(raw):
+                return False
+            if not has_large_image and has_pdf_inline_image(raw):
+                has_large_image = True
+            try:
+                f_res = form_stream.get(pikepdf.Name.Resources)
+            except Exception:
+                return None
+            if isinstance(f_res, pikepdf.Dictionary):
+                sub_forms: list[tuple[Any, int]] = []
+                if _inspect_xobject_dict(f_res, depth + 1, sub_forms) is None:
+                    return None
+                for sub_f, sub_d in sub_forms:
+                    sub_res = _check_form(sub_f, sub_d)
+                    if sub_res is not True:
+                        return sub_res
+            return True
+        finally:
+            if og is not None:
+                active_form_og.discard(og)
+            active_form_py.discard(py_id)
+
+    for page in pages:
+        try:
+            page_obj = page.obj
+        except Exception:
+            page_obj = page
+
+        form_queue: list[tuple[Any, int]] = []
+        for res in _collect_page_resources_inherited(page_obj, pikepdf):
+            if _inspect_xobject_dict(res, 0, form_queue) is None:
+                return None
+
+        try:
+            contents = page_obj.get(pikepdf.Name.Contents)
+        except Exception:
+            return None
+        if isinstance(contents, pikepdf.Stream):
+            streams = [contents]
+        elif isinstance(contents, pikepdf.Array):
+            try:
+                streams = list(contents)
+            except Exception:
+                return None
+        else:
+            return None
+        if not streams:
+            return None
+
+        for st in streams:
+            total_streams += 1
+            if total_streams > _G2_MAX_CONTENT_STREAMS:
+                return None
+            if not isinstance(st, pikepdf.Stream):
+                return None
+            rem = _G2_MAX_CONTENT_BYTES - total_content_bytes
+            if rem <= 0:
+                return None
+            raw, err = read_stream_bounded(st, pikepdf, max_stream_bytes=rem)
+            if err is not None or raw is None:
+                return None
+            total_content_bytes += len(raw)
+            if total_content_bytes > _G2_MAX_CONTENT_BYTES:
+                return None
+            if has_pdf_text_ops(raw):
+                return False
+            if not has_large_image and has_pdf_inline_image(raw):
+                has_large_image = True
+
+        for form_stream, depth in form_queue:
+            form_res = _check_form(form_stream, depth)
+            if form_res is not True:
+                return form_res
+
+    if total_streams == 0:
+        return None
+    return has_large_image
+
+
+def detect_lure_image_link(
+    pdf: Any,
+    walk: _GraphWalk,
+    *,
+    source: str = "pdf",
+) -> Indicator | None:
+    """Detect 1-2 page textless image-lure PDFs with an external link/action (Spec 023).
+
+    Callers MUST invoke this only when :func:`detect_fullpage_phishing_link`
+    did not fire (mutually exclusive). Returns ``None`` on encrypted PDFs,
+    parse/decode failures, >2 pages, rendered text (including inside ``/Form``
+    XObjects), absence of a large/inline image, or absence of external targets.
+    """
+    if getattr(pdf, "is_encrypted", False):
+        return None
+    import pikepdf
+
+    try:
+        pages = list(pdf.pages)
+    except Exception:
+        return None
+    if not (1 <= len(pages) <= _LURE_MAX_PAGES):
+        return None
+
+    external_uris = _extract_external_lure_targets(walk)
+    external_actions = walk.launch_hits + walk.goto_external_hits + walk.submit_form_hits
+    if len(external_uris) + external_actions < 1:
+        return None
+
+    lure_state = _check_pages_image_lure_no_text(pages, pikepdf)
+    if lure_state is not True:
+        return None
+
+    target_note = (
+        f"Ziel: {defang_url(external_uris[0])}"
+        if external_uris
+        else "externe Aktion (/Launch, /GoToR oder /SubmitForm)"
+    )
+    return make_pdf_indicator(
+        source,
+        "PDF_LURE_IMAGE_LINK",
+        "Textloses Bild-PDF mit externem Link",
+        detail=(
+            f"Kurz-PDF ({len(pages)} Seite(n)) besteht ohne sichtbare Text-Operatoren "
+            f"aus einem grossen Bild-Koeder mit externem Klickziel ({target_note})."
+        ),
+        severity=Severity.MEDIUM,
+        category=CAT_CONTENT,
         weight=25,
     )

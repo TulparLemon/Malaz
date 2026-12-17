@@ -12,7 +12,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Securit
 - **1-Click Offline Expansion Packs (`UX-001`, Spec `022`):**
   - Added hardened SHA-256-pinned **Detect It Easy 4.0.0** (MIT) downloader/extractor (`src/malaz/core/die_update.py`, allowlisted HTTPS-only `OpenerDirector`, CLI-only allowlist without GUI binaries, fail-closed `DIE_DIEC_EXE_SHA256` verification + process-local cache + safe `cwd` in `src/malaz/analysis/die.py`).
   - Added admin-free `%LocalAppData%\Malaz` fallback (`config.USER_DATA_DIR`, `config.USER_YARA_FEEDS_DIR`) with strict single-source YARA feed precedence (`resolve_active_yara_feed_dir`), immediate chunk-level cancel across all 3 packs, `OfflinePacksDialog` (`src/malaz/gui/offline_packs_dialog.py`), scan-race deferred YARA reload in `MainWindow`, and Proxmox lab isolation checks (`scripts/sandbox_inner.ps1`).
-- **Verification:** Expanded mutation testing suite from 60/60 to **64/64 mutations** (`scripts/check_tests_bite.py`: `#61`–`#64`).
+- **Offline PDF-ML & Shared Pure-NumPy GBDT Engine (`DET-007a`, Spec `023`):**
+  - Extracted the shared, TOCTOU-hardened, SHA-256-pinned, ZIP-bomb-protected Pure-NumPy GBDT loader/evaluator/cache into `src/malaz/core/gbdt_ml.py` (Layer 2) and refactored `src/malaz/core/pe_ml.py` to delegate with 100% backward compatibility.
+  - Extracted the 696-dim format-agnostic `thrember` v3 feature extractor into `src/malaz/core/ember_common_features.py` (zero `pefile` imports, Apache-2.0 §4(a)–(d) notice, DoS/OOM-hardened streaming `re.finditer` with resource caps and 2 MiB chunked byte-entropy).
+  - Trained and bundled `rules/models/pdf_ember2024_v1.npz` (`0.296 MiB`, 339 trees, Apache-2.0 `EMBER2024` strict 3-way chronological split via `scripts/train_pdf_ml_model.py`, `ROC-AUC = 0.99035`, `FPR@t_high = 0.1000%`, `TPR@t_high = 84.33%` on 24,000 unburned `PDF_test` PDFs, `37.27%` on 805 evasive `challenge` PDFs) wired into `PdfPipeline._pdf_ml` (`PDF_ML_HIGH`, `PDF_ML_SUSPICIOUS`, `PDF_ML_SKIPPED`, `PDF_ML_UNAVAILABLE`, running independently of `_open_pdf`) with full DE/EN/TR i18n parity and multi-model SHA-256 verification in `scripts/check_release.py` and `scripts/smoke_build.py`.
+  - Added `PDF_LURE_IMAGE_LINK` (`MEDIUM/25`, mutually exclusive with `PDF_FULLPAGE_PHISHING_LINK`) detecting 1-2 page textless image-lure PDFs with external links via `pdf_streams.has_pdf_text_ops` over page and `/Form` XObjects.
+- **Verification:** Expanded mutation testing suite from 60/60 to **68/68 mutations** (`scripts/check_tests_bite.py`: `#61`–`#68`).
 
 ## [1.3.0] - 2026-11-27
 

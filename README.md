@@ -37,7 +37,7 @@ When a suspicious invoice, job application, USB file, or email attachment lands 
 ## Key Capabilities
 
 - **Format-Specific Static Pipelines:**
-  - **PDF:** Keyword triage, `pikepdf`/qpdf object & stream inspection, structural action-graph traversal (`/OpenAction`, `/AA`, `/Launch`), bounded static JavaScript deobfuscation (`PDF_JS_DEOBFUSCATED`), and invisible/color-on-color layout forensics.
+  - **PDF:** Keyword triage, offline Pure-NumPy PDF-ML (`rules/models/pdf_ember2024_v1.npz`, Apache-2.0 `EMBER2024`, `PDF_ML_HIGH`/`PDF_ML_SUSPICIOUS`), `pikepdf`/qpdf object & stream inspection, structural action-graph traversal (`/OpenAction`, `/AA`, `/Launch`), image-lure link detection (`PDF_LURE_IMAGE_LINK`, `PDF_FULLPAGE_PHISHING_LINK`), bounded static JavaScript deobfuscation (`PDF_JS_DEOBFUSCATED`), and invisible/color-on-color layout forensics.
   - **Office & OLE/OOXML:** VBA macro & auto-exec triage, VBA stomping (`pcodedmp`), hex/Base64 string decoding, DDE links, Excel 4.0 (`XLM`) macro emulation, `.xlsx` formula scanning, and remote template injection (`OFFICE_REMOTE_TEMPLATE`).
   - **Email (`.eml` / `.msg`):** Header authentication analysis, display-name & reply-to spoofing heuristics, defanged link extraction, safe plain-text mail viewer, and recursive attachment scanning.
   - **Executables (`PE` / `ELF` / `Mach-O`):** Header/section anomalies, RWX sections, overlays, Authenticode metadata, suspicious imports/strings, plus optional local **Detect It Easy** (`diec.exe`) and **capa** integration.
@@ -109,7 +109,7 @@ python -m pytest -q --basetemp=.pytest-tmp\local
 | [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) | Windows Authenticode signing policy, team roles, artifact scope (`Malaz.exe`), and privacy declaration (SignPath Foundation) |
 | [docs/RELEASING.md](docs/RELEASING.md) | Maintainer release pipeline: locked GitHub Actions tag builds, tag-tree parity gates, and OpenPGP signing |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and security hardening summary starting at `v1.0.0` |
-| [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | Developer workflow, architecture gates, 560-file golden snapshot, 64/64 mutations, and fuzzing |
+| [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | Developer workflow, architecture gates, 560-file golden snapshot, 68/68 mutations, and fuzzing |
 
 ---
 
