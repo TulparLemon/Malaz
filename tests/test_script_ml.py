@@ -784,15 +784,82 @@ def test_bundled_script_ml_model_loads_with_pinned_sha256_and_scores_clean_js() 
 
 
 def test_feature_extractor_adversarial_html_unclosed_tags_and_comments_linear() -> None:
-    """Strict O(N) HTML/SVG script extraction must not backtrack O(N^2) on broken tags."""
-    adv_tags = b"<!DOCTYPE html>" + b"<a " * 20_000
-    adv_comments = b"<!DOCTYPE html>" + b"<!-- --!>" * 50_000 + b"-->"
-    adv_endtags = b"<!DOCTYPE html>" + b"<svg>" * 1024 + b"</a>" * 200_000
+    """Strict O(N) HTML/SVG script extraction must not backtrack O(N^2) on broken tags.
+
+    Tests BOTH sub-320 KiB payloads (ensuring the scanner loop actually executes
+    all bytes) and >320 KiB Head+Tail windowed payloads.
+    """
+    payloads = (
+        b"<!DOCTYPE html>" + b"<a " * 20_000,
+        b"<!DOCTYPE html>" + b"<!-- --!>" * 30_000 + b"-->",
+        b"<!DOCTYPE html>" + b"<!-- --!>" * 50_000 + b"-->",
+        b"<!DOCTYPE html>" + b"<svg>" * 512 + b"</a>" * 70_000,
+        b"<!DOCTYPE html>" + b"<svg>" * 1024 + b"</a>" * 200_000,
+        b"</a " * 50_000,
+        b'<a "' * 40_000,
+        b'<a "' + b"<a " * 50_000,
+        b"<div " + b"a " * 100_000 + b">",
+        b"<!-- " + b"a>" * 100_000,
+    )
     t0 = time.perf_counter()
-    for payload in (adv_tags, adv_comments, adv_endtags):
+    for payload in payloads:
         vec, skip = extract_script_ml_features(payload, file_type="html")
         assert skip is None
         assert vec is not None and vec.shape == (160,)
         assert bool(np.all(np.isfinite(vec)))
     elapsed = time.perf_counter() - t0
-    assert elapsed < 1.5, f"Adversarial HTML feature extraction too slow: {elapsed:.2f}s"
+    assert elapsed < 5.0, f"Adversarial HTML feature extraction too slow: {elapsed:.2f}s"
+
+
+def test_web_script_extractor_evasion_and_quote_fidelity() -> None:
+    """Regression suite for HTML/SVG/HTA O(N) script extraction evasions."""
+    from malaz.core.script_ml_features import SCRIPT_ML_WINDOW_BYTES, _extract_web_scripts
+
+    # 1. >320 KiB HTML file must STILL extract & deobfuscate head+tail <script>
+    big_html = (
+        "<html><script>eval(atob('YWxlcnQoMSk='))</script><p>"
+        + "A" * (SCRIPT_ML_WINDOW_BYTES + 4096)
+        + "</p><script>document.write('tail')</script></html>"
+    )
+    ext_big, lim_big, to_big = _extract_web_scripts(big_html, deadline=None)
+    assert not to_big and lim_big
+    assert "atob('YWxlcnQoMSk=')" in ext_big
+    vec_big, skip_big = extract_script_ml_features(big_html.encode("utf-8"), file_type="html")
+    assert skip_big is None and vec_big is not None
+    assert vec_big[32] == pytest.approx(1.0)  # deobf_changed
+    assert vec_big[34] == pytest.approx(1.0)  # deobf_limit_hit (window truncated)
+
+    # 2. HTML5 abrupt empty comments <!--> and <!---> must NOT swallow following <script>
+    for prefix in ("<!-->", "<!--->"):
+        ext_c, lim_c, to_c = _extract_web_scripts(
+            f"{prefix}<script>eval(atob('YWxlcnQoMSk='))</script>", deadline=None
+        )
+        assert not to_c and not lim_c
+        assert "atob('YWxlcnQoMSk=')" in ext_c
+
+    # 3. Oversized >16 KiB SVG <path d="..."/> must NOT abort scanning subsequent <script>
+    big_svg = (
+        '<svg><path d="M0 0 ' + "L1 1 " * 4000 + '"/>'
+        "<script><![CDATA[eval(atob('YWxlcnQoMSk='))]]></script></svg>"
+    )
+    ext_svg, lim_svg, to_svg = _extract_web_scripts(big_svg, deadline=None)
+    assert not to_svg and not lim_svg
+    assert ext_svg == "eval(atob('YWxlcnQoMSk='))"
+
+    # 4. Invalid </scriptx inside <script> must NOT prematurely close the script body
+    ext_sx, _, _ = _extract_web_scripts(
+        "<script>var s = '</scriptx'; eval(atob('YWxlcnQoMSk='));</script>",
+        deadline=None,
+    )
+    assert "eval(atob('YWxlcnQoMSk='))" in ext_sx
+
+    # 5. Inline event handler >8,192 chars must NOT be silently dropped
+    pad_9k = "A" * 9000
+    long_onload = f'<body onload="var p=\'{pad_9k}\'; eval(atob(\'YWxlcnQoMSk=\'));">'
+    ext_lo, lim_lo, _ = _extract_web_scripts(long_onload, deadline=None)
+    assert not lim_lo and len(ext_lo) > 9000 and "atob('YWxlcnQoMSk=')" in ext_lo
+
+    # 6. Quote-aware isolation: on*= text nested inside another quoted attribute is ignored
+    nested = '<div id="c" data-bs-parent="<img src=1 onerror=alert(123)>" role="tab">'
+    ext_n, lim_n, _ = _extract_web_scripts(nested, deadline=None)
+    assert not lim_n and ext_n == ""

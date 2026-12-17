@@ -70,7 +70,7 @@ python -m bandit -q -ll -r src
 python scripts/check_doc_claims.py
 python scripts/check_duplicate_logic.py
 
-:: Full 12-step CI gate (pytest >= 70% coverage, 72/72 mutations, 560-file golden snapshot, golden UI images)
+:: Full 13-step CI gate (pytest >= 70% coverage, 72/72 mutations, 560-file golden snapshot, golden UI images)
 python scripts/ci_gate.py
 ```
 

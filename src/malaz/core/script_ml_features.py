@@ -416,10 +416,100 @@ def _text_shannon_entropy(text: str) -> float:
     return _shannon_entropy_from_counts(counts, len(raw))
 
 
-_SCRIPT_ML_MAX_TAG_SCAN: int = 16 * 1024
-_HTML_TAG_ATTR_RX = re.compile(
-    r"""(?i)(?:^|[\s/])(on[a-z]{1,32}|href|src|xlink:href|action)\s*=\s*(?:"([^"]{0,8192})"|'([^']{0,8192})'|([^\s"'=<>`]{1,4096}))"""
-)
+_HTML_WS: str = " \t\r\n\f"
+_HTML_ATTR_NAME_STOP: str = " \t\r\n\f=/>\"'<"
+_HTML_ATTR_UNQUOTED_STOP: str = " \t\r\n\f><"
+_HTML_SCRIPT_END_FOLLOW: str = ">/ \t\n\r\f"
+
+
+def _scan_open_tag_linear(
+    work: str,
+    low_work: str,
+    start_idx: int,
+    n: int,
+    exhausted_quotes: set[str],
+    deadline: float | None,
+) -> tuple[int, int, bool, list[str], bool]:
+    """Strict O(N) quote-aware attribute & end-of-tag scanner (zero regexes).
+
+    Returns ``(gt_idx, next_pos, self_closing, extracted_scripts, timed_out)``.
+    ``gt_idx == -1`` indicates an unclosed tag (either hit an unquoted ``<`` or
+    EOF); ``next_pos`` always advances strictly monotonically past ``start_idx``
+    so the caller never re-scans bytes.
+    """
+    idx = start_idx
+    extracted: list[str] = []
+    attr_steps = 0
+    while idx < n:
+        while idx < n and work[idx] in _HTML_WS:
+            idx += 1
+        if idx >= n:
+            return -1, n, False, extracted, False
+
+        ch = work[idx]
+        if ch == ">":
+            return idx, idx + 1, False, extracted, False
+        if ch == "<":
+            return -1, idx, False, extracted, False
+        if ch == "/":
+            if idx + 1 < n and work[idx + 1] == ">":
+                return idx + 1, idx + 2, True, extracted, False
+            idx += 1
+            continue
+
+        attr_steps += 1
+        if attr_steps % _SCRIPT_ML_DEADLINE_STRIDE == 0 and _deadline_expired(deadline):
+            return -1, n, False, extracted, True
+
+        a_start = idx
+        while idx < n and work[idx] not in _HTML_ATTR_NAME_STOP:
+            idx += 1
+        if idx == a_start:
+            # Stray '=', '"', or "'" outside attribute position — advance 1 char.
+            idx += 1
+            continue
+        attr_name = low_work[a_start:idx]
+
+        while idx < n and work[idx] in _HTML_WS:
+            idx += 1
+        if idx >= n or work[idx] != "=":
+            continue
+
+        idx += 1  # consume '='
+        while idx < n and work[idx] in _HTML_WS:
+            idx += 1
+        if idx >= n:
+            return -1, n, False, extracted, False
+
+        val_ch = work[idx]
+        if val_ch == '"' or val_ch == "'":
+            if val_ch in exhausted_quotes:
+                idx += 1
+                continue
+            q_end = work.find(val_ch, idx + 1)
+            if q_end == -1:
+                exhausted_quotes.add(val_ch)
+                idx += 1
+                continue
+            val = work[idx + 1 : q_end]
+            idx = q_end + 1
+        else:
+            v_start = idx
+            while idx < n and work[idx] not in _HTML_ATTR_UNQUOTED_STOP:
+                idx += 1
+            val = work[v_start:idx]
+
+        if not val:
+            continue
+        if attr_name.startswith("on") and len(attr_name) >= 3:
+            extracted.append(val)
+        elif attr_name in ("href", "src", "xlink:href", "action"):
+            stripped = val.lstrip()
+            low_val = stripped[:16].lower()
+            if low_val.startswith(("javascript:", "vbscript:")):
+                extracted.append(stripped)
+
+    return -1, n, False, extracted, False
 
 
 def _extract_web_scripts(
@@ -431,40 +521,51 @@ def _extract_web_scripts(
 
     Replaces stdlib ``HTMLParser`` to avoid Python's quadratic ``O(N^2)``
     backtracking on adversarial unclosed tags (``<a <a ...``) and HTML5 abrupt
-    comments (``<!-- --!>``).
+    comments (``<!-- --!>``), while keeping full HTML5 comment (``<!-->``,
+    ``<!--->``, ``-->``, ``--!>``), quote-aware attribute, oversized tag,
+    ``>320 KiB`` Head+Tail window, and SVG ``<![CDATA[...]]>`` fidelity.
     """
-    work = text[:SCRIPT_ML_WINDOW_BYTES]
+    window_truncated = len(text) > SCRIPT_ML_WINDOW_BYTES
+    work = text[: SCRIPT_ML_WINDOW_BYTES + 1]
     low_work = work.lower()
     n = len(work)
-    limit_hit = len(text) > SCRIPT_ML_WINDOW_BYTES
+    scan_limit_hit = False
     chunks: list[str] = []
     collected_chars = 0
     tag_count = 0
 
     def _append_chunk(chunk: str) -> None:
-        nonlocal collected_chars, limit_hit
-        if not chunk or limit_hit:
+        nonlocal collected_chars, scan_limit_hit
+        if not chunk or scan_limit_hit:
             return
         remaining = _SCRIPT_ML_DEOBF_MAX_CHARS - collected_chars
         if remaining <= 0:
-            limit_hit = True
+            scan_limit_hit = True
             return
         if len(chunk) > remaining:
             chunks.append(chunk[:remaining])
             collected_chars += remaining
-            limit_hit = True
+            scan_limit_hit = True
         else:
             chunks.append(chunk)
             collected_chars += len(chunk)
 
+    exhausted_quotes: set[str] = set()
+    no_std_comment = False
+    no_bang_comment = False
+    next_std_comment = -1
+    next_bang_comment = -1
+    no_close_gt = False
+    next_close_gt = -1
+
     pos = 0
-    while pos < n and not limit_hit:
+    while pos < n and not scan_limit_hit:
         lt = work.find("<", pos)
         if lt == -1:
             break
         tag_count += 1
         if tag_count > _SCRIPT_ML_HTML_MAX_TAGS:
-            limit_hit = True
+            scan_limit_hit = True
             break
         if (
             tag_count % _SCRIPT_ML_DEADLINE_STRIDE == 0
@@ -472,33 +573,45 @@ def _extract_web_scripts(
         ):
             return "", True, True
 
-        # 1. HTML comment: advance monotonically to next '-->' or '--!>'
+        # 1. HTML5 comment: handle abrupt '<!-->' / '<!--->' and cached '-->' / '--!>'
         if work.startswith("<!--", lt):
-            scan = lt + 4
-            comment_end = -1
-            while scan < n:
-                gt_c = work.find(">", scan)
-                if gt_c == -1:
-                    break
-                if (gt_c >= lt + 6 and work[gt_c - 2 : gt_c] == "--") or (
-                    gt_c >= lt + 7 and work[gt_c - 3 : gt_c] == "--!"
-                ):
-                    comment_end = gt_c
-                    break
-                scan = gt_c + 1
-            if comment_end == -1:
+            if work.startswith("<!-->", lt):
+                pos = lt + 5
+                continue
+            if work.startswith("<!--->", lt):
+                pos = lt + 6
+                continue
+            if not no_std_comment and next_std_comment < lt + 4:
+                next_std_comment = work.find("-->", lt + 4)
+                if next_std_comment == -1:
+                    no_std_comment = True
+            if not no_bang_comment and next_bang_comment < lt + 4:
+                next_bang_comment = work.find("--!>", lt + 4)
+                if next_bang_comment == -1:
+                    no_bang_comment = True
+            if no_std_comment and no_bang_comment:
                 break
-            pos = comment_end + 1
+            pos = (
+                next_std_comment + 3
+                if not no_std_comment
+                and (no_bang_comment or next_std_comment < next_bang_comment)
+                else next_bang_comment + 4
+            )
             continue
 
-        # 2. Closing tag </...>
+        # 2. Closing tag </...> (cached '>' lookup so unclosed '</' stays O(N))
         if lt + 1 < n and work[lt + 1] == "/":
-            gt = work.find(">", lt + 2)
-            pos = lt + 2 if gt == -1 else gt + 1
+            if not no_close_gt and next_close_gt < lt + 2:
+                next_close_gt = work.find(">", lt + 2)
+                if next_close_gt == -1:
+                    no_close_gt = True
+            if no_close_gt:
+                break
+            pos = next_close_gt + 1
             continue
 
         # 3. Opening tag <tagname ...>
-        if lt + 1 < n and work[lt + 1].isalpha():
+        if lt + 1 < n and work[lt + 1].isascii() and work[lt + 1].isalpha():
             name_end = lt + 2
             while name_end < n and (
                 work[name_end].isalnum() or work[name_end] in ("-", ":", "_")
@@ -506,77 +619,45 @@ def _extract_web_scripts(
                 name_end += 1
             tag_name = low_work[lt + 1 : name_end]
 
-            # Bounded linear scan for matching '>' respecting quotes; bail immediately
-            # on an unquoted '<' so malformed '<a <a ...' never backtracks O(N^2).
-            scan_limit = min(n, lt + _SCRIPT_ML_MAX_TAG_SCAN)
-            quote: str | None = None
-            gt = -1
-            unclosed_lt = -1
-            idx = name_end
-            while idx < scan_limit:
-                ch = work[idx]
-                if quote is not None:
-                    if ch == quote:
-                        quote = None
-                elif ch == '"' or ch == "'":
-                    quote = ch
-                elif ch == ">":
-                    gt = idx
-                    break
-                elif ch == "<":
-                    unclosed_lt = idx
-                    break
-                idx += 1
-
+            gt, next_pos, self_closing, attr_scripts, timed_out = _scan_open_tag_linear(
+                work, low_work, name_end, n, exhausted_quotes, deadline
+            )
+            if timed_out:
+                return "", True, True
+            for script_val in attr_scripts:
+                _append_chunk(script_val)
             if gt == -1:
-                if unclosed_lt != -1:
-                    pos = unclosed_lt
-                else:
-                    limit_hit = True
-                    pos = scan_limit
+                pos = next_pos
                 continue
 
-            # Extract on* event handlers and javascript:/vbscript: URIs from attributes
-            if gt > name_end:
-                attr_slice = work[name_end:gt]
-                low_attr = low_work[name_end:gt]
-                if (
-                    "on" in low_attr
-                    or "javascript:" in low_attr
-                    or "vbscript:" in low_attr
-                ):
-                    for m in _HTML_TAG_ATTR_RX.finditer(attr_slice):
-                        attr_name = m.group(1).lower()
-                        val = m.group(2) if m.group(2) is not None else (
-                            m.group(3) if m.group(3) is not None else (m.group(4) or "")
-                        )
-                        if not val:
-                            continue
-                        if attr_name.startswith("on") and len(attr_name) >= 3:
-                            _append_chunk(val)
-                        else:
-                            stripped = val.lstrip()
-                            low_val = stripped[:16].lower()
-                            if low_val.startswith(("javascript:", "vbscript:")):
-                                _append_chunk(stripped)
-
-            if tag_name == "script" and work[gt - 1] != "/":
-                close_idx = low_work.find("</script", gt + 1)
+            if tag_name == "script" and not self_closing:
+                search_from = gt + 1
+                close_idx = -1
+                while True:
+                    cand = low_work.find("</script", search_from)
+                    if cand == -1:
+                        break
+                    after = low_work[cand + 8 : cand + 9]
+                    if not after or after in _HTML_SCRIPT_END_FOLLOW:
+                        close_idx = cand
+                        break
+                    search_from = cand + 8
+                body = work[gt + 1 :] if close_idx == -1 else work[gt + 1 : close_idx]
+                if "<![CDATA[" in body:
+                    body = body.replace("<![CDATA[", "").replace("]]>", "")
+                _append_chunk(body)
                 if close_idx == -1:
-                    _append_chunk(work[gt + 1 :])
                     break
-                _append_chunk(work[gt + 1 : close_idx])
                 close_gt = work.find(">", close_idx + 8)
-                pos = (close_gt + 1) if close_gt != -1 else (close_idx + 8)
+                pos = (close_gt + 1) if close_gt != -1 else n
             else:
-                pos = gt + 1
+                pos = next_pos
             continue
 
         # 4. Any other '<' (<!DOCTYPE>, <?xml?>, literal '<')
         pos = lt + 1
 
-    return "\n".join(chunks), limit_hit, False
-
+    return "\n".join(chunks), (window_truncated or scan_limit_hit), False
 
 def _deobfuscate_vbs_linear(
     text: str,

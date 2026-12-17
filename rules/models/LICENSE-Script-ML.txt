@@ -4,8 +4,8 @@ Offline Script & HTML ML Model License & Provenance Notice (script_ml_v1.npz)
 Model Artifact:
   - File      : rules/models/script_ml_v1.npz
   - License   : GPL-3.0-or-later (see top-level LICENSE file)
-  - SHA-256   : 2f1e367ad75d71603b241769d5dcb6d2b30a092d5069f40d48b8a961cf530791
-  - Size      : 27,304 bytes (0.026 MiB; 164 trees, 160 numeric features)
+  - SHA-256   : 4b25c42a8d7fe068c3f4a360df63866ac526ab385479a9e22c48c63393ac7fd0
+  - Size      : 27,301 bytes (0.026 MiB; 164 trees, 160 numeric features)
 
 Contents & Commercial Compatibility:
   The bundled script_ml_v1.npz archive contains exclusively numeric Gradient
