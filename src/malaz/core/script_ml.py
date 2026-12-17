@@ -33,7 +33,9 @@ SCRIPT_ML_MODEL_MAX_DEPTH: int = 32
 # Pinned SHA-256 of rules/models/script_ml_v1.npz (pinned after training & export).
 # Fail-closed: an empty or mismatched pin always raises ScriptMlModelError ->
 # SCRIPT_ML_UNAVAILABLE.
-SCRIPT_ML_MODEL_SHA256: str = ""
+SCRIPT_ML_MODEL_SHA256: str = (
+    "2f1e367ad75d71603b241769d5dcb6d2b30a092d5069f40d48b8a961cf530791"
+)
 
 if SCRIPT_ML_MODEL_MAX_BYTES >= SCRIPT_ML_MODEL_ZIP_MAX_UNCOMPRESSED_BYTES:
     raise RuntimeError(

@@ -569,9 +569,19 @@ def _check_t_med_pipeline_red_escalation(
 
 
 def compute_per_type_sample_weights(y: np.ndarray, type_ids: np.ndarray) -> np.ndarray:
-    """Balance P(malicious | file_type) across all 7 script types (Spec 024 §D.3)."""
+    """Equalize P(malicious | file_type) to the global class prior across all 7 types.
+
+    Equalizing each file type to ``p_global = mean(y)`` (rather than inflating
+    rare-positive types to 0.50 with 30x spikes) eliminates ``file_type`` prior
+    shortcuts while preserving well-calibrated base-rate probabilities.
+    """
     n = len(y)
     weights = np.ones(n, dtype=np.float64)
+    if n == 0:
+        return weights
+    p_global = float(np.mean(y == 1))
+    if not (0.0 < p_global < 1.0):
+        return weights
     for tid in range(len(SCRIPT_ML_TYPES)):
         mask_t = type_ids == tid
         if not np.any(mask_t):
@@ -581,13 +591,12 @@ def compute_per_type_sample_weights(y: np.ndarray, type_ids: np.ndarray) -> np.n
         n_pos = int(np.sum(pos_mask))
         n_neg = int(np.sum(neg_mask))
         if n_pos > 0 and n_neg > 0:
-            # Equal total weight per class within each type, capped against extreme spikes
             type_total = float(n_pos + n_neg)
-            w_pos = min(15.0, (type_total / 2.0) / float(n_pos))
-            w_neg = min(15.0, (type_total / 2.0) / float(n_neg))
+            w_pos = min(10.0, (type_total * p_global) / float(n_pos))
+            w_neg = min(10.0, (type_total * (1.0 - p_global)) / float(n_neg))
             weights[pos_mask] = w_pos
             weights[neg_mask] = w_neg
-    mean_w = float(np.mean(weights)) if n > 0 else 1.0
+    mean_w = float(np.mean(weights))
     if mean_w > 0.0:
         weights /= mean_w
     return weights
@@ -606,7 +615,7 @@ def _lgb_params() -> dict[str, Any]:
         "subsample_freq": 1,
         "reg_lambda": 10.0,
         "reg_alpha": 2.0,
-        "learning_rate": 0.05,
+        "learning_rate": 0.07,
         "deterministic": True,
         "force_col_wise": True,
         "seed": SEED,
@@ -1010,8 +1019,12 @@ def main(argv: list[str] | None = None) -> int:
         max_cal_ben_prob = float(np.max(cal_ben_probs))
         t_high = min(0.995, max_cal_ben_prob + 0.25 * (1.0 - max_cal_ben_prob))
         t_med_raw_p995 = max(1e-6, min(t_high, float(np.percentile(cal_ben_probs, 99.5))))
+        # Enforce 0 benign calibration FP + 20% tail safety margin (matching PE-ML/PDF-ML
+        # zero-noise benign calibration policy so clean scripts/HTML/SVG stay score=0).
+        t_med_floor = min(t_high, max_cal_ben_prob + 0.20 * (1.0 - max_cal_ben_prob))
+        t_med_candidate = max(t_med_raw_p995, t_med_floor)
         t_med, red_esc_before, red_esc_after = _check_t_med_pipeline_red_escalation(
-            cal_ben_paths, cal_ben_probs, t_med_raw_p995, t_high
+            cal_ben_paths, cal_ben_probs, t_med_candidate, t_high
         )
 
         cal_ben_fp_high = int(np.sum(cal_ben_probs >= t_high))

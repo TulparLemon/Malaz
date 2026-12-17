@@ -45,6 +45,21 @@ def make_pdf(path: Path) -> None:
     path.write_bytes(buf.getvalue())
 
 
+def make_benign_js(path: Path) -> None:
+    """Write a realistic benign JavaScript module to exercise GenericPipeline + Script-ML."""
+    path.write_text(
+        '"use strict";\n'
+        "function formatInvoiceTotal(items) {\n"
+        "  if (!Array.isArray(items)) return 0;\n"
+        "  return items.reduce(function(sum, item) {\n"
+        "    return sum + Number(item.qty || 0) * Number(item.price || 0);\n"
+        "  }, 0);\n"
+        "}\n"
+        "module.exports = { formatInvoiceTotal: formatInvoiceTotal };\n",
+        encoding="utf-8",
+    )
+
+
 def make_unsigned_benign_pe(path: Path) -> None:
     """Write a realistic unsigned benign PE64 binary to exercise PePipeline + PE-ML."""
     scripts_dir = str(Path(__file__).resolve().parent)
@@ -203,7 +218,37 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 1
 
-            # 3. Malaz.exe self-scan: must not crash, must not emit PE_ML_UNAVAILABLE or PE-ML FP.
+            # 3. Clean JS probe: bundled Script-ML model must load cleanly with 0 FP.
+            js_probe = Path(tmp) / "benign_probe.js"
+            make_benign_js(js_probe)
+            js_run = subprocess.run(
+                [str(exe), "--static-only", "--cli", str(js_probe)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=args.timeout,
+                cwd=tmp,
+            )
+            js_out = (js_run.stdout or "") + (js_run.stderr or "")
+            print(js_out.strip())
+            if (
+                js_run.returncode not in (0, 3)
+                or "[FEHLER]" in js_out
+                or "[GRÜN]" not in js_out
+                or "SCRIPT_ML_UNAVAILABLE" in js_out
+                or "SCRIPT_ML_SKIPPED" in js_out
+                or "SCRIPT_ML_HIGH" in js_out
+                or "SCRIPT_ML_SUSPICIOUS" in js_out
+            ):
+                print(
+                    "FEHLER: Script-ML-Stufe auf sauberer JS-Probe fehlgeschlagen "
+                    "oder meldete Fehlalarm/SCRIPT_ML_UNAVAILABLE.",
+                    file=sys.stderr,
+                )
+                return 1
+
+            # 4. Malaz.exe self-scan: must not crash, must not emit PE_ML_UNAVAILABLE or PE-ML FP.
             self_run = subprocess.run(
                 [str(exe), "--static-only", "--cli", str(exe)],
                 capture_output=True,
@@ -229,8 +274,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 1
         print(
-            "OK: PDF-Strukturstufe, Offline-PDF-ML, Offline-PE-ML und "
-            "Malaz.exe-Selbstscan (0 FP) im gebauten EXE gruen."
+            "OK: PDF-Strukturstufe, Offline-PDF-ML, Offline-PE-ML, Offline-Script-ML "
+            "und Malaz.exe-Selbstscan (0 FP) im gebauten EXE gruen."
         )
         return 0
     finally:

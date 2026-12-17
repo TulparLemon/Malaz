@@ -17,7 +17,6 @@ from __future__ import annotations
 import math
 import re
 import time
-from html.parser import HTMLParser
 from typing import Literal
 
 import numpy as np
@@ -417,77 +416,10 @@ def _text_shannon_entropy(text: str) -> float:
     return _shannon_entropy_from_counts(counts, len(raw))
 
 
-class _BoundedScriptExtractor(HTMLParser):
-    """Bounded stdlib HTML/SVG/HTA parser extracting <script> bodies and on* handlers."""
-
-    def __init__(
-        self,
-        *,
-        max_tags: int = _SCRIPT_ML_HTML_MAX_TAGS,
-        max_chars: int = _SCRIPT_ML_DEOBF_MAX_CHARS,
-        deadline: float | None = None,
-    ) -> None:
-        super().__init__(convert_charrefs=False)
-        self._max_tags = max_tags
-        self._max_chars = max_chars
-        self._deadline = deadline
-        self._tag_count = 0
-        self._in_script = False
-        self._collected_chars = 0
-        self.chunks: list[str] = []
-        self.limit_hit = False
-        self.timed_out = False
-
-    def _append_chunk(self, chunk: str) -> None:
-        if not chunk or self.limit_hit or self.timed_out:
-            return
-        remaining = self._max_chars - self._collected_chars
-        if remaining <= 0:
-            self.limit_hit = True
-            return
-        if len(chunk) > remaining:
-            self.chunks.append(chunk[:remaining])
-            self._collected_chars += remaining
-            self.limit_hit = True
-        else:
-            self.chunks.append(chunk)
-            self._collected_chars += len(chunk)
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if self.limit_hit or self.timed_out:
-            return
-        self._tag_count += 1
-        if self._tag_count > self._max_tags:
-            self.limit_hit = True
-            return
-        if (
-            self._tag_count % _SCRIPT_ML_DEADLINE_STRIDE == 0
-            and _deadline_expired(self._deadline)
-        ):
-            self.timed_out = True
-            return
-        low_tag = tag.lower()
-        if low_tag == "script":
-            self._in_script = True
-        for name, val in attrs:
-            if not name or not val:
-                continue
-            low_name = name.lower()
-            if low_name.startswith("on") and len(low_name) >= 3:
-                self._append_chunk(val)
-            elif low_name in ("href", "src", "xlink:href", "action"):
-                stripped = val.lstrip()
-                low_val = stripped[:16].lower()
-                if low_val.startswith(("javascript:", "vbscript:")):
-                    self._append_chunk(stripped)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag.lower() == "script":
-            self._in_script = False
-
-    def handle_data(self, data: str) -> None:
-        if self._in_script and not self.limit_hit and not self.timed_out:
-            self._append_chunk(data)
+_SCRIPT_ML_MAX_TAG_SCAN: int = 16 * 1024
+_HTML_TAG_ATTR_RX = re.compile(
+    r"""(?i)(?:^|[\s/])(on[a-z]{1,32}|href|src|xlink:href|action)\s*=\s*(?:"([^"]{0,8192})"|'([^']{0,8192})'|([^\s"'=<>`]{1,4096}))"""
+)
 
 
 def _extract_web_scripts(
@@ -495,30 +427,155 @@ def _extract_web_scripts(
     *,
     deadline: float | None,
 ) -> tuple[str, bool, bool]:
-    """Return ``(joined_scripts, limit_hit, timed_out)`` for HTML/SVG/HTA."""
-    parser = _BoundedScriptExtractor(
-        max_tags=_SCRIPT_ML_HTML_MAX_TAGS,
-        max_chars=_SCRIPT_ML_DEOBF_MAX_CHARS,
-        deadline=deadline,
-    )
-    chunk_size = 32 * 1024
+    """Strict O(N) HTML/SVG/HTA extractor for ``<script>`` bodies and inline handlers.
+
+    Replaces stdlib ``HTMLParser`` to avoid Python's quadratic ``O(N^2)``
+    backtracking on adversarial unclosed tags (``<a <a ...``) and HTML5 abrupt
+    comments (``<!-- --!>``).
+    """
     work = text[:SCRIPT_ML_WINDOW_BYTES]
+    low_work = work.lower()
+    n = len(work)
     limit_hit = len(text) > SCRIPT_ML_WINDOW_BYTES
-    try:
-        for offset in range(0, len(work), chunk_size):
-            if _deadline_expired(deadline):
-                return "", limit_hit, True
-            parser.feed(work[offset : offset + chunk_size])
-            if parser.timed_out:
-                return "", True, True
-            if parser.limit_hit:
-                limit_hit = True
+    chunks: list[str] = []
+    collected_chars = 0
+    tag_count = 0
+
+    def _append_chunk(chunk: str) -> None:
+        nonlocal collected_chars, limit_hit
+        if not chunk or limit_hit:
+            return
+        remaining = _SCRIPT_ML_DEOBF_MAX_CHARS - collected_chars
+        if remaining <= 0:
+            limit_hit = True
+            return
+        if len(chunk) > remaining:
+            chunks.append(chunk[:remaining])
+            collected_chars += remaining
+            limit_hit = True
+        else:
+            chunks.append(chunk)
+            collected_chars += len(chunk)
+
+    pos = 0
+    while pos < n and not limit_hit:
+        lt = work.find("<", pos)
+        if lt == -1:
+            break
+        tag_count += 1
+        if tag_count > _SCRIPT_ML_HTML_MAX_TAGS:
+            limit_hit = True
+            break
+        if (
+            tag_count % _SCRIPT_ML_DEADLINE_STRIDE == 0
+            and _deadline_expired(deadline)
+        ):
+            return "", True, True
+
+        # 1. HTML comment: advance monotonically to next '-->' or '--!>'
+        if work.startswith("<!--", lt):
+            scan = lt + 4
+            comment_end = -1
+            while scan < n:
+                gt_c = work.find(">", scan)
+                if gt_c == -1:
+                    break
+                if (gt_c >= lt + 6 and work[gt_c - 2 : gt_c] == "--") or (
+                    gt_c >= lt + 7 and work[gt_c - 3 : gt_c] == "--!"
+                ):
+                    comment_end = gt_c
+                    break
+                scan = gt_c + 1
+            if comment_end == -1:
                 break
-        if not parser.limit_hit and not parser.timed_out:
-            parser.close()
-    except Exception:
-        limit_hit = True
-    return "\n".join(parser.chunks), (limit_hit or parser.limit_hit), parser.timed_out
+            pos = comment_end + 1
+            continue
+
+        # 2. Closing tag </...>
+        if lt + 1 < n and work[lt + 1] == "/":
+            gt = work.find(">", lt + 2)
+            pos = lt + 2 if gt == -1 else gt + 1
+            continue
+
+        # 3. Opening tag <tagname ...>
+        if lt + 1 < n and work[lt + 1].isalpha():
+            name_end = lt + 2
+            while name_end < n and (
+                work[name_end].isalnum() or work[name_end] in ("-", ":", "_")
+            ):
+                name_end += 1
+            tag_name = low_work[lt + 1 : name_end]
+
+            # Bounded linear scan for matching '>' respecting quotes; bail immediately
+            # on an unquoted '<' so malformed '<a <a ...' never backtracks O(N^2).
+            scan_limit = min(n, lt + _SCRIPT_ML_MAX_TAG_SCAN)
+            quote: str | None = None
+            gt = -1
+            unclosed_lt = -1
+            idx = name_end
+            while idx < scan_limit:
+                ch = work[idx]
+                if quote is not None:
+                    if ch == quote:
+                        quote = None
+                elif ch == '"' or ch == "'":
+                    quote = ch
+                elif ch == ">":
+                    gt = idx
+                    break
+                elif ch == "<":
+                    unclosed_lt = idx
+                    break
+                idx += 1
+
+            if gt == -1:
+                if unclosed_lt != -1:
+                    pos = unclosed_lt
+                else:
+                    limit_hit = True
+                    pos = scan_limit
+                continue
+
+            # Extract on* event handlers and javascript:/vbscript: URIs from attributes
+            if gt > name_end:
+                attr_slice = work[name_end:gt]
+                low_attr = low_work[name_end:gt]
+                if (
+                    "on" in low_attr
+                    or "javascript:" in low_attr
+                    or "vbscript:" in low_attr
+                ):
+                    for m in _HTML_TAG_ATTR_RX.finditer(attr_slice):
+                        attr_name = m.group(1).lower()
+                        val = m.group(2) if m.group(2) is not None else (
+                            m.group(3) if m.group(3) is not None else (m.group(4) or "")
+                        )
+                        if not val:
+                            continue
+                        if attr_name.startswith("on") and len(attr_name) >= 3:
+                            _append_chunk(val)
+                        else:
+                            stripped = val.lstrip()
+                            low_val = stripped[:16].lower()
+                            if low_val.startswith(("javascript:", "vbscript:")):
+                                _append_chunk(stripped)
+
+            if tag_name == "script" and work[gt - 1] != "/":
+                close_idx = low_work.find("</script", gt + 1)
+                if close_idx == -1:
+                    _append_chunk(work[gt + 1 :])
+                    break
+                _append_chunk(work[gt + 1 : close_idx])
+                close_gt = work.find(">", close_idx + 8)
+                pos = (close_gt + 1) if close_gt != -1 else (close_idx + 8)
+            else:
+                pos = gt + 1
+            continue
+
+        # 4. Any other '<' (<!DOCTYPE>, <?xml?>, literal '<')
+        pos = lt + 1
+
+    return "\n".join(chunks), limit_hit, False
 
 
 def _deobfuscate_vbs_linear(

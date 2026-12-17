@@ -762,3 +762,37 @@ def test_feature_extractor_large_deobf_tokens_preserved_in_block5() -> None:
     assert vec_a[32] == pytest.approx(1.0)
     assert vec_b[32] == pytest.approx(1.0)
     assert not np.allclose(vec_a[68:160], vec_b[68:160])
+
+
+def test_bundled_script_ml_model_loads_with_pinned_sha256_and_scores_clean_js() -> None:
+    """Spec 024: bundled rules/models/script_ml_v1.npz must verify SHA-256 and score clean JS."""
+    clear_script_ml_cache()
+    model = load_script_ml_model()
+    assert len(model.tree_offsets) > 0
+    assert model.feature_dim == SCRIPT_ML_FEATURE_DIM
+    assert 0.0 < model.t_med <= model.t_high < 1.0
+
+    clean_js = (
+        b'"use strict";\n'
+        b"function sum(arr) { return arr.reduce(function(a, b) { return a + b; }, 0); }\n"
+        b"module.exports = { sum: sum };\n"
+    )
+    outcome = score_script_bytes(clean_js, file_type="js")
+    assert outcome.status == "ok"
+    assert outcome.band == "clean"
+    assert outcome.probability is not None and outcome.probability < model.t_med
+
+
+def test_feature_extractor_adversarial_html_unclosed_tags_and_comments_linear() -> None:
+    """Strict O(N) HTML/SVG script extraction must not backtrack O(N^2) on broken tags."""
+    adv_tags = b"<!DOCTYPE html>" + b"<a " * 20_000
+    adv_comments = b"<!DOCTYPE html>" + b"<!-- --!>" * 50_000 + b"-->"
+    adv_endtags = b"<!DOCTYPE html>" + b"<svg>" * 1024 + b"</a>" * 200_000
+    t0 = time.perf_counter()
+    for payload in (adv_tags, adv_comments, adv_endtags):
+        vec, skip = extract_script_ml_features(payload, file_type="html")
+        assert skip is None
+        assert vec is not None and vec.shape == (160,)
+        assert bool(np.all(np.isfinite(vec)))
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 1.5, f"Adversarial HTML feature extraction too slow: {elapsed:.2f}s"
