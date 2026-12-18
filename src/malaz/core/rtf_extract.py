@@ -37,7 +37,9 @@ from .. import config
 from .archive import BUDGET_STOP_PREFIX
 
 _OBJDATA_START_RE = re.compile(
-    rb"\\objdata(?![A-Za-z])(?:(?:-[0-9]+[ \t\r\n]?)|(?:[0-9]+[ \t\r\n])|[ \t\r\n])?",
+    rb"\\objdata(?![A-Za-z])"
+    rb"(?:(?:-[0-9]+[ \t\r\n]?)|(?:[0-9]+[ \t\r\n])"
+    rb"|(?:(?!01050000)[0-9]{1,7}(?=[{\\]))|[ \t\r\n])?",
     re.IGNORECASE,
 )
 _OBJCLASS_EQ_RE = re.compile(
@@ -326,10 +328,12 @@ def _decode_rtf_snippet(raw: bytes) -> str:
     i = 0
     depth = 0
     ignore_depth = 0
+    uc_stack: list[int] = [1]
     while i < n:
         b = raw[i]
         if b == ord("{"):
             depth += 1
+            uc_stack.append(uc_stack[-1])
             j = i + 1
             while j < n and raw[j] in (9, 10, 13, 32):
                 j += 1
@@ -349,6 +353,8 @@ def _decode_rtf_snippet(raw: bytes) -> str:
                 ignore_depth = 0
             if depth > 0:
                 depth -= 1
+            if len(uc_stack) > 1:
+                uc_stack.pop()
             i += 1
             continue
         if ignore_depth > 0:
@@ -357,10 +363,19 @@ def _decode_rtf_snippet(raw: bytes) -> str:
             else:
                 i += 1
             continue
+        # MS-RTF ignores raw unescaped CR/LF bytes (source line wraps).
+        if b in (10, 13):
+            i += 1
+            continue
         if b == ord("\\"):
             if i + 1 >= n:
                 break
             nxt = raw[i + 1]
+            if nxt in (10, 13):
+                # Escaped \CR / \LF is a paragraph break (\par) per MS-RTF.
+                out.append(ord(" "))
+                i += 2
+                continue
             if nxt in (ord("\\"), ord("{"), ord("}")):
                 out.append(nxt)
                 i += 2
@@ -391,7 +406,12 @@ def _decode_rtf_snippet(raw: bytes) -> str:
                 num_end = j
                 if j < n and raw[j] == ord(" "):
                     j += 1
-                if word == b"u" and num_end > num_start and (num_end - num_start) <= 6:
+                if word == b"uc" and not neg and num_end > num_start:
+                    if (num_end - num_start) <= 4:
+                        uc_stack[-1] = min(16, int(raw[num_start:num_end]))
+                    else:
+                        uc_stack[-1] = 16
+                elif word == b"u" and num_end > num_start and (num_end - num_start) <= 6:
                     try:
                         code = int(raw[num_start:num_end])
                     except ValueError:
@@ -400,17 +420,20 @@ def _decode_rtf_snippet(raw: bytes) -> str:
                         code = (65536 - code) if code <= 65536 else -1
                     if 32 <= code <= 126:
                         out.append(code)
-                    # Skip the single ANSI replacement character (or \'hh) after \uN.
-                    if (
-                        j + 3 < n
-                        and raw[j] == ord("\\")
-                        and raw[j + 1] == ord("'")
-                        and raw[j + 2] in _HEX_TABLE
-                        and raw[j + 3] in _HEX_TABLE
-                    ):
-                        j += 4
-                    elif j < n and raw[j] not in (ord("{"), ord("}"), ord("\\")):
-                        j += 1
+                    # Skip uc_stack[-1] ANSI replacement chars (or \'hh) after \uN.
+                    for _ in range(uc_stack[-1]):
+                        if (
+                            j + 3 < n
+                            and raw[j] == ord("\\")
+                            and raw[j + 1] == ord("'")
+                            and raw[j + 2] in _HEX_TABLE
+                            and raw[j + 3] in _HEX_TABLE
+                        ):
+                            j += 4
+                        elif j < n and raw[j] not in (ord("{"), ord("}"), ord("\\")):
+                            j += 1
+                        else:
+                            break
                 elif word == b"bin" and not neg and num_end > num_start:
                     if (num_end - num_start) > 10:
                         j = n
@@ -956,10 +979,12 @@ def inspect_rtf_exploits(data: bytes) -> RtfExploitFindings:
         if fld_decoded_total >= _MAX_FLDINST_TOTAL_BYTES:
             inspect_truncated = True
             break
-        raw_fld, next_pos, fld_trunc = _read_brace_group_bytes(
+        raw_fld, _, fld_trunc = _read_brace_group_bytes(
             data, fm.end(), _MAX_FLDINST_BYTES
         )
-        fld_pos = max(next_pos, fm.end())
+        # Advance by fm.end() (not next_pos) so nested \fldinst fields
+        # (e.g. QUOTE/IF wrapping DDEAUTO/INCLUDEPICTURE) are never skipped.
+        fld_pos = fm.end()
         fld_decoded_total += len(raw_fld)
         decoded = _decode_rtf_snippet(raw_fld).strip()
         if not decoded:
@@ -970,7 +995,8 @@ def inspect_rtf_exploits(data: bytes) -> RtfExploitFindings:
             external_field = True
             break
         if _FLDINST_DDE_RE.search(decoded):
-            if _DDE_EXEC_TARGETS_RE.search(decoded[:64]):
+            collapsed = " ".join(decoded.split())
+            if _DDE_EXEC_TARGETS_RE.search(collapsed[:64]):
                 external_field = True
                 break
             if fld_trunc:
