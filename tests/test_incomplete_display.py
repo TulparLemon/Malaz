@@ -159,6 +159,7 @@ def test_jede_stufenmeldung_ist_entweder_gemeldet_oder_bewusst_ausgenommen():
         "PDF_JS_PARSE_WARN",
         "PDF_LINK_CAPPED",
         "WEB_PARSE_LIMIT",
+        "RTF_INSPECT_LIMIT",
         "ONENOTE_PARSE_ERROR",
         "ONENOTE_OBJ_ERROR",
         "QR_SCAN_INCOMPLETE",

@@ -842,7 +842,9 @@ def test_review_r10_regressions_foreign_breakout_caps_and_endtag_runtime(
     adv_end = b"<!DOCTYPE html>" + b"<svg>" * 1024 + b"</a>" * 200_000
     t0 = time.perf_counter()
     _scan(tmp_path, "r10_adv_end.html", adv_end)
-    assert time.perf_counter() - t0 < 2.0
+    # Quadratic O(N*D) regression took >30s; 5.0s allows linear overhead of
+    # Script-ML feature extraction added in Spec 024 plus coverage instrumentation.
+    assert time.perf_counter() - t0 < 5.0
 
 
 def test_review_r11_regressions_ip_cdata_double_escaped_script_and_png_starvation(
