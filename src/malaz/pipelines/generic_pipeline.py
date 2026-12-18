@@ -1466,7 +1466,7 @@ class GenericPipeline(Pipeline):
                 reasons.append(
                     "eingebettetes ActiveX-/HTML-Objekt (\\objocx/\\objhtml)"
                 )
-            if findings.auto_object and not findings.activex_object:
+            if findings.auto_object:
                 reasons.append(
                     "automatisch aktualisiertes/verknüpftes Objekt "
                     "(\\objupdate/\\objautlink/\\objlink)"

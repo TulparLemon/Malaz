@@ -37,7 +37,7 @@ from .. import config
 from .archive import BUDGET_STOP_PREFIX
 
 _OBJDATA_START_RE = re.compile(
-    rb"\\objdata(?![A-Za-z])(?:(?:-?[0-9]+[ \t\r\n])|[ \t\r\n])?",
+    rb"\\objdata(?![A-Za-z])(?:(?:-[0-9]+[ \t\r\n]?)|(?:[0-9]+[ \t\r\n])|[ \t\r\n])?",
     re.IGNORECASE,
 )
 _OBJCLASS_EQ_RE = re.compile(
@@ -324,10 +324,38 @@ def _decode_rtf_snippet(raw: bytes) -> str:
     out = bytearray()
     n = len(raw)
     i = 0
+    depth = 0
+    ignore_depth = 0
     while i < n:
         b = raw[i]
-        if b in (ord("{"), ord("}")):
+        if b == ord("{"):
+            depth += 1
+            j = i + 1
+            while j < n and raw[j] in (9, 10, 13, 32):
+                j += 1
+            if (
+                ignore_depth == 0
+                and j + 1 < n
+                and raw[j] == ord("\\")
+                and raw[j + 1] == ord("*")
+            ):
+                ignore_depth = depth
+                i = j + 2
+                continue
             i += 1
+            continue
+        if b == ord("}"):
+            if ignore_depth == depth and depth > 0:
+                ignore_depth = 0
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        if ignore_depth > 0:
+            if b == ord("\\"):
+                i = _skip_rtf_control(raw, i, n)
+            else:
+                i += 1
             continue
         if b == ord("\\"):
             if i + 1 >= n:
@@ -483,7 +511,7 @@ def _read_ole1_str(
         return None, pos
     if field_len == 0:
         return "", pos
-    raw = payload[pos : pos + min(field_len, max_inspect)].rstrip(b"\x00")
+    raw = payload[pos : pos + min(field_len, max_inspect)].split(b"\x00", 1)[0]
     return raw.decode("latin-1", errors="replace").strip(), pos + field_len
 
 
@@ -615,7 +643,7 @@ def _extract_package_stream(
     if temp_len > 4096 or temp_len > len(native) - pos:
         return None, None, "Package-Header (temp_path) ungültig", False
     temp_path = (
-        native[pos : pos + temp_len].rstrip(b"\x00").decode("latin-1", errors="replace")
+        native[pos : pos + temp_len].split(b"\x00", 1)[0].decode("latin-1", errors="replace")
     )
     pos += temp_len
     if pos + 4 > len(native):
@@ -816,7 +844,14 @@ def _scan_rtf_trailing(data: bytes) -> _RtfTrailingStats:
     while j < tlen:
         tb = tail[j]
         if tb == ord("\\"):
-            nxt, _ = _skip_rtf_control_checked(tail, j, tlen)
+            nxt, tail_overflow = _skip_rtf_control_checked(tail, j, tlen)
+            if tail_overflow:
+                return _RtfTrailingStats(
+                    root_close=root_close,
+                    non_ws=non_ws,
+                    non_ascii=non_ascii,
+                    bin_overflow=True,
+                )
             j = nxt
             continue
         if tb == ord("{"):
@@ -921,23 +956,31 @@ def inspect_rtf_exploits(data: bytes) -> RtfExploitFindings:
         if fld_decoded_total >= _MAX_FLDINST_TOTAL_BYTES:
             inspect_truncated = True
             break
-        raw_fld, next_pos, _ = _read_brace_group_bytes(
+        raw_fld, next_pos, fld_trunc = _read_brace_group_bytes(
             data, fm.end(), _MAX_FLDINST_BYTES
         )
         fld_pos = max(next_pos, fm.end())
         fld_decoded_total += len(raw_fld)
         decoded = _decode_rtf_snippet(raw_fld).strip()
         if not decoded:
+            if fld_trunc:
+                inspect_truncated = True
             continue
         if _FLDINST_DDEAUTO_RE.search(decoded):
             external_field = True
             break
-        if _FLDINST_DDE_RE.search(decoded) and _DDE_EXEC_TARGETS_RE.search(decoded[:64]):
-            external_field = True
-            break
-        if _FLDINST_EXT_KW_RE.search(decoded) and _EXTERNAL_TARGET_RE.search(decoded):
-            external_field = True
-            break
+        if _FLDINST_DDE_RE.search(decoded):
+            if _DDE_EXEC_TARGETS_RE.search(decoded[:64]):
+                external_field = True
+                break
+            if fld_trunc:
+                inspect_truncated = True
+        if _FLDINST_EXT_KW_RE.search(decoded):
+            if _EXTERNAL_TARGET_RE.search(decoded):
+                external_field = True
+                break
+            if fld_trunc:
+                inspect_truncated = True
 
     # 3. CVE-2023-21716 \fonttbl overflow check across ALL {\fonttbl ...} groups.
     fonttbl_overflow = False
@@ -1049,19 +1092,13 @@ def inspect_rtf_exploits(data: bytes) -> RtfExploitFindings:
 
         if not equation_editor:
             low_obj = raw_obj[:4096].lower()
-            if (
-                _EQUATION_CLSID_LE in raw_obj
-                or any(name in low_obj for name in _EQUATION_NAMES)
-                or (native is not None and _EQUATION_CLSID_LE in native)
+            if _EQUATION_CLSID_LE in raw_obj or any(
+                name in low_obj for name in _EQUATION_NAMES
             ):
                 equation_editor = True
 
-        if not dangerous_ole_class and (
-            any(clsid in raw_obj for clsid in _DANGEROUS_CLSIDS_LE)
-            or (
-                native is not None
-                and any(clsid in native for clsid in _DANGEROUS_CLSIDS_LE)
-            )
+        if not dangerous_ole_class and any(
+            clsid in raw_obj for clsid in _DANGEROUS_CLSIDS_LE
         ):
             dangerous_ole_class = True
 

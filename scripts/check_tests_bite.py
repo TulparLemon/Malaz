@@ -1089,7 +1089,10 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         name="rtf-objdata-numparam-aus",
         file="src/malaz/core/rtf_extract.py",
-        old='    rb"\\\\objdata(?![A-Za-z])(?:(?:-?[0-9]+[ \\t\\r\\n])|[ \\t\\r\\n])?",',
+        old=(
+            '    rb"\\\\objdata(?![A-Za-z])(?:(?:-[0-9]+[ \\t\\r\\n]?)|(?:'
+            '[0-9]+[ \\t\\r\\n])|[ \\t\\r\\n])?",'
+        ),
         new='    rb"\\\\objdata(?![A-Za-z])",',
         test="tests/test_rtf_hardening.py::test_rtf_objdata_numeric_param_obfuscation",
         why=(
