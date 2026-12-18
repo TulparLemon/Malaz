@@ -1053,6 +1053,83 @@ MUTATIONS: tuple[Mutation, ...] = (
             "auf konkrete URL-Hostnamen overfitten statt Strukturmerkmale zu lernen."
         ),
     ),
+    Mutation(
+        name="rtf-objocx-aus",
+        file="src/malaz/core/rtf_extract.py",
+        old='    rb"\\\\(?:objocx|objhtml)(?![A-Za-z])",',
+        new='    rb"\\\\(?:__disabled_objocx__)(?![A-Za-z])",',
+        test="tests/test_rtf_hardening.py::test_rtf_objocx_activex_flagged",
+        why=(
+            "Spec 025 (#73): ohne \\objocx/\\objhtml-Erkennung bleiben reale ActiveX-RTF-"
+            "Exploits statisch komplett GRUEN."
+        ),
+    ),
+    Mutation(
+        name="rtf-trailing-payload-aus",
+        file="src/malaz/core/rtf_extract.py",
+        old="            trailing_payload = True",
+        new="            trailing_payload = False",
+        test="tests/test_rtf_hardening.py::test_rtf_trailing_payload_and_polyglot",
+        why=(
+            "Spec 025 (#74): ohne RTF_TRAILING_PAYLOAD bleiben Post-}-Polyglots und "
+            "Extra-Top-Level-Gruppen unerkannt."
+        ),
+    ),
+    Mutation(
+        name="rtf-bin-skip-aus",
+        file="src/malaz/core/rtf_extract.py",
+        old="            if skip_n > 0:\n                i += skip_n",
+        new="            if False and skip_n > 0:\n                i += skip_n",
+        test="tests/test_rtf_hardening.py::test_rtf_bin_skip_and_escaped_backslash_in_trailing_walk",
+        why=(
+            "Spec 025 (#75): ohne \\binN-Raw-Byte-Skip zerstoeren Binaerdaten mit '}' "
+            "die Klammertiefe im Root-Walk (FP auf sauberen \\pict\\binN-RTFs)."
+        ),
+    ),
+    Mutation(
+        name="rtf-objdata-numparam-aus",
+        file="src/malaz/core/rtf_extract.py",
+        old='    rb"\\\\objdata(?![A-Za-z])(?:(?:-?[0-9]+[ \\t\\r\\n])|[ \\t\\r\\n])?",',
+        new='    rb"\\\\objdata(?![A-Za-z])",',
+        test="tests/test_rtf_hardening.py::test_rtf_objdata_numeric_param_obfuscation",
+        why=(
+            "Spec 025 (#76): ohne NumParam-Konsum verschiebt \\objdata123 alle Hex-Nibbles "
+            "um 4 Bit und bricht OLE1-Unwrapping."
+        ),
+    ),
+    Mutation(
+        name="rtf-remote-template-aus",
+        file="src/malaz/core/rtf_extract.py",
+        old="            remote_template = True",
+        new="            remote_template = False",
+        test="tests/test_rtf_hardening.py::test_rtf_remote_template_flagged",
+        why=(
+            "Spec 025 (#77): ohne {\\*\\template ...}-Pruefung bleiben RTF-Remote-Template-"
+            "Injection-Dokumente unerkannt."
+        ),
+    ),
+    Mutation(
+        name="rtf-package-extract-aus",
+        file="src/malaz/core/rtf_extract.py",
+        old="        pkg_ext, pkg_bytes, pkg_err, _ = _extract_package_stream(native)",
+        new="        pkg_ext, pkg_bytes, pkg_err, _ = None, None, None, False",
+        test="tests/test_rtf_hardening.py::test_rtf_package_script_extracted",
+        why=(
+            "Spec 025 (#78): ohne MS-OLEDS-Package-Parser werden eingebettete Skripte "
+            "(.vbs/.hta/.ps1/.bat/.lnk) in RTF-Packages still verworfen."
+        ),
+    ),
+    Mutation(
+        name="rtf-inspect-limit-aus",
+        file="src/malaz/pipelines/generic_pipeline.py",
+        old="        if findings.inspect_truncated:\n            out.append(",
+        new="        if False and findings.inspect_truncated:\n            out.append(",
+        test="tests/test_rtf_hardening.py::test_rtf_inspect_limit_completeness",
+        why=(
+            "Spec 025 (#79): Vollstaendigkeits-Invariante - ohne RTF_INSPECT_LIMIT "
+            "koennten >16 MiB oder \\bin-Overflow-RTFs still GRUEN erscheinen."
+        ),
+    ),
 )
 
 def _apply(text: str, mutation: Mutation) -> str | None:
