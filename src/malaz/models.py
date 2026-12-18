@@ -211,6 +211,7 @@ _INCOMPLETE_RULES = frozenset(
         "PDF_LINK_CAPPED",
         # Web & OneNote (Spec 014)
         "WEB_PARSE_LIMIT",
+        "RTF_INSPECT_LIMIT",
         "ONENOTE_PARSE_ERROR",
         "ONENOTE_OBJ_ERROR",
         # QR (Spec 015)

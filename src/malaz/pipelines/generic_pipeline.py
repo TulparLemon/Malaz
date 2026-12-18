@@ -1452,15 +1452,35 @@ class GenericPipeline(Pipeline):
                     weight=50,
                 )
             )
-        if findings.auto_object or findings.external_field:
+        if (
+            findings.auto_object
+            or findings.activex_object
+            or findings.external_field
+            or findings.remote_template
+            or findings.linked_external
+            or findings.dangerous_ole_class
+            or findings.fonttbl_overflow
+        ):
             reasons: list[str] = []
+            if findings.activex_object:
+                reasons.append(
+                    "eingebettetes ActiveX-/HTML-Objekt (\\objocx/\\objhtml)"
+                )
             if findings.auto_object:
                 reasons.append(
                     "automatisch aktualisiertes/verknüpftes Objekt "
                     "(\\objupdate/\\objautlink/\\objlink)"
                 )
+            if findings.remote_template:
+                reasons.append("externe Vorlage (\\template)")
             if findings.external_field:
                 reasons.append("externes/DDE-Feld (\\fldinst)")
+            if findings.linked_external:
+                reasons.append("extern verknüpftes OLE1-/Package-Objekt")
+            if findings.dangerous_ole_class:
+                reasons.append("gefährliche OLE1-/Exploit-Klasse (OLE2Link/MSComctl/Scriptlet)")
+            if findings.fonttbl_overflow:
+                reasons.append("überlaufende Schriftartentabelle (\\fonttbl, CVE-2023-21716)")
             out.append(
                 self._indicator(
                     "RTF_ACTIVE_OBJECT",
@@ -1469,6 +1489,37 @@ class GenericPipeline(Pipeline):
                     severity=Severity.HIGH,
                     category=CAT_SCRIPT,
                     weight=30,
+                )
+            )
+        if findings.trailing_payload:
+            out.append(
+                self._indicator(
+                    "RTF_TRAILING_PAYLOAD",
+                    "Angehängte Daten hinter RTF-Dokumentende",
+                    detail=(
+                        "Hinter der schließenden Wurzelklammer } des RTF-Dokuments "
+                        "folgen substanzielle Zusatzdaten (Extra-Gruppen, Binär-Overlay "
+                        "oder eingebettete Datei-Signatur) - typisch für RTF-Polyglots "
+                        "und Parser-Umgehung."
+                    ),
+                    severity=Severity.MEDIUM,
+                    category=CAT_FORMAT,
+                    weight=25,
+                )
+            )
+        if findings.inspect_truncated:
+            out.append(
+                self._indicator(
+                    "RTF_INSPECT_LIMIT",
+                    "RTF-Tiefenprüfung am Sicherheitslimit gestoppt",
+                    detail=(
+                        "Die statische RTF-Strukturprüfung erreichte ein Sicherheitslimit "
+                        "(Dateigröße > 16 MiB, Feld-/Objektbudget oder \\bin-Überlauf); "
+                        "nicht alle Dokumentteile konnten vollständig geprüft werden."
+                    ),
+                    severity=Severity.MEDIUM,
+                    category=CAT_FORMAT,
+                    weight=25,
                 )
             )
         return out

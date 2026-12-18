@@ -27,7 +27,7 @@ The block below is generated and verified automatically by `python scripts/run_c
 - **Profile:** `deterministic_static_only` (offline, no external AV/CLI subprocesses)
 - **Active engines:** `static_pipelines`, `yara_builtin`
 - **Intentionally disabled/pinned engines:** `windows_defender`, `clamav`, `7zip`, `die`, `capa`, `user_threat_intel_feeds`
-- **Registered mutation checks:** 72 (verified separately in CI via `scripts/check_tests_bite.py`)
+- **Registered mutation checks:** 79 (verified separately in CI via `scripts/check_tests_bite.py`)
 
 | Synthetic Corpus | Files | RED | YELLOW | GREEN | Crashes | Unexpected Incomplete | Key Rates (denominator = all files) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
@@ -210,3 +210,16 @@ The bundled Script & HTML ML model (`rules/models/script_ml_v1.npz`, **0.026 MiB
 | :--- | ---: | ---: | :--- |
 | `static_only` | `101/156 (64.7%, RED 73)` -> **`110/156 (70.5%, RED 91, +18 RED)`** | **0 / 107 (0.0%)** | **`passed: true`** (`recall_red_pp: +19.13 pp`, `fp_red_pp: 0.0`, `delta_unchecked: 0`, `SCRIPT_ML_HIGH` fired `102x`) |
 | `full_offline` | `113/156 (72.4%, RED 96)` -> **`120/156 (76.9%, RED 100, +7 beyond Defender+ClamAV+YARA+DIE)`** | **0 / 107 (0.0%)** | **`passed: true`** (`recall_red_pp: +3.48 pp`, `fp_red_pp: 0.0`, `delta_unchecked: -5`, `SCRIPT_ML_HIGH` fired `92x`) |
+
+### 5.8 Targeted RTF Detection Hardening (`DET-007c`, Spec `025`)
+
+Data-driven analysis of the remaining non-PDF misses on `mb-1k-docs` (`315` real MalwareBazaar documents: `187` `dev` + `128` blind `test`, including `40` RTFs) showed that `.doc/.docx/.xls/.xlsx/.one` were already ~98% covered while RTF had `11/24` static and `8/24` `full_offline` `dev` misses. Stage 3 (`DET-007c`) hardened `src/malaz/core/rtf_extract.py` and `src/malaz/pipelines/generic_pipeline.py` purely with deterministic linear $O(N)$ Python stdlib parsing (zero new dependencies, zero model bytes):
+
+- **Hardened RTF detectors & parsers:** Embedded ActiveX/HTML controls (`\objocx`/`\objhtml` with unescaped-backslash guard), full in-memory C-level regex coverage without 4 MiB silent truncation plus `RTF_INSPECT_LIMIT` (`MEDIUM/25`, `_INCOMPLETE_RULES`) on `>16 MiB` or `\binN` overflow, backslash-/\binN-aware root-close trailing payload check (`RTF_TRAILING_PAYLOAD`, `MEDIUM/25`), `\objdata` numeric-parameter nibble-shift fix, MS-OLEDS OLE1 `LinkedObject` (`TopicName`/`ItemName`/`NetworkName`), MSComctl/URL-Moniker CLSIDs/ProgIDs, `Ole10Native` `Package` extraction (`temp_path` extension priority + closed allowlist + explicit error on malformed length), Word remote `{\*\template ...}` injection, single-pass `\'hh`/`\uN` `\fldinst` decoding (zero `HYPERLINK` false positives), and multi-block CVE-2023-21716 `\fonttbl` overflow guard (`>= 2,000` entries).
+- **Clean-set & Golden verification:** `0 / 560` golden-snapshot drift (`0 / 164` benign), `0 / 16` golden UI diffs, **79/79 mutations**, and live `clean-vb100-v2-std` (`860` real clean files including `28` real clean RTFs, fresh Nuitka `Malaz.exe` SHA `79f5c803...`, `--static-only`): **`0 / 860` RED FP** (`0.00%`, 95% Clopper-Pearson CI `[0.00%, 0.43%]`), **`28 / 28` clean RTFs `GREEN` (`0` RED FP, `0` YELLOW FP)**, `0` unchecked, `0` errors.
+- **Live MalwareBazaar `mb-1k-docs` verification (commit `7e9da47`, air-gapped Windows 11 24H2 KVM analyzer VM, `0 / 163` benign `RED` FP across both profiles):**
+
+| Profile | `mb-1k-docs` Total (`315` docs, `da791177` -> `7e9da47`) | RTF Type Total (`40` RTFs: `24` `dev` + `16` blind `test`) | Blind Holdout `--blind-gate --split test` (`128` docs incl. `16` blind RTFs) |
+| :--- | ---: | ---: | :--- |
+| `static_only` | `240/315 (76.2%)` -> **`253/315 (80.3%, +13 docs)`** | `26/40 (65.0%)` -> **`37/40 (92.5%, +27.5 pp)`** (`dev`: `54.2% -> 91.7%`, blind `test`: `81.2% -> 93.8%`) | **`passed: true`** (`recall_red_pp: +0.78 pp`, `fp_red_pp: 0.0`, `delta_unchecked: 0`) |
+| `full_offline` | `263/315 (83.5%)` -> **`270/315 (85.7%, +7 beyond AV+YARA+DIE)`** | `30/40 (75.0%)` -> **`37/40 (92.5%, +17.5 pp)`** (`dev`: `66.7% -> 91.7%`, blind `test`: `87.5% -> 93.8%`) | **`passed: true`** (`recall_red_pp: +0.00 pp`, `fp_red_pp: 0.0`, `delta_unchecked: -1`) |
