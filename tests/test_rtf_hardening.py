@@ -455,3 +455,18 @@ def test_rtf_review_r2_nested_fldinst_crlf_uc0_and_positive_numparam():
     # NIT-2: whitespace padding (>64 spaces) between DDE and cmd.exe
     ws_dde = b"{\\rtf1{\\field{\\*\\fldinst DDE " + (b" " * 80) + b"cmd.exe}}}"
     assert inspect_rtf_exploits(ws_dde).external_field is True
+
+
+def test_rtf_review_r3_split_fldinst_keyword_truncation():
+    """Goldfish review r3 regression: keyword split across 1024 B cap triggers inspect_truncated."""
+    pad = b"{\\*\\a " + (b"x" * 1100) + b"}"
+    split_dde = b"{\\rtf1{\\field{\\*\\fldinst DD" + pad + b"EAUTO cmd.exe}}}"
+    split_inc = b"{\\rtf1{\\field{\\*\\fldinst INCLUDE" + pad + b'PICTURE "https://evil.example/x.png"}}}'
+    assert inspect_rtf_exploits(split_dde).inspect_truncated is True
+    assert inspect_rtf_exploits(split_inc).inspect_truncated is True
+
+    # Long benign HYPERLINK (>1024 B) has whitespace after HYPERLINK -> stays clean (0 FP)
+    long_hl = b'{\\rtf1{\\field{\\*\\fldinst HYPERLINK "https://example.org/' + (b"a" * 1200) + b'"}}}'
+    f_hl = inspect_rtf_exploits(long_hl)
+    assert f_hl.external_field is False
+    assert f_hl.inspect_truncated is False

@@ -985,12 +985,15 @@ def inspect_rtf_exploits(data: bytes) -> RtfExploitFindings:
         # Advance by fm.end() (not next_pos) so nested \fldinst fields
         # (e.g. QUOTE/IF wrapping DDEAUTO/INCLUDEPICTURE) are never skipped.
         fld_pos = fm.end()
-        fld_decoded_total += len(raw_fld)
+        fld_decoded_total += max(16, len(raw_fld))
         decoded = _decode_rtf_snippet(raw_fld).strip()
         if not decoded:
             if fld_trunc:
                 inspect_truncated = True
             continue
+        if fld_trunc and not any(ch.isspace() for ch in decoded):
+            # Leading field keyword was truncated before whitespace -> flag incomplete.
+            inspect_truncated = True
         if _FLDINST_DDEAUTO_RE.search(decoded):
             external_field = True
             break
