@@ -38,8 +38,7 @@ from .archive import BUDGET_STOP_PREFIX
 
 _OBJDATA_START_RE = re.compile(
     rb"\\objdata(?![A-Za-z])"
-    rb"(?:(?:-[0-9]+[ \t\r\n]?)|(?:[0-9]+[ \t\r\n])"
-    rb"|(?:(?!01050000)[0-9]{1,7}(?=[{\\]))|[ \t\r\n])?",
+    rb"(?:-[0-9]+[ \t\r\n]?|(?!01050000)[0-9]+(?:[ \t\r\n]|(?=[{\\]))|[ \t\r\n])?",
     re.IGNORECASE,
 )
 _OBJCLASS_EQ_RE = re.compile(
@@ -59,18 +58,20 @@ _RTF_OBJ_DECL_RE = re.compile(
     re.IGNORECASE,
 )
 _RTF_TEMPLATE_START_RE = re.compile(
-    rb"\{[ \t\r\n]*(?:\\\*[ \t\r\n]*)?\\template(?![A-Za-z])",
+    rb"\{[ \t\r\n]*(?:\\\*[ \t\r\n]*)?\\template(?![A-Za-z])(?:-?[0-9]+)?[ \t\r\n]?",
     re.IGNORECASE,
 )
 _RTF_FONTTBL_START_RE = re.compile(
-    rb"\{[ \t\r\n]*(?:\\\*[ \t\r\n]*)?\\fonttbl(?![A-Za-z])",
+    rb"\{[ \t\r\n]*(?:\\\*[ \t\r\n]*)?\\fonttbl(?![A-Za-z])(?:-?[0-9]+)?[ \t\r\n]?",
     re.IGNORECASE,
 )
 _RTF_FONT_ENTRY_RE = re.compile(
     rb"\\f-?[0-9]+(?![A-Za-z])",
     re.IGNORECASE,
 )
-_RTF_FLDINST_RE = re.compile(rb"\\fldinst(?![A-Za-z])", re.IGNORECASE)
+_RTF_FLDINST_RE = re.compile(
+    rb"\\fldinst(?![A-Za-z])(?:-?[0-9]+)?[ \t\r\n]?", re.IGNORECASE
+)
 _EXTERNAL_TARGET_RE = re.compile(
     r"(?:https?://|ftp://|file://|mhtml:|ms-msdt:|search-ms:"
     r"|\\\\(?![.?]\\)[A-Za-z0-9._-]{2,253}\\)",
@@ -439,6 +440,13 @@ def _decode_rtf_snippet(raw: bytes) -> str:
                             and raw[j + 3] in _HEX_TABLE
                         ):
                             j += 4
+                        elif (
+                            j + 1 < n
+                            and raw[j] == ord("\\")
+                            and raw[j + 1]
+                            in (ord("\\"), ord("{"), ord("}"), ord("~"), ord("_"), ord("-"))
+                        ):
+                            j += 2
                         elif j < n and raw[j] not in (ord("{"), ord("}"), ord("\\")):
                             j += 1
                         else:
