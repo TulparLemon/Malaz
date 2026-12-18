@@ -261,10 +261,11 @@ def _skip_rtf_control_checked(data: bytes, pos: int, end: int) -> tuple[int, boo
             and (word_end - word_start) == 3
             and data[word_start:word_end].lower() == b"bin"
         ):
-            if (num_end - num_start) > 10:
+            bin_digits = data[num_start:num_end].lstrip(b"0") or b"0"
+            if len(bin_digits) > 10:
                 return end, True
             try:
-                skip_n = int(data[num_start:num_end])
+                skip_n = int(bin_digits)
             except ValueError:
                 return end, True
             if skip_n >= _BIN_32BIT_LIMIT or skip_n > (end - i):
@@ -406,22 +407,30 @@ def _decode_rtf_snippet(raw: bytes) -> str:
                 num_end = j
                 if j < n and raw[j] == ord(" "):
                     j += 1
-                if word == b"uc" and not neg and num_end > num_start:
-                    if (num_end - num_start) <= 4:
-                        uc_stack[-1] = min(16, int(raw[num_start:num_end]))
+                digits = (
+                    raw[num_start:num_end].lstrip(b"0") or b"0"
+                    if num_end > num_start
+                    else b""
+                )
+                if word == b"uc" and not neg and digits:
+                    if len(digits) <= 4:
+                        uc_stack[-1] = min(16, int(digits))
                     else:
                         uc_stack[-1] = 16
-                elif word == b"u" and num_end > num_start and (num_end - num_start) <= 6:
+                elif word == b"u" and digits and len(digits) <= 6:
                     try:
-                        code = int(raw[num_start:num_end])
+                        code = int(digits)
                     except ValueError:
                         code = -1
                     if neg:
                         code = (65536 - code) if code <= 65536 else -1
                     if 32 <= code <= 126:
                         out.append(code)
-                    # Skip uc_stack[-1] ANSI replacement chars (or \'hh) after \uN.
+                    # Skip uc_stack[-1] ANSI replacement chars (or \'hh) after \uN,
+                    # ignoring unescaped CR/LF bytes per MS-RTF.
                     for _ in range(uc_stack[-1]):
+                        while j < n and raw[j] in (10, 13):
+                            j += 1
                         if (
                             j + 3 < n
                             and raw[j] == ord("\\")
@@ -434,11 +443,11 @@ def _decode_rtf_snippet(raw: bytes) -> str:
                             j += 1
                         else:
                             break
-                elif word == b"bin" and not neg and num_end > num_start:
-                    if (num_end - num_start) > 10:
+                elif word == b"bin" and not neg and digits:
+                    if len(digits) > 10:
                         j = n
                     else:
-                        skip_n = int(raw[num_start:num_end])
+                        skip_n = int(digits)
                         j = min(n, j + skip_n)
                 elif word in (b"tab", b"line", b"par"):
                     out.append(ord(" "))
