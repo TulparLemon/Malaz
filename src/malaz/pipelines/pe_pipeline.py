@@ -233,6 +233,35 @@ _RESOURCE_DETAIL_MAX = 2000
 # Bytes je Sektion; ein sichtbarer Befund nennt die Kürzung.
 _SECTION_ENTROPY_MAX_SECTIONS = 96
 _SECTION_ENTROPY_MAX_BYTES = 1 * 1024 * 1024
+
+def _section_sample_entropy(
+    data: bytes, start: int, raw_size: int
+) -> tuple[float, bool]:
+    """Compute bounded Shannon entropy for a PE section without 1 MiB blind spots.
+
+    Sections up to ``_SECTION_ENTROPY_MAX_BYTES`` (1 MiB) are measured in full.
+    Larger sections sample head (512 KiB), middle (256 KiB), and tail (256 KiB)
+    within the exact same 1 MiB total budget so leading zero-padding cannot hide
+    a packed payload while keeping work strictly O(1).
+    """
+    if start < 0 or raw_size <= 0 or start >= len(data):
+        return 0.0, False
+    avail = min(raw_size, len(data) - start)
+    if avail <= _SECTION_ENTROPY_MAX_BYTES:
+        return shannon_entropy(data[start : start + avail]), False
+    head_len = _SECTION_ENTROPY_MAX_BYTES // 2
+    mid_len = _SECTION_ENTROPY_MAX_BYTES // 4
+    tail_len = _SECTION_ENTROPY_MAX_BYTES - head_len - mid_len
+    mid_off = start + (avail - mid_len) // 2
+    tail_off = start + avail - tail_len
+    best = max(
+        shannon_entropy(data[start : start + head_len]),
+        shannon_entropy(data[mid_off : mid_off + mid_len]),
+        shannon_entropy(data[tail_off : tail_off + tail_len]),
+    )
+    return best, True
+
+
 # PDB-Namen sind angreiferkontrolliert (SEC-019): pefile erlaubt bis zu 2048
 # Debug-Einträge mit sehr langen Namen. Gekappt wird Anzahl UND Länge.
 _PDB_MAX_ENTRIES = 16
@@ -1099,14 +1128,18 @@ class PePipeline(Pipeline):
                         entropy_skipped += 1
                         entropy = 0.0
                     else:
-                        raw_len = min(
-                            section.SizeOfRawData, _SECTION_ENTROPY_MAX_BYTES
+                        entropy, was_truncated = _section_sample_entropy(
+                            ctx.data,
+                            int(section.PointerToRawData),
+                            int(section.SizeOfRawData),
                         )
-                        if section.SizeOfRawData > _SECTION_ENTROPY_MAX_BYTES:
+                        if (
+                            was_truncated
+                            or section.SizeOfRawData > _SECTION_ENTROPY_MAX_BYTES
+                        ):
                             entropy_truncated += 1
                             if len(entropy_truncated_names) < 4:
                                 entropy_truncated_names.append(display)
-                        entropy = shannon_entropy(section.get_data(length=raw_len))
                 except Exception:
                     entropy = 0.0
                 if entropy > 7.5:

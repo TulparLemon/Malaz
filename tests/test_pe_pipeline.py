@@ -609,3 +609,44 @@ def test_pe_unsigned_survives_poisoned_psmodulepath(tmp_path, monkeypatch):
         assert "PE_UNSIGNED" in {i.rule_id for i in inds}
     finally:
         _probe_signature.cache_clear()
+
+
+def test_section_entropy_samples_head_mid_tail_defeats_padding() -> None:
+    """1 MiB leading zero-padding must not hide a packed payload at the tail."""
+    import random
+
+    from malaz.pipelines.pe_pipeline import _section_sample_entropy
+
+    rng = random.Random(42)
+    tail = rng.randbytes(256 * 1024)
+    blob = b"\x00" * (1280 * 1024) + tail
+    ent, truncated = _section_sample_entropy(blob, 0, len(blob))
+    assert truncated is True
+    assert ent > 7.5
+
+
+def test_section_entropy_samples_middle_window() -> None:
+    """High-entropy payload in the middle of a >1 MiB section must be seen."""
+    import random
+
+    from malaz.pipelines.pe_pipeline import _section_sample_entropy
+
+    rng = random.Random(7)
+    mid = rng.randbytes(256 * 1024)
+    blob = b"\x00" * (896 * 1024) + mid + b"\x00" * (896 * 1024)
+    ent, truncated = _section_sample_entropy(blob, 0, len(blob))
+    assert truncated is True
+    assert ent > 7.5
+
+
+def test_section_entropy_bounds_and_benign_large_section() -> None:
+    """Large benign zero sections stay low-entropy; OOB offsets fail closed."""
+    from malaz.pipelines.pe_pipeline import _section_sample_entropy
+
+    blob = b"\x00" * (2 * 1024 * 1024)
+    ent, truncated = _section_sample_entropy(blob, 0, len(blob))
+    assert truncated is True
+    assert ent < 0.1
+    assert _section_sample_entropy(blob, len(blob) + 10, 100) == (0.0, False)
+    assert _section_sample_entropy(blob, -1, 100) == (0.0, False)
+    assert _section_sample_entropy(blob, 0, 0) == (0.0, False)

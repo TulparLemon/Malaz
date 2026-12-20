@@ -1134,6 +1134,21 @@ MUTATIONS: tuple[Mutation, ...] = (
             "koennten >16 MiB oder \\bin-Overflow-RTFs still GRUEN erscheinen."
         ),
     ),
+    Mutation(
+        name="pe_section_entropy_head_mid_tail",
+        file="src/malaz/pipelines/pe_pipeline.py",
+        old="""    best = max(
+        shannon_entropy(data[start : start + head_len]),
+        shannon_entropy(data[mid_off : mid_off + mid_len]),
+        shannon_entropy(data[tail_off : tail_off + tail_len]),
+    )""",
+        new="    best = shannon_entropy(data[start : start + head_len])",
+        test="tests/test_pe_pipeline.py::test_section_entropy_samples_head_mid_tail_defeats_padding",
+        why=(
+            "DET-008c (#80): Ohne Head+Mid+Tail-Sampling versteckt 1 MiB "
+            "Null-Padding gepackte Payloads am Ende grosser PE-Sektionen."
+        ),
+    ),
 )
 
 def _apply(text: str, mutation: Mutation) -> str | None:
