@@ -1175,7 +1175,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         file="src/malaz/core/pdf_struct_ml.py",
         old=(
             'PDF_STRUCT_ML_MODEL_SHA256: str = '
-            '"1ee881db0258a1fb44d32bd6808dfdb090520262b2cd66d807841d37b8980dee"'
+            '"8424e97e49f78478f345f9a6e29fbc7c0fce6118ac0e68b0fce86b0057560649"'
         ),
         new='PDF_STRUCT_ML_MODEL_SHA256: str = "0" * 64',
         test="tests/test_pdf_struct_ml.py::test_bundled_model_loads_matches_pin_and_scores_clean_benign_pdf",

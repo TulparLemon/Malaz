@@ -39,8 +39,9 @@ def _make_ctx(data: bytes, *, size: int | None = None, deadline: float | None = 
 def test_extract_pdf_struct_keywords_counts_and_guards() -> None:
     assert len(pdf_struct_ml.PDF_STRUCT_KEYWORD_SPECS) == 29
     raw = (
-        b"%PDF-1.7 1 0 obj << /Root 2 0 R /OpenAction << /S /JS /JS (x) >> >> "
-        b"endobj stream endstream /URI /URI"
+        b"%PDF-1.7 1 0 obj << /Type /Page /Pages 2 0 R /Root 2 0 R "
+        b"/AA << >> /AAPL:AKExtras 0 /OpenAction << /S /JS /JS (x) >> >> "
+        b"endobj stream endstream xref startxref /URI /URI /Colors > 2^24"
     )
     vec, reason = pdf_struct_ml.extract_pdf_struct_keywords(raw)
     assert reason is None
@@ -48,13 +49,18 @@ def test_extract_pdf_struct_keywords_counts_and_guards() -> None:
     assert vec.shape == (29,)
     assert vec.dtype == np.float32
     by_name = {name: float(vec[i]) for i, (name, _tok) in enumerate(pdf_struct_ml.PDF_STRUCT_KEYWORD_SPECS)}
-    assert by_name["obj"] == 2.0  # "obj" + "endobj" substring count
+    assert by_name["obj"] == 1.0  # disjoint: excludes endobj
     assert by_name["endobj"] == 1.0
+    assert by_name["stream"] == 1.0  # disjoint: excludes endstream
+    assert by_name["endstream"] == 1.0
+    assert by_name["xref"] == 1.0  # disjoint: excludes startxref
+    assert by_name["startxref"] == 1.0
+    assert by_name["page_command"] == 1.0  # excludes /Pages
+    assert by_name["AA"] == 1.0  # excludes /AAPL:
+    assert by_name["Colors"] == 0.0
     assert by_name["OpenAction"] == 1.0
     assert by_name["JS"] == 2.0
     assert by_name["URI"] == 2.0
-    assert by_name["stream"] == 2.0  # "stream" + "endstream"
-    assert by_name["endstream"] == 1.0
 
     assert pdf_struct_ml.extract_pdf_struct_keywords(b"") == (None, "empty")
     assert pdf_struct_ml.extract_pdf_struct_keywords(b"x" * 20, max_bytes=10) == (None, "oversize")
@@ -233,3 +239,13 @@ def test_double_ml_pipeline_analyze_calls_struct_stage(monkeypatch: pytest.Monke
     assert "PDF_STRUCT_ML_HIGH" in ids
     assert isinstance(next(i for i in inds if i.rule_id == "PDF_STRUCT_ML_HIGH"), Indicator)
     assert next(i for i in inds if i.rule_id == "PDF_STRUCT_ML_HIGH").weight == 0
+
+    # Defense-in-depth: even if callers bypass PdfPipeline, compute_score caps combined PDF ML at 35.
+    direct = compute_score(
+        [
+            Indicator("PDF_ML_HIGH", "hi", "d", Severity.HIGH, "str", weight=35),
+            Indicator("PDF_STRUCT_ML_HIGH", "sh", "d", Severity.MEDIUM, "str", weight=25),
+        ]
+    )
+    assert direct.score == 35
+    assert direct.risk_level != RiskLevel.RED

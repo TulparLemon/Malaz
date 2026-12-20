@@ -46,6 +46,17 @@ class ScoreBreakdown:
 # and found nothing". AV_SKIPPED / error notes deliberately do NOT count —
 # "not analysed" must never be worth more than "not suspicious".
 _AV_CLEAN_RULE_IDS = frozenset({"AV_CLEAN", "CLAMAV_CLEAN"})
+# Defense-in-depth anti-FP cap: combined PDF ML models never exceed YELLOW (35)
+# without deterministic corroborating findings.
+_PDF_ML_CAP_RULE_IDS = frozenset(
+    {
+        "PDF_ML_HIGH",
+        "PDF_ML_SUSPICIOUS",
+        "PDF_STRUCT_ML_HIGH",
+        "PDF_STRUCT_ML_SUSPICIOUS",
+    }
+)
+_PDF_ML_COMBINED_CAP = 35
 
 
 def _is_av_clean_rule(rule_id: str) -> bool:
@@ -100,7 +111,9 @@ def compute_score(indicators: list[Indicator]) -> ScoreBreakdown:
             hoechste[indicator.rule_id] = gewicht
         if indicator.severity == Severity.CRITICAL:
             anchored = True
-    raw = sum(hoechste.values())
+    pdf_ml_sum = sum(w for rid, w in hoechste.items() if rid in _PDF_ML_CAP_RULE_IDS)
+    other_sum = sum(w for rid, w in hoechste.items() if rid not in _PDF_ML_CAP_RULE_IDS)
+    raw = other_sum + min(pdf_ml_sum, _PDF_ML_COMBINED_CAP)
 
     discount = av_clean_discount(indicators)
     score = max(0, raw - discount)

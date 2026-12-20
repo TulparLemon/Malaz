@@ -9,6 +9,7 @@ hardened engine in :mod:`malaz.core.gbdt_ml`.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,7 +55,7 @@ PDF_STRUCT_KEYWORD_SPECS: tuple[tuple[str, bytes], ...] = (
     ("Launch", b"/Launch"),
     ("EmbeddedFile", b"/EmbeddedFile"),
     ("XFA", b"/XFA"),
-    ("Colors", b"/Colors > 2^24"),
+    ("Colors", b""),  # Constant 0.0 in RIT-PDFMal-2026 CSV; preserves 29-dim order.
     ("URI", b"/URI"),
     ("BaseEncoding", b"/BaseEncoding"),
     ("Encoding", b"/Encoding"),
@@ -69,7 +70,7 @@ PDF_STRUCT_ML_FEATURE_DIM: int = len(PDF_STRUCT_KEYWORD_SPECS)
 
 # Pinned SHA-256 of rules/models/pdf_struct_ml_v1.npz (updated upon export).
 # Fail-closed: empty or mismatched pin raises PdfStructMlModelError.
-PDF_STRUCT_ML_MODEL_SHA256: str = "1ee881db0258a1fb44d32bd6808dfdb090520262b2cd66d807841d37b8980dee"
+PDF_STRUCT_ML_MODEL_SHA256: str = "8424e97e49f78478f345f9a6e29fbc7c0fce6118ac0e68b0fce86b0057560649"
 
 
 class PdfStructMlModelError(GbdtModelError):
@@ -94,13 +95,23 @@ class PdfStructMlOutcome:
 _CACHE = GbdtModelCache()
 
 
+_PAGE_KEY_RE = re.compile(rb"/Page(?![A-Za-z])")
+_AA_KEY_RE = re.compile(rb"/AA(?![A-Za-z])")
+
+
 def extract_pdf_struct_keywords(
     data: bytes,
     *,
     max_bytes: int | None = None,
     deadline: float | None = None,
 ) -> tuple[np.ndarray | None, str | None]:
-    """Count the 29 PDF structural byte tokens in bounded linear C-speed."""
+    """Count the 29 disjoint PDF structural byte tokens in bounded linear time.
+
+    Matches ``RIT-PDFMal-2026`` CSV disjoint counting semantics:
+    ``obj`` excludes ``endobj``, ``stream`` excludes ``endstream``,
+    ``xref`` excludes ``startxref``, and ``/Page``/``/AA`` exclude longer
+    PDF name keys (e.g. ``/Pages``, ``/PageMode``, ``/AAPL:``).
+    """
     cap = max_bytes if max_bytes is not None else config.PDF_ML_INPUT_MAX_BYTES
     if not data:
         return None, "empty"
@@ -108,11 +119,36 @@ def extract_pdf_struct_keywords(
         return None, "oversize"
     if deadline is not None and time.monotonic() >= deadline:
         return None, "deadline"
+
+    # Compute raw counts once where disjoint subtraction applies (pure C-speed).
+    counts: dict[str, int] = {}
     vec = np.empty(PDF_STRUCT_ML_FEATURE_DIM, dtype=np.float32)
-    for idx, (_name, token) in enumerate(PDF_STRUCT_KEYWORD_SPECS):
+    endobj_cnt = data.count(b"endobj")
+    counts["endobj"] = endobj_cnt
+    endstream_cnt = data.count(b"endstream")
+    counts["endstream"] = endstream_cnt
+    startxref_cnt = data.count(b"startxref")
+    counts["startxref"] = startxref_cnt
+
+    for idx, (name, token) in enumerate(PDF_STRUCT_KEYWORD_SPECS):
         if deadline is not None and time.monotonic() >= deadline:
             return None, "deadline"
-        vec[idx] = float(data.count(token))
+        if name == "Colors":
+            vec[idx] = 0.0
+        elif name in counts:
+            vec[idx] = float(counts[name])
+        elif name == "obj":
+            vec[idx] = float(max(0, data.count(b"obj") - endobj_cnt))
+        elif name == "stream":
+            vec[idx] = float(max(0, data.count(b"stream") - endstream_cnt))
+        elif name == "xref":
+            vec[idx] = float(max(0, data.count(b"xref") - startxref_cnt))
+        elif name == "page_command":
+            vec[idx] = float(sum(1 for _ in _PAGE_KEY_RE.finditer(data)))
+        elif name == "AA":
+            vec[idx] = float(sum(1 for _ in _AA_KEY_RE.finditer(data)))
+        else:
+            vec[idx] = float(data.count(token))
     return vec, None
 
 

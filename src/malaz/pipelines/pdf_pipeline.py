@@ -360,13 +360,10 @@ class PdfPipeline(Pipeline):
         # so encrypted and structurally broken malware PDFs are still scored.
         byte_ml_indicators = self._pdf_ml(ctx)
         indicators.extend(byte_ml_indicators)
-        byte_ml_weight = max(
-            (
-                i.weight
-                for i in byte_ml_indicators
-                if i.rule_id in ("PDF_ML_HIGH", "PDF_ML_SUSPICIOUS") and i.weight is not None
-            ),
-            default=0,
+        byte_ml_weight = sum(
+            i.weight
+            for i in byte_ml_indicators
+            if i.rule_id in ("PDF_ML_HIGH", "PDF_ML_SUSPICIOUS") and i.weight is not None
         )
         # Complement byte-level PDF-ML with 29-keyword structural ML (DET-008b, MIT).
         # Combined ML weight is strictly capped at 35 (YELLOW) without deterministic evidence.

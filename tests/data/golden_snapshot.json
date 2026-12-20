@@ -605,7 +605,8 @@
   },
   "malicious/js_no_autostart.pdf": {
     "notes": [
-      "PDF_KW_Page"
+      "PDF_KW_Page",
+      "PDF_STRUCT_ML_HIGH"
     ],
     "risk": "RED",
     "rules": [
@@ -4255,7 +4256,7 @@
   "v2/pdf_js_0.pdf": {
     "notes": [
       "PDF_KW_Page",
-      "PDF_STRUCT_ML_SUSPICIOUS"
+      "PDF_STRUCT_ML_HIGH"
     ],
     "risk": "RED",
     "rules": [
@@ -4270,7 +4271,7 @@
   "v2/pdf_js_1.pdf": {
     "notes": [
       "PDF_KW_Page",
-      "PDF_STRUCT_ML_SUSPICIOUS"
+      "PDF_STRUCT_ML_HIGH"
     ],
     "risk": "RED",
     "rules": [
@@ -4285,7 +4286,7 @@
   "v2/pdf_js_2.pdf": {
     "notes": [
       "PDF_KW_Page",
-      "PDF_STRUCT_ML_SUSPICIOUS"
+      "PDF_STRUCT_ML_HIGH"
     ],
     "risk": "RED",
     "rules": [
@@ -4299,7 +4300,8 @@
   },
   "v2/pdf_launch_0.pdf": {
     "notes": [
-      "PDF_KW_Page"
+      "PDF_KW_Page",
+      "PDF_STRUCT_ML_SUSPICIOUS"
     ],
     "risk": "RED",
     "rules": [
@@ -4312,7 +4314,8 @@
   },
   "v2/pdf_launch_1.pdf": {
     "notes": [
-      "PDF_KW_Page"
+      "PDF_KW_Page",
+      "PDF_STRUCT_ML_SUSPICIOUS"
     ],
     "risk": "RED",
     "rules": [
@@ -4325,7 +4328,8 @@
   },
   "v2/pdf_launch_2.pdf": {
     "notes": [
-      "PDF_KW_Page"
+      "PDF_KW_Page",
+      "PDF_STRUCT_ML_SUSPICIOUS"
     ],
     "risk": "RED",
     "rules": [
@@ -6212,7 +6216,7 @@
   "v2/zip_exe_0.zip": {
     "notes": [
       "PDF_KW_Page",
-      "PDF_STRUCT_ML_SUSPICIOUS",
+      "PDF_STRUCT_ML_HIGH",
       "PE_HEADER",
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"
@@ -6232,7 +6236,7 @@
   "v2/zip_exe_1.zip": {
     "notes": [
       "PDF_KW_Page",
-      "PDF_STRUCT_ML_SUSPICIOUS",
+      "PDF_STRUCT_ML_HIGH",
       "PE_HEADER",
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"
@@ -6252,7 +6256,7 @@
   "v2/zip_exe_2.zip": {
     "notes": [
       "PDF_KW_Page",
-      "PDF_STRUCT_ML_SUSPICIOUS",
+      "PDF_STRUCT_ML_HIGH",
       "PE_HEADER",
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"
@@ -6272,7 +6276,7 @@
   "v2/zip_exe_3.zip": {
     "notes": [
       "PDF_KW_Page",
-      "PDF_STRUCT_ML_SUSPICIOUS",
+      "PDF_STRUCT_ML_HIGH",
       "PE_HEADER",
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"
@@ -6292,7 +6296,7 @@
   "v2/zip_exe_4.zip": {
     "notes": [
       "PDF_KW_Page",
-      "PDF_STRUCT_ML_SUSPICIOUS",
+      "PDF_STRUCT_ML_HIGH",
       "PE_HEADER",
       "PE_IMPHASH",
       "PE_MITIGATION_NOTE"

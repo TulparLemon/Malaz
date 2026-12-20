@@ -65,7 +65,7 @@ def _export_npz(
     t_high: float,
     meta_extra: dict[str, Any],
     parity_x: np.ndarray,
-) -> str:
+) -> tuple[str, int, int, float]:
     dump = booster.dump_model(num_iteration=booster.best_iteration)
     left_child: list[int] = []
     right_child: list[int] = []
@@ -158,7 +158,7 @@ def _export_npz(
         f"EXPORTED {output_path} size={size}B ({size/1024:.1f} KiB) "
         f"trees={len(tree_offsets)} sha256={sha_hex} parity_diff={max_diff:.3e}"
     )
-    return sha_hex
+    return sha_hex, len(tree_offsets), len(left_child), max_diff
 
 
 def main() -> int:
@@ -195,17 +195,31 @@ def main() -> int:
     X_raw = np.asarray(
         [[float(r[i].strip()) for i in keep_idx] for r in rows], dtype=np.float32
     )
-    y_raw = np.asarray([int(r[-1].strip()) for r in rows], dtype=np.int32)
+    y_raw = np.asarray([int(r[col_idx["Label"]].strip()) for r in rows], dtype=np.int32)
 
-    uniq_idx: list[int] = []
-    seen: set[bytes] = set()
+    # Deterministic, order-independent deduplication: drop vectors with conflicting labels.
+    by_key: dict[bytes, tuple[int, set[int]]] = {}
     for i, row in enumerate(X_raw):
         k = row.tobytes()
-        if k not in seen:
-            seen.add(k)
-            uniq_idx.append(i)
+        entry = by_key.get(k)
+        if entry is None:
+            by_key[k] = (i, {int(y_raw[i])})
+        else:
+            entry[1].add(int(y_raw[i]))
+
+    uniq_idx: list[int] = []
+    conflict_count = 0
+    for idx_first, labels in by_key.values():
+        if len(labels) > 1:
+            conflict_count += 1
+            continue
+        uniq_idx.append(idx_first)
+    uniq_idx.sort()
     Xu, yu = X_raw[uniq_idx], y_raw[uniq_idx]
-    print(f"Unique rows: {len(yu)} (benign={int((yu==0).sum())}, malicious={int(yu.sum())})")
+    print(
+        f"Unique rows: {len(yu)} (benign={int((yu==0).sum())}, "
+        f"malicious={int(yu.sum())}, dropped_conflicts={conflict_count})"
+    )
 
     params: dict[str, Any] = {
         "objective": "binary",
@@ -302,9 +316,11 @@ def main() -> int:
         "test_tpr_high": round(float(np.mean(te_mal >= t_high)), 6),
         "test_fp_med": int(np.sum(te_ben >= t_med)),
         "test_tpr_med": round(float(np.mean(te_mal >= t_med)), 6),
+        "n_unique": len(yu),
+        "conflict_count": conflict_count,
     }
     print("CALIBRATION:", json.dumps(meta_extra, indent=2))
-    sha = _export_npz(
+    sha, n_trees, total_nodes, parity_diff = _export_npz(
         final_bst,
         args.out,
         t_med=t_med,
@@ -313,6 +329,9 @@ def main() -> int:
         parity_x=X_te[:250],
     )
     meta_extra["sha256"] = sha
+    meta_extra["n_trees"] = n_trees
+    meta_extra["total_nodes"] = total_nodes
+    meta_extra["parity_diff"] = float(f"{parity_diff:.3e}")
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(meta_extra, indent=2), encoding="utf-8")
     return 0
