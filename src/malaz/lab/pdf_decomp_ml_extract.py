@@ -138,6 +138,8 @@ def extract_pdf_decomp_features_corpus(
     if not manifest_path.is_file():
         raise ValueError(f"Manifest file does not exist: {manifest_path}")
 
+    if manifest_path.stat().st_size > 16 * 1024 * 1024:
+        raise ValueError("Manifest file exceeds 16 MiB safety cap")
     raw_doc: Any = json.loads(manifest_path.read_text(encoding="utf-8"))
     if isinstance(raw_doc, dict) and isinstance(raw_doc.get("files"), list):
         entries = raw_doc["files"]

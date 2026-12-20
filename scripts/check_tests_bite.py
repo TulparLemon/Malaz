@@ -1256,6 +1256,29 @@ MUTATIONS: tuple[Mutation, ...] = (
         why="DET-009a (#89): +/-inf im PDF-Decomp-Feature-Vektor muss strikt abgelehnt werden.",
     ),
     Mutation(
+        name="pdf-decomp-ml-skipped-aus",
+        file="src/malaz/pipelines/pdf_pipeline.py",
+        old=(
+            "        out: list[Indicator] = []\n"
+            "        if extract_skip is not None:\n"
+            "            out.append(\n"
+            "                self._indicator(\n"
+            '                    "PDF_DECOMP_ML_SKIPPED",'
+        ),
+        new=(
+            "        out: list[Indicator] = []\n"
+            "        if False:\n"
+            "            out.append(\n"
+            "                self._indicator(\n"
+            '                    "PDF_DECOMP_ML_SKIPPED",'
+        ),
+        test="tests/test_pdf_decomp_ml.py::test_pdf_pipeline_emits_skipped_and_caps_multi_ml",
+        why=(
+            "DET-009a (#90): Bei unvollstaendiger Merkmalsextraktion muss "
+            "PDF_DECOMP_ML_SKIPPED emittiert werden (kein stilles GRUEN)."
+        ),
+    ),
+    Mutation(
         name="yara-x-yarc-only-silent",
         file="src/malaz/core/yara_engine.py",
         old=(

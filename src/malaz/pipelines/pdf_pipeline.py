@@ -301,8 +301,19 @@ class PdfPipeline(Pipeline):
                     self._pdf_decomp_ml(ctx, pdf=pdf, prior_ml_weight=prior_pdf_ml_weight)
                 )
             elif config.PDF_DECOMP_ML_ENABLED:
-                indicators.extend(
-                    self._pdf_decomp_ml(ctx, pdf=None, prior_ml_weight=prior_pdf_ml_weight)
+                enc_rid = enc_indicator.rule_id if enc_indicator is not None else "parse_error"
+                indicators.append(
+                    self._indicator(
+                        "PDF_DECOMP_ML_SKIPPED",
+                        "Offline-PDF-Dekompressions-ML übersprungen",
+                        detail=(
+                            "Offline-PDF-Dekompressions-ML-Merkmalsextraktion uebersprungen "
+                            f"({enc_rid})."
+                        ),
+                        severity=Severity.INFO,
+                        category=CAT_STRUCTURE,
+                        weight=0,
+                    )
                 )
         finally:
             if pdf is not None:
@@ -782,7 +793,7 @@ class PdfPipeline(Pipeline):
                     "Offline-PDF-Dekompressions-ML nicht verfügbar",
                     detail=(
                         "Offline-PDF-Dekompressions-ML-Auswertung fehlgeschlagen "
-                        f"({type(exc).__name__}: {exc})."
+                        f"({type(exc).__name__})."
                     ),
                     severity=Severity.INFO,
                     category=CAT_STRUCTURE,

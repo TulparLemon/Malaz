@@ -305,3 +305,128 @@ def test_bundled_model_loads_matches_pin() -> None:
     assert out.status == "ok"
     assert out.band == "clean"
     assert out.model_version == "pdf_decomp_ml_v1"
+
+
+def test_pdf_pipeline_emits_skipped_and_caps_multi_ml(monkeypatch) -> None:
+    from malaz import config
+    from malaz.core import magic
+    from malaz.core.pdf_decomp_ml import PdfDecompMlOutcome
+    from malaz.models import AnalysisContext
+    from malaz.pipelines import pdf_pipeline as pp_mod
+
+    monkeypatch.setattr(config, "PDF_DECOMP_ML_ENABLED", True)
+    monkeypatch.setattr(config, "PDF_ML_ENABLED", False)
+    monkeypatch.setattr(config, "PDF_STRUCT_ML_ENABLED", False)
+    pdf_ok = _make_flate_pdf(content_bytes=b"BT /F1 12 Tf (Hello) Tj ET")
+
+    # 1. Incomplete extraction MUST emit PDF_DECOMP_ML_SKIPPED
+    monkeypatch.setattr(
+        pp_mod,
+        "extract_pdf_decomp_features",
+        lambda *a, **kw: (np.full(PDF_DECOMP_ML_FEATURE_DIM, np.nan, dtype=np.float32), "max_streams"),
+    )
+    monkeypatch.setattr(
+        pp_mod,
+        "score_pdf_decomp_features",
+        lambda *a, **kw: PdfDecompMlOutcome("ok", 0.1, "clean", None, "pdf_decomp_ml_v1"),
+    )
+    ctx = AnalysisContext(
+        path=Path("sample.pdf"), data=pdf_ok, size=len(pdf_ok), detected_type=magic.detect(pdf_ok)
+    )
+    inds = pp_mod.PdfPipeline().analyze(ctx)
+    assert any(i.rule_id == "PDF_DECOMP_ML_SKIPPED" for i in inds)
+
+    # 2. Encrypted PDF MUST emit PDF_DECOMP_ML_SKIPPED without crashing
+    enc = _make_flate_pdf(encrypt=True)
+    ctx_enc = AnalysisContext(
+        path=Path("enc.pdf"), data=enc, size=len(enc), detected_type=magic.detect(enc)
+    )
+    inds_enc = pp_mod.PdfPipeline().analyze(ctx_enc)
+    assert any(i.rule_id == "PDF_DECOMP_ML_SKIPPED" for i in inds_enc)
+
+    # 3. High decomp ML + existing prior ML weight 35 -> weight capped to 0 (<= 35 total)
+    monkeypatch.setattr(
+        pp_mod,
+        "extract_pdf_decomp_features",
+        lambda *a, **kw: (np.zeros(PDF_DECOMP_ML_FEATURE_DIM, dtype=np.float32), None),
+    )
+    monkeypatch.setattr(
+        pp_mod,
+        "score_pdf_decomp_features",
+        lambda *a, **kw: PdfDecompMlOutcome("ok", 0.99, "high", None, "pdf_decomp_ml_v1", 0.96),
+    )
+    capped = pp_mod.PdfPipeline()._pdf_decomp_ml(ctx, pdf=None, prior_ml_weight=35)
+    high_inds = [i for i in capped if i.rule_id == "PDF_DECOMP_ML_HIGH"]
+    assert len(high_inds) == 1
+    assert high_inds[0].weight == 0
+
+
+def test_limit_guards_set_skip_reason_and_nan(monkeypatch) -> None:
+    from malaz.pipelines import pdf_decomp_ml_features as fmod
+
+    pdf_bytes = _make_flate_pdf(
+        content_bytes=b"BT /F1 12 Tf (Hello) Tj ET",
+        uri=b"https://example.top/a",
+    )
+    # MAX_OBJECTS = 1 -> Block A & B MUST be NaN and skip_reason == 'max_objects'
+    monkeypatch.setattr(fmod, "MAX_OBJECTS", 1)
+    vec_obj, skip_obj = fmod.extract_pdf_decomp_features(pdf_bytes)
+    assert skip_obj == "max_objects"
+    assert bool(np.all(np.isnan(vec_obj[0:16])))
+    assert bool(np.all(np.isnan(vec_obj[16:36])))
+
+    # MAX_PAGES = 0 -> Block C MUST be NaN and skip_reason == 'max_pages'
+    monkeypatch.setattr(fmod, "MAX_OBJECTS", 10_000)
+    monkeypatch.setattr(fmod, "MAX_PAGES", 0)
+    vec_pg, skip_pg = fmod.extract_pdf_decomp_features(pdf_bytes)
+    assert skip_pg == "max_pages"
+    assert bool(np.all(np.isnan(vec_pg[36:44])))
+    assert math.isnan(float(vec_pg[47]))
+
+    # MAX_STREAMS = 0 -> Block B MUST be NaN and skip_reason == 'max_streams'
+    monkeypatch.setattr(fmod, "MAX_PAGES", 500)
+    monkeypatch.setattr(fmod, "MAX_STREAMS", 0)
+    vec_st, skip_st = fmod.extract_pdf_decomp_features(pdf_bytes)
+    assert skip_st == "max_streams"
+    assert bool(np.all(np.isnan(vec_st[16:36])))
+
+
+def test_airgap_extractor_rejects_traversal_and_sha_mismatch(tmp_path: Path) -> None:
+    import pytest
+
+    corpus = tmp_path / "corpus"
+    mal_dir = corpus / "malicious"
+    mal_dir.mkdir(parents=True)
+    pdf_ok = _make_flate_pdf()
+    (mal_dir / "dev.pdf").write_bytes(pdf_ok)
+
+    # Path traversal entry is skipped safely
+    mf_trav = tmp_path / "mf_trav.json"
+    mf_trav.write_text(
+        json.dumps({"files": [{"name": "../evil.pdf", "label": "malicious", "split": "dev"}]}),
+        encoding="utf-8",
+    )
+    out1 = tmp_path / "out1.npz"
+    res = extract_pdf_decomp_features_corpus(corpus, mf_trav, out1)
+    assert res.extracted_count == 0
+    assert res.skipped_missing_or_oversize == 1
+
+    # SHA mismatch fails closed
+    mf_bad = tmp_path / "mf_bad.json"
+    mf_bad.write_text(
+        json.dumps(
+            {
+                "files": [
+                    {
+                        "name": "dev.pdf",
+                        "label": "malicious",
+                        "split": "dev",
+                        "sha256": "0" * 64,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="SHA-256"):
+        extract_pdf_decomp_features_corpus(corpus, mf_bad, tmp_path / "out2.npz")

@@ -720,7 +720,15 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        if args.cli or args.evaluate or args.quick_scan or args.status or args.clamav_status or args.files:
+        if (
+            args.extract_script_features is not None
+            or args.cli
+            or args.evaluate
+            or args.quick_scan
+            or args.status
+            or args.clamav_status
+            or args.files
+        ):
             parser.error("--extract-pdf-decomp-features ist nicht mit anderen Modi kombinierbar.")
         if not args.manifest or not args.out:
             parser.error(

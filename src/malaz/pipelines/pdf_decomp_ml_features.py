@@ -12,9 +12,10 @@ Exact 64-dim feature layout (``float32[64]``):
 * ``[36..47]`` Block C: Lure/layout/structural anomalies (pages, Tr3, white text, EOF)
 * ``[48..63]`` Block D: Decompressed JS/script token density & deobf limit flag
 
-Tri-State completeness (Spec 029 section 2): parse-dependent blocks emit ``NaN`` on
-encrypted (without empty password), unreadable, or budget-exceeded PDFs - never
-silent ``0.0``.
+Tri-State completeness (Spec 029 section 2): ANY truncation, decode error,
+encryption, or budget guard marks the affected block(s) ``NaN`` AND sets a
+non-empty ``skip_reason`` so ``PdfPipeline`` always emits ``PDF_DECOMP_ML_SKIPPED``
+(never silent partial values or unmarked clean results).
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from .pdf_streams import (
     has_pdf_text_ops,
     has_white_fill_text,
     read_stream_bounded,
+    warn_is_bomb,
 )
 
 # Spec 029 section 3 Bomb & DoS Guards
@@ -54,6 +56,9 @@ MAX_DECOMP_BYTES_TOTAL: int = 16 * 1024 * 1024
 MAX_SINGLE_STREAM_BYTES: int = 4 * 1024 * 1024
 MAX_STREAM_RATIO: float = 100.0
 MAX_CONTENT_STREAM_OPS: int = 200_000
+MAX_PAGE_STREAMS: int = 32
+MAX_PAGE_ANNOTS: int = 256
+MAX_PAGE_XOBJS: int = 64
 MAX_JS_ANALYSIS_BYTES: int = 256 * 1024
 
 _OTHER_SCHEMES: tuple[str, ...] = ("mailto:", "data:", "file:", "ftp:")
@@ -62,9 +67,6 @@ _URI_IN_STREAM_RE = re.compile(
     re.IGNORECASE,
 )
 _TR3_RE = re.compile(rb"(?:^|[\s\r\n])3\s+Tr(?![A-Za-z0-9_])")
-_TRAILER_KEY_RE = re.compile(rb"\btrailer\b")
-_STARTXREF_KEY_RE = re.compile(rb"\bstartxref\b")
-_EOF_RE = re.compile(rb"%%EOF")
 _TOKEN_OP_RE = re.compile(rb"[A-Za-z'\"]{1,8}")
 _WS_CHARS = frozenset(" \t\r\n\f\v")
 
@@ -158,7 +160,12 @@ def _rect_area(rect_obj: Any) -> float:
         vals = [_safe_float(v) for v in rect_obj]
         if any(v is None for v in vals):
             return 0.0
-        x0, y0, x1, y1 = (float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]))  # type: ignore[arg-type]
+        x0, y0, x1, y1 = (
+            float(vals[0]),  # type: ignore[arg-type]
+            float(vals[1]),  # type: ignore[arg-type]
+            float(vals[2]),  # type: ignore[arg-type]
+            float(vals[3]),  # type: ignore[arg-type]
+        )
         return abs(x1 - x0) * abs(y1 - y0)
     except Exception:
         return 0.0
@@ -189,25 +196,30 @@ def _extract_filter_names(obj: Any, pikepdf: Any) -> list[str]:
 
 
 def _record_raw_byte_anomalies(data: bytes, vec: np.ndarray) -> None:
-    eof_count = len(_EOF_RE.findall(data))
-    trailer_count = len(_TRAILER_KEY_RE.findall(data))
-    startxref_count = len(_STARTXREF_KEY_RE.findall(data))
+    # C-speed byte counts (zero findall list allocation on up to 64 MiB inputs).
+    eof_count = data.count(b"%%EOF")
+    trailer_count = data.count(b"trailer")
+    startxref_count = data.count(b"startxref")
     vec[44] = _cap_log1p(float(max(0, eof_count - 1)))
     has_objstm_raw = b"/ObjStm" in data
-    trailer_anom = 1.0 if (not has_objstm_raw and trailer_count == 0) or (
-        startxref_count > 0 and trailer_count > startxref_count + 2
-    ) else 0.0
+    trailer_anom = (
+        1.0
+        if (not has_objstm_raw and trailer_count == 0)
+        or (startxref_count > 0 and trailer_count > startxref_count + 2)
+        else 0.0
+    )
     vec[45] = trailer_anom
     last_eof = data.rfind(b"%%EOF")
     eof_anom = 1.0 if (last_eof < 0 or (len(data) - (last_eof + 5)) > 1024) else 0.0
     vec[46] = eof_anom
 
 
-def _fill_block_d_from_js(js_chunks: list[str], js_warnings: list[str], vec: np.ndarray) -> None:
+def _fill_block_d_from_js(js_chunks: list[str], js_warnings: list[str], vec: np.ndarray) -> bool:
+    """Fill Block D [48..63]; returns True if JS analysis was truncated/incomplete."""
     if not js_chunks:
         vec[48:63] = 0.0
         vec[63] = 1.0 if js_warnings else 0.0
-        return
+        return bool(js_warnings)
     joined = "\n".join(js_chunks)
     if len(joined) > MAX_JS_ANALYSIS_BYTES:
         joined = joined[:MAX_JS_ANALYSIS_BYTES]
@@ -229,6 +241,18 @@ def _fill_block_d_from_js(js_chunks: list[str], js_warnings: list[str], vec: np.
     for dim_idx, pat in _JS_TOKEN_RES:
         vec[dim_idx] = _cap_log1p(float(sum(1 for _ in pat.finditer(joined))))
     vec[63] = 1.0 if limit_hit else 0.0
+    return limit_hit
+
+
+def _stream_declared_length(obj: Any, pikepdf: Any) -> int | None:
+    try:
+        raw_len_obj = obj.get(pikepdf.Name.Length)
+        if raw_len_obj is None:
+            return None
+        val = int(raw_len_obj)
+        return val if val >= 0 else None
+    except Exception:
+        return None
 
 
 def extract_pdf_decomp_features(
@@ -266,6 +290,8 @@ def extract_pdf_decomp_features(
     if pdf is None:
         import io
 
+        if time.monotonic() >= eff_deadline:
+            return vec, "deadline"
         try:
             pdf = pikepdf.open(io.BytesIO(data))
             owns_pdf = True
@@ -275,6 +301,16 @@ def extract_pdf_decomp_features(
             return vec, "parse_error"
 
     skip_reason: str | None = None
+    block_a_incomplete = False
+    block_b_incomplete = False
+    block_c_incomplete = False
+    block_d_incomplete = False
+
+    def _note_skip(reason: str) -> None:
+        nonlocal skip_reason
+        if skip_reason is None:
+            skip_reason = reason
+
     try:
         a_counts = [0] * 16
         act_counts: dict[int, int] = {k: 0 for k in range(30, 36)}
@@ -292,14 +328,19 @@ def extract_pdf_decomp_features(
         for obj in pdf.objects:
             obj_count += 1
             if obj_count > MAX_OBJECTS:
-                skip_reason = skip_reason or "max_objects"
+                _note_skip("max_objects")
+                block_a_incomplete = True
+                block_b_incomplete = True
                 break
-            if (obj_count & 63) == 0 and time.monotonic() >= eff_deadline:
-                skip_reason = skip_reason or "deadline"
-                break
-
             is_stream = isinstance(obj, pikepdf.Stream)
             is_dict = isinstance(obj, pikepdf.Dictionary)
+            if (is_stream or (obj_count & 63) == 0) and time.monotonic() >= eff_deadline:
+                _note_skip("deadline")
+                block_a_incomplete = True
+                block_b_incomplete = True
+                block_c_incomplete = True
+                block_d_incomplete = True
+                break
             if not is_stream and not is_dict:
                 continue
 
@@ -390,19 +431,23 @@ def extract_pdf_decomp_features(
                     if idx is not None:
                         a_counts[idx] += 1
                 if len(flt_names) > MAX_FILTER_DEPTH:
-                    skip_reason = skip_reason or "max_filter_depth"
+                    _note_skip("max_filter_depth")
+                    block_b_incomplete = True
                     continue
                 if stream_count >= MAX_STREAMS:
-                    skip_reason = skip_reason or "max_streams"
+                    _note_skip("max_streams")
+                    block_b_incomplete = True
                     continue
                 if decomp_bytes_total >= MAX_DECOMP_BYTES_TOTAL:
-                    skip_reason = skip_reason or "max_decomp_bytes"
+                    _note_skip("max_decomp_bytes")
+                    block_b_incomplete = True
+                    continue
+                declared_len = _stream_declared_length(obj, pikepdf)
+                if declared_len is not None and declared_len > max_input_bytes:
+                    _note_skip("max_decomp_bytes")
+                    block_b_incomplete = True
                     continue
                 stream_count += 1
-                try:
-                    raw_len = len(obj.read_raw_bytes())
-                except Exception:
-                    raw_len = 0
                 per_stream_cap = min(
                     MAX_SINGLE_STREAM_BYTES,
                     MAX_DECOMP_BYTES_TOTAL - decomp_bytes_total,
@@ -410,14 +455,26 @@ def extract_pdf_decomp_features(
                 payload, warn = read_stream_bounded(
                     obj, pikepdf, max_stream_bytes=max(1, per_stream_cap)
                 )
-                if warn is not None and "Dekompressionsbombe" in warn:
-                    skip_reason = skip_reason or "stream_bomb"
+                if warn is not None and warn_is_bomb(warn):
+                    _note_skip("stream_bomb")
+                    block_b_incomplete = True
                     continue
                 if payload is None:
+                    _note_skip("stream_decode_error")
+                    block_b_incomplete = True
                     continue
+                try:
+                    raw_len = (
+                        declared_len
+                        if declared_len is not None and declared_len > 0
+                        else len(obj.read_raw_bytes())
+                    )
+                except Exception:
+                    raw_len = 0
                 plen = len(payload)
                 if raw_len > 0 and (float(plen) / float(raw_len)) > MAX_STREAM_RATIO:
-                    skip_reason = skip_reason or "max_stream_ratio"
+                    _note_skip("max_stream_ratio")
+                    block_b_incomplete = True
                     continue
                 decomp_bytes_total += plen
                 ratio = float(plen) / float(max(1, raw_len))
@@ -432,11 +489,13 @@ def extract_pdf_decomp_features(
                             seen_uris.add(u)
                             _classify_uri_into(u, uri_counters)
 
-        if skip_reason not in ("deadline", "max_objects"):
+        # Tri-State Block A [0..15]: populate ONLY when object walk completed cleanly.
+        if not block_a_incomplete:
             for i in range(16):
                 vec[i] = _cap_log1p(float(a_counts[i]))
 
-        if skip_reason not in ("deadline", "stream_bomb", "max_stream_ratio"):
+        # Tri-State Block B [16..35]: populate ONLY when ALL streams completed cleanly.
+        if not block_b_incomplete:
             vec[16] = math.log1p(float(decomp_bytes_total))
             vec[17] = float(min(ratios)) if ratios else 0.0
             vec[18] = float(_median(ratios)) if ratios else 0.0
@@ -454,18 +513,23 @@ def extract_pdf_decomp_features(
             for idx in range(30, 36):
                 vec[idx] = _cap_log1p(float(act_counts[idx]))
 
+        # Tri-State Block C [36..43, 47]
         if time.monotonic() >= eff_deadline:
-            skip_reason = skip_reason or "deadline"
+            _note_skip("deadline")
+            block_c_incomplete = True
         else:
             try:
                 pages = list(pdf.pages)
             except Exception:
                 pages = []
-                skip_reason = skip_reason or "pages_error"
+                _note_skip("pages_error")
+                block_c_incomplete = True
             n_pages = len(pages)
             if n_pages > MAX_PAGES:
                 pages = pages[:MAX_PAGES]
-                skip_reason = skip_reason or "max_pages"
+                _note_skip("max_pages")
+                block_c_incomplete = True
+
             text_ops_total = 0
             any_text_ops = False
             any_tr3 = False
@@ -474,21 +538,29 @@ def extract_pdf_decomp_features(
             max_img_ratio = 0.0
             ops_seen = 0
             content_budget = min(MAX_DECOMP_BYTES_TOTAL, 4 * 1024 * 1024)
-            layout_incomplete = False
 
             for page in pages:
+                if block_c_incomplete:
+                    break
                 if time.monotonic() >= eff_deadline:
-                    skip_reason = skip_reason or "deadline"
-                    layout_incomplete = True
+                    _note_skip("deadline")
+                    block_c_incomplete = True
                     break
                 page_area = _rect_area(page.get(pikepdf.Name.MediaBox))
                 if page_area > 0.0:
                     try:
                         annots = page.get(pikepdf.Name.Annots)
                         if isinstance(annots, pikepdf.Array):
-                            for annot in annots[:256]:
+                            if len(annots) > MAX_PAGE_ANNOTS:
+                                _note_skip("max_page_annots")
+                                block_c_incomplete = True
+                                break
+                            for annot in annots:
                                 try:
-                                    if str(annot.get(pikepdf.Name.Subtype) or "") in ("/Widget", "/Link"):
+                                    if str(annot.get(pikepdf.Name.Subtype) or "") in (
+                                        "/Widget",
+                                        "/Link",
+                                    ):
                                         r = _rect_area(annot.get(pikepdf.Name.Rect)) / page_area
                                         if r > max_widget_ratio:
                                             max_widget_ratio = min(r, 1.0)
@@ -500,21 +572,33 @@ def extract_pdf_decomp_features(
                     res = page.get(pikepdf.Name.Resources)
                     xobjs = res.get(pikepdf.Name.XObject) if res is not None else None
                     if xobjs is not None:
-                        for _, xo in list(xobjs.items())[:64]:
+                        xobj_items = list(xobjs.items())
+                        if len(xobj_items) > MAX_PAGE_XOBJS:
+                            _note_skip("max_page_xobjs")
+                            block_c_incomplete = True
+                            break
+                        for _, xo in xobj_items:
                             try:
                                 if str(xo.get(pikepdf.Name.Subtype) or "") == "/Image":
                                     w = _safe_float(xo.get(pikepdf.Name.Width)) or 0.0
                                     h = _safe_float(xo.get(pikepdf.Name.Height)) or 0.0
                                     if w > 0 and h > 0:
-                                        max_img_ratio = max(max_img_ratio, min((w * h) / 1_000_000.0, 1.0))
+                                        max_img_ratio = max(
+                                            max_img_ratio, min((w * h) / 1_000_000.0, 1.0)
+                                        )
                             except Exception:
                                 continue
                 except Exception:
                     pass
 
                 if content_budget <= 0 or ops_seen >= MAX_CONTENT_STREAM_OPS:
-                    layout_incomplete = True
-                    continue
+                    _note_skip(
+                        "max_content_ops"
+                        if ops_seen >= MAX_CONTENT_STREAM_OPS
+                        else "max_content_bytes"
+                    )
+                    block_c_incomplete = True
+                    break
                 try:
                     contents = page.get(pikepdf.Name.Contents)
                 except Exception:
@@ -522,26 +606,35 @@ def extract_pdf_decomp_features(
                 if contents is None:
                     continue
                 streams = list(contents) if isinstance(contents, pikepdf.Array) else [contents]
-                for st in streams[:32]:
+                if len(streams) > MAX_PAGE_STREAMS:
+                    _note_skip("max_page_streams")
+                    block_c_incomplete = True
+                    break
+                for st in streams:
                     if content_budget <= 0 or ops_seen >= MAX_CONTENT_STREAM_OPS:
-                        layout_incomplete = True
+                        _note_skip(
+                            "max_content_ops"
+                            if ops_seen >= MAX_CONTENT_STREAM_OPS
+                            else "max_content_bytes"
+                        )
+                        block_c_incomplete = True
                         break
                     if time.monotonic() >= eff_deadline:
-                        skip_reason = skip_reason or "deadline"
-                        layout_incomplete = True
+                        _note_skip("deadline")
+                        block_c_incomplete = True
                         break
                     payload, warn = read_stream_bounded(
                         st, pikepdf, max_stream_bytes=min(1024 * 1024, max(1, content_budget))
                     )
                     if payload is None:
-                        if warn and "Dekompressionsbombe" in warn:
-                            layout_incomplete = True
-                        continue
+                        _note_skip("stream_bomb" if (warn and warn_is_bomb(warn)) else "stream_decode_error")
+                        block_c_incomplete = True
+                        break
                     content_budget -= len(payload)
                     ops_seen += sum(1 for _ in _TOKEN_OP_RE.finditer(payload))
                     if ops_seen > MAX_CONTENT_STREAM_OPS:
-                        skip_reason = skip_reason or "max_content_ops"
-                        layout_incomplete = True
+                        _note_skip("max_content_ops")
+                        block_c_incomplete = True
                         break
                     if has_pdf_text_ops(payload):
                         any_text_ops = True
@@ -551,31 +644,50 @@ def extract_pdf_decomp_features(
                     if not any_white and has_white_fill_text(payload):
                         any_white = True
 
-            if not layout_incomplete and skip_reason not in ("deadline", "pages_error"):
+            if not block_c_incomplete:
                 vec[36] = _cap_log1p(float(n_pages), float(MAX_PAGES))
                 vec[37] = 1.0 if any_text_ops else 0.0
                 vec[38] = _cap_log1p(float(text_ops_total))
-                vec[39] = float(a_counts[6]) / float(max(1, text_ops_total + 1))
                 vec[40] = float(min(max_img_ratio, 1.0))
                 vec[41] = 1.0 if any_tr3 else 0.0
                 vec[42] = 1.0 if any_white else 0.0
                 vec[43] = float(min(max_widget_ratio, 1.0))
-                has_actions = any(a_counts[idx] > 0 for idx in (13, 14)) or any(
-                    act_counts[idx] > 0 for idx in range(30, 36)
-                )
-                vec[47] = 1.0 if (a_counts[8] == 0 and has_actions) else 0.0
+                if not block_a_incomplete:
+                    vec[39] = float(a_counts[6]) / float(max(1, text_ops_total + 1))
+                    if not block_b_incomplete:
+                        has_actions = any(a_counts[idx] > 0 for idx in (13, 14)) or any(
+                            act_counts[idx] > 0 for idx in range(30, 36)
+                        )
+                        vec[47] = 1.0 if (a_counts[8] == 0 and has_actions) else 0.0
 
+        # Tri-State Block D [48..63]
         if time.monotonic() >= eff_deadline:
-            skip_reason = skip_reason or "deadline"
+            _note_skip("deadline")
+            block_d_incomplete = True
         else:
             try:
-                js_chunks, js_warnings = extract_pdf_js(pdf, max_stream_bytes=MAX_JS_ANALYSIS_BYTES)
-                _fill_block_d_from_js(js_chunks, js_warnings, vec)
+                js_chunks, js_warnings = extract_pdf_js(
+                    pdf, max_stream_bytes=MAX_JS_ANALYSIS_BYTES
+                )
+                if time.monotonic() >= eff_deadline:
+                    _note_skip("deadline")
+                    block_d_incomplete = True
+                else:
+                    js_truncated = _fill_block_d_from_js(js_chunks, js_warnings, vec)
+                    if js_truncated:
+                        _note_skip("js_truncated")
+                        block_d_incomplete = True
             except Exception:
-                skip_reason = skip_reason or "js_extract_error"
+                _note_skip("js_extract_error")
+                block_d_incomplete = True
     finally:
         if owns_pdf and pdf is not None:
             with suppress(Exception):
                 pdf.close()
+
+    if (
+        block_a_incomplete or block_b_incomplete or block_c_incomplete or block_d_incomplete
+    ) and skip_reason is None:
+        skip_reason = "incomplete"
 
     return vec, skip_reason
