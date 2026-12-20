@@ -24,7 +24,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Securit
 - **Targeted RTF Detection Hardening (`DET-007c`, Spec `025`):**
   - Hardened `src/malaz/core/rtf_extract.py` and `src/malaz/pipelines/generic_pipeline.py` with unescaped `\objocx`/`\objhtml` ActiveX detection, full C-level regex coverage without 4 MiB silent truncation + `RTF_INSPECT_LIMIT` (`MEDIUM/25`, `_INCOMPLETE_RULES`), backslash-/\binN-aware `RTF_TRAILING_PAYLOAD` (`MEDIUM/25`), `\objdata` numeric-parameter nibble-shift fix, MS-OLEDS OLE1 `LinkedObject`/`MSComctl`/`Ole10Native` `Package` extraction (with `temp_path` extension priority and closed allowlist), Word remote `{\*\template ...}` detection, single-pass `\'hh`/`\uN` `\fldinst` decoding (zero `HYPERLINK` FPs), and multi-block CVE-2023-21716 `\fonttbl` overflow guard with full DE/EN/TR i18n parity.
   - Verified live on `mb-1k-docs` (`40` real MalwareBazaar RTFs: `24` `dev` + `16` blind `test`, `0/163` RED FP): RTF recall rose `65.0% -> 92.5%` (`static_only`, blind `test` `passed: true` `+0.78 pp` RED) and `75.0% -> 92.5%` (`full_offline`, `+7` RTFs missed by Defender+ClamAV+YARA+DIE, blind `test` `passed: true`, `delta_unchecked: -1`), with `0/860` RED FP and `28/28` clean RTFs `GREEN` on unburned `clean-vb100-v2-std`.
-- **Verification:** Expanded mutation testing suite from 60/60 to **79/79 mutations** (`scripts/check_tests_bite.py`: `#61`–`#79`).
+- **Verification:** Added 19 mutation checks (`scripts/check_tests_bite.py`: `#61`–`#79`).
+- **PE section entropy Head/Mid/Tail sampling (`DET-008c`, #80):** Sections larger than 1 MiB now sample head (512 KiB), middle (256 KiB), and tail (256 KiB) within the same 1 MiB total budget so leading zero-padding cannot hide packed payloads while preserving `PE_SECTION_ENTROPY_LIMIT` (**80/80 mutations**).
 
 ## [1.3.0] - 2026-11-27
 
