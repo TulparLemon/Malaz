@@ -785,10 +785,11 @@
     ],
     "risk": "YELLOW",
     "rules": [
+      "PE_ML_SUSPICIOUS",
       "PE_NO_IMPORTS",
       "PE_UNSIGNED"
     ],
-    "score": 20,
+    "score": 35,
     "type": "pe"
   },
   "malicious/obfuscated.js": {
@@ -1149,11 +1150,12 @@
       "PE_MITIGATION_NOTE",
       "PE_PDB"
     ],
-    "risk": "GREEN",
+    "risk": "YELLOW",
     "rules": [
+      "PE_ML_SUSPICIOUS",
       "PE_UNSIGNED"
     ],
-    "score": 5,
+    "score": 20,
     "type": "pe"
   },
   "malicious/zipslip.zip": {

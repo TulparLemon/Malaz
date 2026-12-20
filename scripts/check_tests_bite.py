@@ -853,8 +853,8 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         name="pe-ml-high-aus",
         file="src/malaz/pipelines/pe_pipeline.py",
-        old="        if prob >= model.t_high:",
-        new="        if False and prob >= model.t_high:",
+        old="        if prob >= t_high:",
+        new="        if False and prob >= t_high:",
         test="tests/test_pe_ml.py::test_pe_ml_pipeline_high_and_scoring",
         why=(
             "Spec 021b (#56): ohne PE_ML_HIGH-Emission verliert das Offline-PE-ML-"
@@ -1147,6 +1147,17 @@ MUTATIONS: tuple[Mutation, ...] = (
         why=(
             "DET-008c (#80): Ohne Head+Mid+Tail-Sampling versteckt 1 MiB "
             "Null-Padding gepackte Payloads am Ende grosser PE-Sektionen."
+        ),
+    ),
+    Mutation(
+        name="pe-ml-per-arch-thresholds-aus",
+        file="src/malaz/core/pe_ml.py",
+        old="    pair = PE_ML_PER_ARCH_THRESHOLDS.get(arch)",
+        new="    pair = None",
+        test="tests/test_pe_ml.py::test_resolve_pe_ml_thresholds_per_arch_and_pinning",
+        why=(
+            "DET-008c (#81): Ohne Per-Arch-Schwellen (Win32/Win64/Dot_Net) "
+            "bremst Dot_Net die Win32-/Win64-Erkennung um ~3.8 pp TPR aus."
         ),
     ),
 )

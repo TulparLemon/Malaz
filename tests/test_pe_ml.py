@@ -675,3 +675,81 @@ def test_pe_ml_pipeline_high_and_scoring(
     assert compute_score([*res_high, pe_unsigned, pe_rwx]).score == 50
     assert compute_score([*res_high, pe_unsigned, pe_rwx]).risk_level == RiskLevel.RED
     assert compute_score([*res_high, pe_unsigned, pe_rwx, *av_clean_2]).score == 42
+
+
+def _make_stub_pe(machine: int, *, magic: int = 0x010B, clr_rva: int = 0, clr_size: int = 0) -> bytes:
+    import struct
+
+    dos = bytearray(0x40)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x40)
+    opt_size = 0xE0 if magic == 0x010B else 0xF0
+    coff = struct.pack("<HHIIIHH", machine, 0, 0, 0, 0, opt_size, 0x0102)
+    opt = bytearray(opt_size)
+    struct.pack_into("<H", opt, 0, magic)
+    if magic == 0x010B:
+        struct.pack_into("<I", opt, 92, 16)
+        dd_off = 96
+    else:
+        struct.pack_into("<I", opt, 108, 16)
+        dd_off = 112
+    if clr_rva or clr_size:
+        struct.pack_into("<II", opt, dd_off + 14 * 8, clr_rva, clr_size)
+    return bytes(dos) + b"PE\x00\x00" + coff + bytes(opt)
+
+
+def test_detect_pe_arch_and_bounds() -> None:
+    """detect_pe_arch classifies Win32, Win64, ARM64, Dot_Net and rejects junk."""
+    from malaz.core.pe_ml import detect_pe_arch
+
+    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B)) == "Win32"
+    assert detect_pe_arch(_make_stub_pe(0x8664, magic=0x020B)) == "Win64"
+    assert detect_pe_arch(_make_stub_pe(0xAA64, magic=0x020B)) == "Win64"
+    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=72)) == "Dot_Net"
+    assert detect_pe_arch(_make_stub_pe(0x8664, magic=0x020B, clr_rva=0x2000, clr_size=80)) == "Dot_Net"
+    # Fake short COM descriptor (< 72 bytes) must NOT downgrade native Win32 to Dot_Net
+    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=8)) == "Win32"
+    # Unknown machine / malformed / non-MZ fail closed to "unknown"
+    assert detect_pe_arch(_make_stub_pe(0x01C0, magic=0x010B)) == "unknown"
+    assert detect_pe_arch(b"not a pe") == "unknown"
+    assert detect_pe_arch(b"MZ" + b"\x00" * 100) == "unknown"
+
+
+def test_resolve_pe_ml_thresholds_per_arch_and_pinning() -> None:
+    """Per-arch thresholds apply only to the pinned EMBER2024 model SHA-256."""
+    from dataclasses import replace
+
+    from malaz.core.pe_ml import (
+        PE_ML_MODEL_SHA256,
+        PE_ML_PER_ARCH_THRESHOLDS,
+        get_pe_ml_model,
+        resolve_pe_ml_thresholds,
+    )
+
+    model = get_pe_ml_model()
+    assert model.sha256.lower() == PE_ML_MODEL_SHA256.lower()
+
+    t_med_32, t_high_32, arch_32 = resolve_pe_ml_thresholds(_make_stub_pe(0x014C, magic=0x010B), model)
+    assert arch_32 == "Win32"
+    assert (t_med_32, t_high_32) == PE_ML_PER_ARCH_THRESHOLDS["Win32"]
+
+    t_med_64, t_high_64, arch_64 = resolve_pe_ml_thresholds(_make_stub_pe(0x8664, magic=0x020B), model)
+    assert arch_64 == "Win64"
+    assert (t_med_64, t_high_64) == PE_ML_PER_ARCH_THRESHOLDS["Win64"]
+
+    t_med_dn, t_high_dn, arch_dn = resolve_pe_ml_thresholds(
+        _make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=72), model
+    )
+    assert arch_dn == "Dot_Net"
+    assert (t_med_dn, t_high_dn) == PE_ML_PER_ARCH_THRESHOLDS["Dot_Net"]
+
+    # Unknown arch falls back safely to model's global thresholds
+    t_med_u, t_high_u, arch_u = resolve_pe_ml_thresholds(b"not a pe", model)
+    assert arch_u == "global"
+    assert (t_med_u, t_high_u) == (model.t_med, model.t_high)
+
+    # Unpinned / synthetic model SHA-256 falls back safely to model's own thresholds
+    other = replace(model, sha256="0" * 64)
+    t_med_o, t_high_o, arch_o = resolve_pe_ml_thresholds(_make_stub_pe(0x014C, magic=0x010B), other)
+    assert arch_o == "global"
+    assert (t_med_o, t_high_o) == (other.t_med, other.t_high)
