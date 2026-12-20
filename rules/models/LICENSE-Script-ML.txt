@@ -1,14 +1,14 @@
-Offline Script & HTML ML Model License & Provenance Notice (script_ml_v1.npz)
+Offline Script & HTML ML Model License & Provenance Notice (script_ml_v2.npz)
 ==============================================================================
 
 Model Artifact:
-  - File      : rules/models/script_ml_v1.npz
+  - File      : rules/models/script_ml_v2.npz
   - License   : GPL-3.0-or-later (see top-level LICENSE file)
-  - SHA-256   : 4b25c42a8d7fe068c3f4a360df63866ac526ab385479a9e22c48c63393ac7fd0
-  - Size      : 27,301 bytes (0.026 MiB; 164 trees, 160 numeric features)
+  - SHA-256   : 88836e743463e54e35dfb10576a08109d02005d184ca88e4259dc8ca023341d1
+  - Size      : 49,787 bytes (0.047 MiB; 247 trees, 160 numeric features)
 
 Contents & Commercial Compatibility:
-  The bundled script_ml_v1.npz archive contains exclusively numeric Gradient
+  The bundled script_ml_v2.npz archive contains exclusively numeric Gradient
   Boosted Decision Tree (GBDT) split thresholds and leaf weights trained
   offline by the Malaz project using scripts/train_script_ml_model.py.
   It contains ZERO raw script contents, ZERO strings, ZERO URLs, ZERO file

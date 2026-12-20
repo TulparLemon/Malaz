@@ -5342,10 +5342,9 @@
     "rules": [
       "GEN_LOLBIN_ABUSE",
       "GEN_SUSPICIOUS_STRINGS",
-      "SCRIPT_ML_HIGH",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 100,
+    "score": 85,
     "type": "batch"
   },
   "v2/script_bitsadmin_5_cmd.cmd": {
@@ -5357,10 +5356,9 @@
     "rules": [
       "GEN_LOLBIN_ABUSE",
       "GEN_SUSPICIOUS_STRINGS",
-      "SCRIPT_ML_HIGH",
       "YARA_LOLBin_With_Remote_URL"
     ],
-    "score": 100,
+    "score": 85,
     "type": "batch"
   },
   "v2/script_bitsadmin_5_js.js": {
@@ -5414,10 +5412,9 @@
     "rules": [
       "GEN_LOLBIN_ABUSE",
       "GEN_SUSPICIOUS_STRINGS",
-      "SCRIPT_ML_HIGH",
       "YARA_Certutil_Decode_Abuse"
     ],
-    "score": 100,
+    "score": 85,
     "type": "batch"
   },
   "v2/script_certutil_2_cmd.cmd": {
@@ -5429,10 +5426,9 @@
     "rules": [
       "GEN_LOLBIN_ABUSE",
       "GEN_SUSPICIOUS_STRINGS",
-      "SCRIPT_ML_HIGH",
       "YARA_Certutil_Decode_Abuse"
     ],
-    "score": 100,
+    "score": 85,
     "type": "batch"
   },
   "v2/script_certutil_2_js.js": {
@@ -5586,10 +5582,9 @@
     "rules": [
       "GEN_PS_CRADLE",
       "GEN_SUSPICIOUS_STRINGS",
-      "SCRIPT_ML_HIGH",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 100,
+    "score": 90,
     "type": "js"
   },
   "v2/script_ps_cradle_1_ps1.ps1": {
@@ -5665,10 +5660,9 @@
     "risk": "RED",
     "rules": [
       "GEN_SUSPICIOUS_STRINGS",
-      "SCRIPT_ML_HIGH",
       "YARA_Suspicious_PowerShell_Encoded"
     ],
-    "score": 85,
+    "score": 60,
     "type": "ps1"
   },
   "v2/script_ps_encoded_0_vbs.vbs": {

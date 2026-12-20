@@ -1027,7 +1027,7 @@ MUTATIONS: tuple[Mutation, ...] = (
         test="tests/test_script_ml.py::test_script_ml_tampered_sha256_returns_unavailable",
         why=(
             "Spec 024 (#69): ohne SHA-256-Integritaetspin wuerde eine manipulierte "
-            "script_ml_v1.npz-Datei still akzeptiert statt SCRIPT_ML_UNAVAILABLE zu melden."
+            "script_ml_v2.npz-Datei still akzeptiert statt SCRIPT_ML_UNAVAILABLE zu melden."
         ),
     ),
     Mutation(

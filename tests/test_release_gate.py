@@ -418,7 +418,7 @@ def test_release_gate_validates_bundled_ml_model_and_license(tmp_path):
     (models / "pdf_ember2024_v1.npz").write_bytes(b"PK\x03\x04" + b"\x01" * 32)
     (models / "pdf_struct_ml_v1.npz").write_bytes(b"PK\x03\x04" + b"\x03" * 32)
     (models / "pdf_decomp_ml_v1.npz").write_bytes(b"PK\x03\x04" + b"\x04" * 32)
-    (models / "script_ml_v1.npz").write_bytes(b"PK\x03\x04" + b"\x02" * 32)
+    (models / "script_ml_v2.npz").write_bytes(b"PK\x03\x04" + b"\x02" * 32)
     (models / "LICENSE-Apache-2.0-EMBER2024.txt").write_text("Apache-2.0", encoding="utf-8")
     (models / "LICENSE-RIT-PDFMal-2026.txt").write_text("MIT", encoding="utf-8")
     (models / "LICENSE-PDF-Decomp-ML.txt").write_text("GPL-3.0-or-later", encoding="utf-8")
@@ -463,7 +463,7 @@ def test_release_gate_decoy_npz_cannot_mask_tampered_model_pin(tmp_path):
     pdf_bytes = (malaz_config.RULES_DIR / "models" / "pdf_ember2024_v1.npz").read_bytes()
     pdf_struct_bytes = (malaz_config.RULES_DIR / "models" / "pdf_struct_ml_v1.npz").read_bytes()
     pdf_decomp_bytes = (malaz_config.RULES_DIR / "models" / "pdf_decomp_ml_v1.npz").read_bytes()
-    script_bytes = (malaz_config.RULES_DIR / "models" / "script_ml_v1.npz").read_bytes()
+    script_bytes = (malaz_config.RULES_DIR / "models" / "script_ml_v2.npz").read_bytes()
 
     root = tmp_path / "pkg"
     models = root / "rules" / "models"
@@ -472,7 +472,7 @@ def test_release_gate_decoy_npz_cannot_mask_tampered_model_pin(tmp_path):
     (models / "pdf_ember2024_v1.npz").write_bytes(b"TAMPERED_PDF_MODEL")
     (models / "pdf_struct_ml_v1.npz").write_bytes(pdf_struct_bytes)
     (models / "pdf_decomp_ml_v1.npz").write_bytes(pdf_decomp_bytes)
-    (models / "script_ml_v1.npz").write_bytes(script_bytes)
+    (models / "script_ml_v2.npz").write_bytes(script_bytes)
     (models / "LICENSE-Apache-2.0-EMBER2024.txt").write_text("Apache-2.0", encoding="utf-8")
     (models / "LICENSE-Script-ML.txt").write_text("GPL-3.0-or-later", encoding="utf-8")
     (models / "LICENSE-RIT-PDFMal-2026.txt").write_text("MIT", encoding="utf-8")
@@ -492,7 +492,7 @@ def test_release_gate_decoy_npz_cannot_mask_tampered_model_pin(tmp_path):
         zf.writestr("pkg/rules/models/pdf_ember2024_v1.npz", b"TAMPERED_PDF_MODEL")
         zf.writestr("pkg/rules/models/pdf_struct_ml_v1.npz", pdf_struct_bytes)
         zf.writestr("pkg/rules/models/pdf_decomp_ml_v1.npz", pdf_decomp_bytes)
-        zf.writestr("pkg/rules/models/script_ml_v1.npz", script_bytes)
+        zf.writestr("pkg/rules/models/script_ml_v2.npz", script_bytes)
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
         zf.writestr("pkg/rules/models/LICENSE-Script-ML.txt", "GPL-3.0-or-later")
         zf.writestr("pkg/rules/models/LICENSE-RIT-PDFMal-2026.txt", "MIT")
@@ -512,7 +512,7 @@ def test_release_gate_decoy_npz_cannot_mask_tampered_model_pin(tmp_path):
         zf.writestr("rules/models/pdf_ember2024_v1.npz", b"TAMPERED_DUP")
         zf.writestr("pkg/rules/models/pdf_struct_ml_v1.npz", pdf_struct_bytes)
         zf.writestr("pkg/rules/models/pdf_decomp_ml_v1.npz", pdf_decomp_bytes)
-        zf.writestr("pkg/rules/models/script_ml_v1.npz", script_bytes)
+        zf.writestr("pkg/rules/models/script_ml_v2.npz", script_bytes)
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
         zf.writestr("pkg/rules/models/LICENSE-Script-ML.txt", "GPL-3.0-or-later")
         zf.writestr("pkg/rules/models/LICENSE-RIT-PDFMal-2026.txt", "MIT")
@@ -568,7 +568,7 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
     pdf_bytes = (malaz_config.RULES_DIR / "models" / "pdf_ember2024_v1.npz").read_bytes()
     pdf_struct_bytes = (malaz_config.RULES_DIR / "models" / "pdf_struct_ml_v1.npz").read_bytes()
     pdf_decomp_bytes = (malaz_config.RULES_DIR / "models" / "pdf_decomp_ml_v1.npz").read_bytes()
-    script_bytes = (malaz_config.RULES_DIR / "models" / "script_ml_v1.npz").read_bytes()
+    script_bytes = (malaz_config.RULES_DIR / "models" / "script_ml_v2.npz").read_bytes()
     oversized = b"\x00" * (check_release._ML_MODEL_MAX_BYTES + 4096)
     target_entry = "pkg/rules/models/pdf_ember2024_v1.npz"
 
@@ -579,7 +579,7 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
         zf.writestr(target_entry, oversized)
         zf.writestr("pkg/rules/models/pdf_struct_ml_v1.npz", pdf_struct_bytes)
         zf.writestr("pkg/rules/models/pdf_decomp_ml_v1.npz", pdf_decomp_bytes)
-        zf.writestr("pkg/rules/models/script_ml_v1.npz", script_bytes)
+        zf.writestr("pkg/rules/models/script_ml_v2.npz", script_bytes)
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
         zf.writestr("pkg/rules/models/LICENSE-Script-ML.txt", "GPL-3.0-or-later")
         zf.writestr("pkg/rules/models/LICENSE-RIT-PDFMal-2026.txt", "MIT")
@@ -604,7 +604,7 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
         zf.writestr(target_entry, pdf_bytes)
         zf.writestr("pkg/rules/models/pdf_struct_ml_v1.npz", pdf_struct_bytes)
         zf.writestr("pkg/rules/models/pdf_decomp_ml_v1.npz", pdf_decomp_bytes)
-        zf.writestr("pkg/rules/models/script_ml_v1.npz", script_bytes)
+        zf.writestr("pkg/rules/models/script_ml_v2.npz", script_bytes)
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
         zf.writestr("pkg/rules/models/LICENSE-Script-ML.txt", "GPL-3.0-or-later")
         zf.writestr("pkg/rules/models/LICENSE-RIT-PDFMal-2026.txt", "MIT")
@@ -628,7 +628,7 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
         zf.writestr(target_entry, pdf_bytes + oversized)
         zf.writestr("pkg/rules/models/pdf_struct_ml_v1.npz", pdf_struct_bytes)
         zf.writestr("pkg/rules/models/pdf_decomp_ml_v1.npz", pdf_decomp_bytes)
-        zf.writestr("pkg/rules/models/script_ml_v1.npz", script_bytes)
+        zf.writestr("pkg/rules/models/script_ml_v2.npz", script_bytes)
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
         zf.writestr("pkg/rules/models/LICENSE-Script-ML.txt", "GPL-3.0-or-later")
         zf.writestr("pkg/rules/models/LICENSE-RIT-PDFMal-2026.txt", "MIT")
@@ -652,7 +652,7 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
         zf.writestr(target_entry, pdf_bytes)
         zf.writestr("pkg/rules/models/pdf_struct_ml_v1.npz", pdf_struct_bytes)
         zf.writestr("pkg/rules/models/pdf_decomp_ml_v1.npz", pdf_decomp_bytes)
-        zf.writestr("pkg/rules/models/script_ml_v1.npz", script_bytes)
+        zf.writestr("pkg/rules/models/script_ml_v2.npz", script_bytes)
         zf.writestr("pkg/rules/models/LICENSE-Apache-2.0-EMBER2024.txt", "Apache-2.0")
         zf.writestr("pkg/rules/models/LICENSE-Script-ML.txt", "GPL-3.0-or-later")
         zf.writestr("pkg/rules/models/LICENSE-RIT-PDFMal-2026.txt", "MIT")
@@ -670,7 +670,7 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
         ("rules/models/pdf_ember2024_v1.npz", 1024),
         ("rules/models/pdf_struct_ml_v1.npz", 1024),
         ("rules/models/pdf_decomp_ml_v1.npz", 1024),
-        ("rules/models/script_ml_v1.npz", 1024),
+        ("rules/models/script_ml_v2.npz", 1024),
         ("rules/models/LICENSE-Apache-2.0-EMBER2024.txt", 128),
         ("rules/models/LICENSE-Script-ML.txt", 128),
         ("rules/models/LICENSE-RIT-PDFMal-2026.txt", 128),
@@ -687,7 +687,7 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
         "rules/models/pdf_ember2024_v1.npz",
         "rules/models/pdf_struct_ml_v1.npz",
         "rules/models/pdf_decomp_ml_v1.npz",
-        "rules/models/script_ml_v1.npz",
+        "rules/models/script_ml_v2.npz",
     }
 
     # 6. Oversized entry already reported via ml-model-size is not duplicated as ml-model-sha256-missing.
@@ -697,7 +697,7 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
         ("rules/models/pdf_ember2024_v1.npz", check_release._ML_MODEL_MAX_BYTES + 1),
         ("rules/models/pdf_struct_ml_v1.npz", 1024),
         ("rules/models/pdf_decomp_ml_v1.npz", 1024),
-        ("rules/models/script_ml_v1.npz", 1024),
+        ("rules/models/script_ml_v2.npz", 1024),
         ("rules/models/LICENSE-Apache-2.0-EMBER2024.txt", 128),
         ("rules/models/LICENSE-Script-ML.txt", 128),
         ("rules/models/LICENSE-RIT-PDFMal-2026.txt", 128),
@@ -710,7 +710,7 @@ def test_release_gate_ml_model_spoofed_zip_size_and_missing_sha_fail_closed(tmp_
             "pe_ember2024_v1.npz": pinned["pe_ember2024_v1.npz"],
             "pdf_struct_ml_v1.npz": pinned["pdf_struct_ml_v1.npz"],
             "pdf_decomp_ml_v1.npz": pinned["pdf_decomp_ml_v1.npz"],
-            "script_ml_v1.npz": pinned["script_ml_v1.npz"],
+            "script_ml_v2.npz": pinned["script_ml_v2.npz"],
         },
     )
     assert [f.kind for f in oversized_findings] == ["ml-model-size"]

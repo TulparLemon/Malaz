@@ -691,7 +691,7 @@ PDF_DECOMP_ML_MODEL_PATH = RULES_DIR / "models" / "pdf_decomp_ml_v1.npz"
 # Offline Script & HTML ML (Spec 024, 160-dim Pure-NumPy GBDT across 7 types).
 SCRIPT_ML_ENABLED = True
 SCRIPT_ML_INPUT_MAX_BYTES = 4 * 1024 * 1024
-SCRIPT_ML_MODEL_PATH = RULES_DIR / "models" / "script_ml_v1.npz"
+SCRIPT_ML_MODEL_PATH = RULES_DIR / "models" / "script_ml_v2.npz"
 
 ENGINE_STATUS_RULE_IDS = frozenset(
     {

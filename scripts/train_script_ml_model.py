@@ -16,7 +16,7 @@ Pipeline summary:
    and Block 1-4 (68 dims) vs Block 1-5 (160 dims) ablation study.
 5. Quantified calibration of ``(t_med, t_high)`` with per-type FPR audit & TPR
    floor check (>= 50 %).
-6. Export to ``rules/models/script_ml_v1.npz`` (<= 0.8 MiB), LightGBM-vs-NumPy
+6. Export to ``rules/models/script_ml_v2.npz`` (<= 0.8 MiB), LightGBM-vs-NumPy
    parity check (<= 1e-6), single unburned Hard-Benign holdout evaluation, and
    JSON report written to ``C:\\MalazData\\script_ml_training_report.json``.
 """
@@ -848,7 +848,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=ROOT / "rules" / "models" / "script_ml_v1.npz",
+        default=ROOT / "rules" / "models" / "script_ml_v2.npz",
         help="Output path for trained Pure-NumPy GBDT .npz model",
     )
     parser.add_argument(
