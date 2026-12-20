@@ -5,6 +5,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Securit
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-20
+
+Major offline detection and engine release featuring **5 bundled SHA-256-pinned Pure-NumPy ML models** (`pe_ember2024_v1.npz`, `pdf_ember2024_v1.npz`, `pdf_struct_ml_v1.npz`, `pdf_decomp_ml_v1.npz`, `script_ml_v2.npz`), migration from `yara-python` to Rust **`yara-x 1.22.1`**, Explorer right-click **`--quick-scan`**, 1-click offline expansion packs, and RTF hardening.
+
+### Measured Live Air-Gap Lab Results (`VM 202`, `static_only`, no AV/YARA-ext/DIE)
+- **`clean-vb100-v2-std` (`n=860` real clean files):** **`0/860` RED-FP (`0.00%`)**, `852/860` GREEN (`99.07%`), `0` unchecked, `0` new YELLOW-FP.
+- **`mb-1k-docs`:** `dev` `149/187 (79.7%) -> 154/187 (82.4%, +2.7 pp)` | blind `test` `106/128 (82.8%) -> 108/128 (84.4%, +1.6 pp)` | `0/163` RED-FP.
+- **`mb-pdfs-v2` (new `n=608`):** `dev` `300/440 (68.2%)` | blind `test` `123/168 (73.2%)` (`300` `PDF_DECOMP_ML_*` hits).
+- **`mb-1k-scripts` (out-of-sample):** `dev` `110/156 (70.5%) -> 114/156 (73.1%, +2.6 pp)` | blind `test` `104/115 (90.4%) -> 106/115 (92.2%, +1.8 pp)`.
+- **`mb-scripts-v2` (new `n=1,113`):** `dev` `588/627 (93.8%)` | blind `test` `463/486 (95.3%)` (`763` `SCRIPT_ML_*` hits).
+- **`mb-pe-d2` (new Dec-2026 PEs `n=230`):** `dev` `76/97 (78.4%)` | blind `test` `109/133 (82.0%)`.
+
 - **Offline Script & HTML ML v2 (`DET-008a`, Spec 026 data-retrain on Schema v1):** Upgraded `rules/models/script_ml_v1.npz` to `rules/models/script_ml_v2.npz` (`49,787 B` / `0.047 MiB`, `247` trees, `160` features, `6,229` nodes, SHA-256 `88836e743463e54e35dfb10576a08109d02005d184ca88e4259dc8ca023341d1`, `1,346` malware vectors = `3.42x` vs `v1`'s `393`, across `437` clusters = `2.46x` vs `v1`'s `178`, 5-fold GroupKFold CV `ROC-AUC = 0.9780 +/- 0.0225`, cal `ROC-AUC = 0.9852`, `0/479` hard-benign holdout FP). On unburned `clean_eval_v3_scripts` (`n=982`, 12 new OSS vendors), `RED` dropped `3 -> 1` (`0.10%`, 95% CP CI `[0.00%, 0.57%]`, remaining: 1 PowerShell module `b4ce13ba...ps1` combining heuristic + ML) and `SCRIPT_ML` flags dropped `5 -> 2`. 6 synthetic LOLBin golden fixtures lost redundant `SCRIPT_ML_HIGH` while staying `RED` (`60-90`, `0/164` benign drift).
 
 - **Offline Decompressed `/FlateDecode` PDF-ML (`DET-009a`, Spec 029):** Added clean-room 64-dim decompressed PDF feature extractor (`src/malaz/pipelines/pdf_decomp_ml_features.py`) with strict Bomb/DoS guards and Tri-State `NaN` completeness, pure-NumPy GBDT inference (`src/malaz/core/pdf_decomp_ml.py`), SHA-256-pinned model `rules/models/pdf_decomp_ml_v1.npz` (`30,722 B`, `180` trees, `cv_roc_auc = 0.91470`, `cv_pr_auc = 0.90749`, `0/560` OOF benign FP at `t_high`), air-gap `--extract-pdf-decomp-features` CLI (`allow_pickle=False`, 4 numeric members), single-source multi-ML anti-FP cap (`<= 35` `YELLOW`) in `core/scoring.py`, global `4.5 MiB` model budget in `check_release.py`, DE/EN/TR i18n, and **90/90 mutations** (`#87-#90`).
