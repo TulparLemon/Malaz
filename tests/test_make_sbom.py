@@ -20,7 +20,7 @@ def test_sbom_lists_runtime_components_without_paths(tmp_path):
     assert document["bomFormat"] == "CycloneDX"
     assert document["metadata"]["component"]["name"] == "Malaz"
     names = {component["name"].lower() for component in document["components"]}
-    assert {"pyside6", "pikepdf", "pefile", "yara-python"} <= names
+    assert {"pyside6", "pikepdf", "pefile", "yara-x"} <= names
     assert all(component["version"] for component in document["components"])
     # Keine privaten Pfade/Benutzernamen im Artefakt.
     assert "C:\\Users" not in text

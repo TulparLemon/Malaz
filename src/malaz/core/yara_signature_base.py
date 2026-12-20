@@ -53,20 +53,23 @@ from ..security.safe_extract import is_safe_member_name
 from .atomicwrite import replace_tree
 from .yara_engine import (
     UpdateCancelledError,
+    compile_yara_sources,
+    count_yara_source_rules,
     is_contained,
     iter_rule_files,
     read_response_bounded,
     read_zip_member_bounded,
     resolve_active_yara_feed_dir,
     resolve_writable_yara_feed_dir,
+    save_yarx,
 )
 
 try:  # optional dependency, mirrors yara_engine
-    import yara as _yara
+    import yara_x as _yara_x
 
     _HAVE_YARA = True
 except Exception:  # pragma: no cover
-    _yara = None
+    _yara_x = None  # type: ignore[assignment]
     _HAVE_YARA = False
 
 
@@ -213,7 +216,7 @@ def _compiles(content: bytes) -> bool:
     if not _HAVE_YARA:
         return True  # engine absent: file validity is checked on next load
     try:
-        _yara.compile(source=content.decode("utf-8", "replace"))
+        compile_yara_sources({"probe.yar": content.decode("utf-8", "replace")})
         return True
     except Exception:
         return False
@@ -308,23 +311,19 @@ def update_signature_base_rules(
                 name: content.decode("utf-8", "replace")
                 for name, content in staged.items()
             }
-            bundle = _yara.compile(sources=sources)
-            result.rules = _count_rules(bundle)
+            bundle = compile_yara_sources(sources, allow_includes=False, ignore_console=True)
+            result.rules = count_yara_source_rules(sources)
             # Stage the bundle next to its target and swap it in BEFORE the old
             # files are removed: a crash mid-update must never leave the feed
-            # wiped. The reverse order wiped ``bundle.yarc`` first, so a failing
-            # os.replace (target held by another process, e.g. an AV scanner)
-            # lost the whole feed — the new bundle stayed behind as
-            # ``.bundle.yarc.tmp``, which the engine's *.yarc/*.yar/*.yara
-            # globs never load.
-            temp = target_dir / ".bundle.yarc.tmp"
-            target = target_dir / "bundle.yarc"
-            bundle.save(str(temp))
+            # wiped.
+            temp = target_dir / ".bundle.yarx.tmp"
+            target = target_dir / "bundle.yarx"
+            save_yarx(bundle, temp)
             os.replace(temp, target)
             # Same guard as core.yara_update: the walk never crosses a
             # junction/reparse point, and the containment check runs again
             # right before the unlink (SEC-036).
-            for old in iter_rule_files(target_dir, (".yar", ".yara", ".yarc")):
+            for old in iter_rule_files(target_dir, (".yar", ".yara", ".yarc", ".yarx")):
                 if old == target:  # the bundle just installed
                     continue
                 if not is_contained(target_dir, old):
@@ -408,7 +407,7 @@ def describe_install() -> list[str]:
     if not target_dir.is_dir():
         lines.append("Status:      nicht installiert (keine Regel-Dateien).")
         return lines
-    bundle = target_dir / "bundle.yarc"
+    bundle = target_dir / "bundle.yarx"
     if bundle.is_file():
         stats = bundle.stat()
         stamp = datetime.datetime.fromtimestamp(stats.st_mtime).astimezone()
@@ -417,10 +416,9 @@ def describe_install() -> list[str]:
             f"Stand {stamp:%d.%m.%Y %H:%M})"
         )
         if _HAVE_YARA:
-            with suppress(Exception):
-                lines.append(f"Regeln:      {_count_rules(_yara.load(str(bundle)))} im Bundle")
+            lines.append("Regeln:      vorkompiliert (yara-x)")
         else:
-            lines.append("Regeln:      unbekannt (yara-python fehlt).")
+            lines.append("Regeln:      unbekannt (yara-x fehlt).")
     else:
         lines.append("Bundle:      fehlt.")
     sources = [p.name for p in iter_rule_files(target_dir, (".yar", ".yara"))]

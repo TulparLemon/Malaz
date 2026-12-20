@@ -140,7 +140,7 @@ function Test-OfflineExtrasIsolation {
         $feedDir = Join-Path $yaraRoot $feedSub
         if (Test-Path -LiteralPath $feedDir -PathType Container) {
             $found = @(Get-ChildItem -LiteralPath $feedDir -File -Recurse -Force -ErrorAction SilentlyContinue |
-                Where-Object { $_.Extension.ToLowerInvariant() -in @('.yarc', '.yar', '.yara') })
+                Where-Object { $_.Extension.ToLowerInvariant() -in @('.yarx', '.yarc', '.yar', '.yara') })
             foreach ($f in $found) {
                 [void]$yaraExtHits.Add($f.FullName)
             }
@@ -174,7 +174,7 @@ function Test-OfflineExtrasIsolation {
             $userFeedDir = Join-Path $userYaraRoot $feedSub
             if (Test-Path -LiteralPath $userFeedDir -PathType Container) {
                 $foundUser = @(Get-ChildItem -LiteralPath $userFeedDir -File -Recurse -Force -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Extension.ToLowerInvariant() -in @('.yarc', '.yar', '.yara') })
+                    Where-Object { $_.Extension.ToLowerInvariant() -in @('.yarx', '.yarc', '.yar', '.yara') })
                 foreach ($uf in $foundUser) {
                     [void]$yaraExtHits.Add($uf.FullName)
                 }
@@ -747,7 +747,7 @@ try {
                 }
             }
             $yFiles = @($allYaraEntries | Where-Object {
-                -not $_.PSIsContainer -and ($_.Extension.ToLowerInvariant() -in @('.yarc', '.yar', '.yara'))
+                -not $_.PSIsContainer -and ($_.Extension.ToLowerInvariant() -in @('.yarx', '.yarc', '.yar', '.yara'))
             })
             if ($yFiles.Count -eq 0) {
                 $status = 'custody_failed'

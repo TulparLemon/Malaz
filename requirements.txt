@@ -5,8 +5,8 @@ PySide6>=6.6,<7
 # Numeric / entropy
 numpy>=1.26
 
-# YARA signature engine
-yara-python>=4.5
+# YARA-X signature engine (Rust, BSD-3-Clause)
+yara-x==1.22.1
 
 # PDF pipeline. pikepdf is MPL-2.0 and replaced PyMuPDF (AGPL). Under the
 # project's own GPL-3.0-or-later either licence would be fine; pikepdf was

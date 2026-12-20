@@ -13,7 +13,7 @@ from malaz import config
 from malaz.core import yara_update
 from malaz.core.yara_engine import YaraEngine
 
-pytest.importorskip("yara")
+pytest.importorskip("yara_x")
 
 _RULE_A = b"""
 rule External_Test_Rule_A {
@@ -242,7 +242,7 @@ def test_update_builds_bundle_and_attribution(rules_dirs, monkeypatch):
     assert result.ok and result.installed == 2 and result.skipped == 0
     assert captured["url"] == config.YARA_UPDATE_URL
     # Ein vorkompiliertes Bundle statt 1.5k Einzeldateien.
-    assert (rules_dirs / "external" / "bundle.yarc").is_file()
+    assert (rules_dirs / "external" / "bundle.yarx").is_file()
     assert list((rules_dirs / "external").rglob("*.yar")) == []
     readme = rules_dirs / "external" / "README-externe-regeln.txt"
     assert "ReversingLabs" in readme.read_text(encoding="utf-8")
@@ -255,12 +255,12 @@ def test_update_builds_bundle_and_attribution(rules_dirs, monkeypatch):
 
 def test_bundle_shadows_stray_sources(rules_dirs):
     """Bundle + Quell-Datei duerfen nicht doppelt matchen."""
-    rules = yara_update._yara.compile(
-        sources={"a": _RULE_A.decode()}
-    ) if yara_update._HAVE_YARA else None
-    if rules is None:
-        pytest.skip("yara-python fehlt")
-    rules.save(str(rules_dirs / "external" / "bundle.yarc"))
+    from malaz.core.yara_engine import compile_yara_sources, save_yarx
+
+    if not yara_update._HAVE_YARA:
+        pytest.skip("yara-x fehlt")
+    rules = compile_yara_sources({"a": _RULE_A.decode()})
+    save_yarx(rules, rules_dirs / "external" / "bundle.yarx")
     (rules_dirs / "external" / "stray.yar").write_bytes(_RULE_A)
     hits = YaraEngine(rules_dir=rules_dirs).scan(b"EXTTESTAAAAMARKER")
     assert [m.rule for m in hits] == ["External_Test_Rule_A"]
@@ -274,7 +274,7 @@ def test_update_replaces_old_feed(rules_dirs, monkeypatch):
 
     assert result.ok
     assert not (rules_dirs / "external" / "alt.yar").exists()
-    assert (rules_dirs / "external" / "bundle.yarc").is_file()
+    assert (rules_dirs / "external" / "bundle.yarx").is_file()
 
 
 # -- SEC-036: Junctions duerfen nie das Regelverzeichnis verlassen ----------- #
@@ -340,7 +340,7 @@ def test_update_never_deletes_behind_a_junction(rules_dirs, tmp_path, monkeypatc
     assert result.ok
     assert victim.read_bytes() == _RULE_B
     assert not (rules_dirs / "external" / "stale.yar").exists()
-    assert (rules_dirs / "external" / "bundle.yarc").is_file()
+    assert (rules_dirs / "external" / "bundle.yarx").is_file()
 
 
 def test_engine_does_not_load_rules_through_a_junction(rules_dirs, tmp_path):
@@ -371,7 +371,7 @@ def test_failed_bundle_swap_keeps_old_feed(rules_dirs, monkeypatch):
     result = yara_update.update_external_rules()
     assert not result.ok
     assert old.read_bytes() == _RULE_B
-    assert not (rules_dirs / "external" / "bundle.yarc").exists()
+    assert not (rules_dirs / "external" / "bundle.yarx").exists()
 
 
 def test_update_skips_broken_rules(rules_dirs, monkeypatch):

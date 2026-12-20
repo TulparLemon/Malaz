@@ -8,7 +8,7 @@ Malaz is licensed under **GPL-3.0-or-later** (see [LICENSE](LICENSE)). Anyone di
 |---|---|---|
 | PySide6 / shiboken6 / Qt | LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only — conveyed under GPL-3.0 via **LGPLv3 Section 3** | Desktop GUI & PDF report rendering |
 | numpy | BSD-3-Clause (with 0BSD / MIT / Zlib / CC0-1.0 subcomponents) | Vectorized Shannon entropy & array math |
-| yara-python / YARA | Apache-2.0 | Pattern & signature matching engine |
+| yara-x (Rust, VirusTotal) | BSD-3-Clause (statically linked crates incl. `protobuf`, `wasmtime`, `regex-automata`, `bincode`) | Pattern & signature matching engine |
 | pikepdf (incl. qpdf DLLs) | MPL-2.0 | PDF object, stream, and action-graph inspection |
 | oletools | BSD | VBA, OLE, and DDE document analysis |
 | pcodedmp | GPL-3.0-or-later (`GPL`) | VBA P-code disassembler (via `oletools`) |
@@ -75,7 +75,7 @@ The table below matches the machine-readable CycloneDX 1.5 SBOM (`sbom.json`, ge
 | win_unicode_console | 0.5 | MIT |
 | XLMMacroDeobfuscator | 0.2.7 | Apache License 2.0 |
 | xlrd2 | 1.3.4 | Apache License 2.0 |
-| yara-python | 4.5.4 | Apache 2.0 |
+| yara-x | 1.22.1 | BSD-3-Clause |
 | zxing-cpp | 3.2.0 | Apache-2.0 |
 
 ### GPLv3 Source Obligation & LGPLv3 Section 3 Notice for Qt / PySide6
