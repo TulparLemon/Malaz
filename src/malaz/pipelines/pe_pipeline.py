@@ -40,7 +40,7 @@ from .. import config
 from ..analysis.capa import CapaResult, CapaScanner, _capa_disabled_hint
 from ..analysis.die import DieScanner, finding_risk
 from ..core.entropy import shannon_entropy
-from ..core.pe_ml import PeMlModelError, get_pe_ml_model
+from ..core.pe_ml import PeMlModelError, get_pe_ml_model, resolve_pe_ml_thresholds
 from ..core.pe_ml_features import extract_pe_ml_features
 from ..core.strings_extract import SectionSpan, StringsResult, extract_strings
 from ..core.suspicious_tokens import (
@@ -987,30 +987,32 @@ class PePipeline(Pipeline):
                 )
             ]
 
-        if prob >= model.t_high:
+        t_med, t_high, arch = resolve_pe_ml_thresholds(ctx.data, model)
+        arch_tag = f", {arch}" if arch != "global" else ""
+        if prob >= t_high:
             return [
                 self._indicator(
                     "PE_ML_HIGH",
                     "Offline-PE-ML: Hoher Malware-Verdacht",
                     detail=(
-                        f"Offline-PE-ML-Modell (EMBER2024) meldet hohe "
-                        f"Malware-Wahrscheinlichkeit ({prob * 100:.1f} %, "
-                        f"Schwelle {model.t_high * 100:.1f} %)."
+                        f"Offline-PE-ML-Modell (EMBER2024{arch_tag}) meldet hohe "
+                        f"Malware-Wahrscheinlichkeit ({prob * 100:.2f} %, "
+                        f"Schwelle {t_high * 100:.2f} %)."
                     ),
                     severity=Severity.MEDIUM,
                     category=CAT_STRUCTURE,
                     weight=25,
                 )
             ]
-        if prob >= model.t_med:
+        if prob >= t_med:
             return [
                 self._indicator(
                     "PE_ML_SUSPICIOUS",
                     "Offline-PE-ML: Auffälliges PE-Muster",
                     detail=(
-                        f"Offline-PE-ML-Modell (EMBER2024) meldet auffällige "
-                        f"Struktur-/Import-Merkmale ({prob * 100:.1f} %, "
-                        f"Schwelle {model.t_med * 100:.1f} %)."
+                        f"Offline-PE-ML-Modell (EMBER2024{arch_tag}) meldet auffällige "
+                        f"Struktur-/Import-Merkmale ({prob * 100:.2f} %, "
+                        f"Schwelle {t_med * 100:.2f} %)."
                     ),
                     severity=Severity.LOW,
                     category=CAT_STRUCTURE,
