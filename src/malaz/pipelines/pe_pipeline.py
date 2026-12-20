@@ -996,7 +996,7 @@ class PePipeline(Pipeline):
                     "Offline-PE-ML: Hoher Malware-Verdacht",
                     detail=(
                         f"Offline-PE-ML-Modell (EMBER2024{arch_tag}) meldet hohe "
-                        f"Malware-Wahrscheinlichkeit ({prob * 100:.1f} %, "
+                        f"Malware-Wahrscheinlichkeit ({prob * 100:.2f} %, "
                         f"Schwelle {t_high * 100:.2f} %)."
                     ),
                     severity=Severity.MEDIUM,
@@ -1011,7 +1011,7 @@ class PePipeline(Pipeline):
                     "Offline-PE-ML: Auffälliges PE-Muster",
                     detail=(
                         f"Offline-PE-ML-Modell (EMBER2024{arch_tag}) meldet auffällige "
-                        f"Struktur-/Import-Merkmale ({prob * 100:.1f} %, "
+                        f"Struktur-/Import-Merkmale ({prob * 100:.2f} %, "
                         f"Schwelle {t_med * 100:.2f} %)."
                     ),
                     severity=Severity.LOW,

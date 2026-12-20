@@ -107,10 +107,12 @@ PE_ML_PER_ARCH_THRESHOLDS: dict[str, tuple[float, float]] = {
 
 
 def _rva_to_file_offset(
-    data: bytes, sec_off: int, num_sections: int, rva: int
+    data: bytes, sec_off: int, num_sections: int, rva: int, need_bytes: int = 1
 ) -> int | None:
-    """Resolve an RVA to a raw file offset using at most 256 section headers."""
+    """Resolve an RVA to a raw file offset bounded by section raw_size and EOF."""
     n = len(data)
+    if need_bytes <= 0:
+        return None
     limit = min(num_sections, 256)
     for idx in range(limit):
         entry = sec_off + idx * 40
@@ -125,25 +127,34 @@ def _rva_to_file_offset(
             continue
         if virt_addr <= rva < virt_addr + span:
             rel = rva - virt_addr
-            if rel >= raw_size:
+            if rel + need_bytes > raw_size:
                 return None
             file_off = raw_ptr + rel
-            return file_off if 0 <= file_off <= n else None
+            return file_off if file_off >= 0 and file_off + need_bytes <= n else None
     return None
 
 
 def _has_valid_cor20_header(
     data: bytes, sec_off: int, num_sections: int, clr_rva: int, clr_size: int
 ) -> bool:
-    """Return True iff COM_DESCRIPTOR points to a backed IMAGE_COR20_HEADER."""
+    """Return True iff COM_DESCRIPTOR points to a backed COR20 + BSJB metadata."""
     if clr_rva <= 0 or clr_size < 72:
         return False
-    file_off = _rva_to_file_offset(data, sec_off, num_sections, clr_rva)
-    if file_off is None or file_off + 72 > len(data):
+    file_off = _rva_to_file_offset(data, sec_off, num_sections, clr_rva, need_bytes=72)
+    if file_off is None:
         return False
     cb = struct.unpack_from("<I", data, file_off)[0]
     metadata_rva, metadata_size = struct.unpack_from("<II", data, file_off + 8)
-    return cb >= 72 and metadata_rva > 0 and metadata_size > 0
+    # ECMA-335 II.25.3.3: IMAGE_COR20_HEADER.cb is exactly 72 bytes; II.24.2.1:
+    # metadata root starts with "BSJB" and requires at least 16 bytes.
+    if cb != 72 or metadata_rva <= 0 or metadata_size < 16:
+        return False
+    meta_off = _rva_to_file_offset(
+        data, sec_off, num_sections, metadata_rva, need_bytes=16
+    )
+    if meta_off is None:
+        return False
+    return data[meta_off : meta_off + 4] == b"BSJB"
 
 
 def detect_pe_arch(data: bytes) -> str:

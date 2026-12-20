@@ -735,6 +735,8 @@ def _make_stub_pe(
     sec_data = bytearray(sec_raw_size)
     struct.pack_into("<I", sec_data, 0, cor20_cb)
     struct.pack_into("<II", sec_data, 8, cor20_meta_rva, cor20_meta_size)
+    if cor20_meta_rva >= sec_rva and cor20_meta_rva - sec_rva + 16 <= sec_raw_size:
+        sec_data[cor20_meta_rva - sec_rva : cor20_meta_rva - sec_rva + 4] = b"BSJB"
     return header + bytes(sec_data)
 
 
@@ -785,6 +787,30 @@ def test_detect_pe_arch_and_bounds() -> None:
     # Short clr_size < 72 or clr_rva == 0 -> stays native Win32
     assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=71)) == "Win32"
     assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, clr_rva=0, clr_size=72)) == "Win32"
+
+    # R2-M1: forged DataDirectory[14] pointing at native x86 opcodes (cb=0x83EC8B55, no BSJB)
+    native_opcodes_pe = bytearray(
+        _make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=72, with_backed_cor20=True)
+    )
+    native_opcodes_pe[0x200 : 0x200 + 16] = bytes.fromhex(
+        "558BEC83EC205356578B450885C07410"
+    )
+    assert detect_pe_arch(bytes(native_opcodes_pe)) == "Win32"
+
+    # R2-M1: COR20 header with cb==72 and valid metadata RVA/size, but missing BSJB magic -> Win32
+    no_bsjb_pe = bytearray(
+        _make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=72, with_backed_cor20=True)
+    )
+    no_bsjb_pe[0x300:0x304] = b"XXXX"
+    assert detect_pe_arch(bytes(no_bsjb_pe)) == "Win32"
+
+    # R2-M1: clr_rva near end of section where rel + 72 > raw_size -> stays Win32
+    assert (
+        detect_pe_arch(
+            _make_stub_pe(0x014C, magic=0x010B, clr_rva=0x21D0, clr_size=72, with_backed_cor20=True)
+        )
+        == "Win32"
+    )
 
     # N1: magic/machine mismatch fails closed to unknown
     assert detect_pe_arch(_make_stub_pe(0x8664, magic=0x010B)) == "unknown"
