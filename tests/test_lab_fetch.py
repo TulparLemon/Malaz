@@ -636,3 +636,282 @@ def test_proxy_connect_request_and_403_fail_closed(tmp_path, monkeypatch):
     )
     assert list(out_dir.rglob("*.zip")) == []
     assert list(out_dir.rglob("*.part")) == []
+
+
+def test_load_exclude_hashes_formats_and_fail_closed(tmp_path: Path) -> None:
+    """load_exclude_hashes parses text/JSON formats and fails closed on bad inputs."""
+    sha_a = "a" * 64
+    sha_b = "b" * 64
+    sha_c = "c" * 64
+
+    txt_file = tmp_path / "exclude.txt"
+    txt_file.write_text(f"# comment\n{sha_a.upper()}  # inline\n\n{sha_b}\n", encoding="utf-8")
+    assert lab_fetch.load_exclude_hashes(txt_file) == frozenset({sha_a, sha_b})
+
+    fmap = tmp_path / "family_map.json"
+    fmap.write_text(json.dumps({sha_a: "AgentTesla", sha_c: "Gozi", "bad": "ignored"}), encoding="utf-8")
+    assert lab_fetch.load_exclude_hashes(fmap) == frozenset({sha_a, sha_c})
+
+    summ = tmp_path / "fetch_summary.json"
+    summ.write_text(json.dumps({"downloaded_sha256": [sha_b, "not-a-hash"]}), encoding="utf-8")
+    assert lab_fetch.load_exclude_hashes(summ) == frozenset({sha_b})
+
+    man = tmp_path / "manifest.json"
+    man.write_text(json.dumps({"samples": [{"sha256": sha_a}, {"sha256": sha_c}]}), encoding="utf-8")
+    assert lab_fetch.load_exclude_hashes(man) == frozenset({sha_a, sha_c})
+
+    arr = tmp_path / "list.json"
+    arr.write_text(json.dumps([sha_a, {"sha256": sha_b}]), encoding="utf-8")
+    assert lab_fetch.load_exclude_hashes(arr) == frozenset({sha_a, sha_b})
+
+    # Fail-closed checks
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(tmp_path / "missing.txt")
+
+    bad_line = tmp_path / "bad.txt"
+    bad_line.write_text("not-a-sha256\n", encoding="utf-8")
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(bad_line)
+
+    nul_file = tmp_path / "nul.txt"
+    nul_file.write_bytes(sha_a.encode("ascii") + b"\x00\n")
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(nul_file)
+
+
+def test_fetch_samples_skips_excluded_hashes_and_fetches_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Excluded hashes must be skipped before download so max_total fills with new files."""
+    sha_old = "1" * 64
+    sha_new = "2" * 64
+    queried: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes, headers: dict[str, str] | None = None) -> None:
+            self._buf = body
+            self._pos = 0
+            self.status = 200
+            self._headers = headers or {}
+
+        def getheader(self, name: str) -> str | None:
+            return self._headers.get(name)
+
+        def read(self, n: int = -1) -> bytes:
+            if self._pos >= len(self._buf):
+                return b""
+            chunk = self._buf[self._pos :] if n < 0 else self._buf[self._pos : self._pos + n]
+            self._pos += len(chunk)
+            return chunk
+
+        def close(self) -> None:
+            return None
+
+    class _FakeConn:
+        def close(self) -> None:
+            return None
+
+    def _fake_post(_host, _port, _path, form, **_kw):
+        q = form["query"]
+        if q == "get_file_type":
+            assert form["limit"] == "10"
+            body = json.dumps(
+                {
+                    "query_status": "ok",
+                    "data": [
+                        {"sha256_hash": sha_old, "signature": "OldFam"},
+                        {"sha256_hash": sha_new, "signature": "NewFam"},
+                    ],
+                }
+            ).encode("utf-8")
+            return _FakeConn(), _FakeResp(body)
+        queried.append(form["sha256_hash"])
+        zbytes = b"PK\x03\x04fakezip"
+        return _FakeConn(), _FakeResp(zbytes, {"Content-Length": str(len(zbytes))})
+
+    monkeypatch.setattr(lab_fetch, "_post_form_open", _fake_post)
+    out = tmp_path / "lab_out"
+    summary = lab_fetch.fetch_samples(
+        out_dir=out,
+        file_types=["js"],
+        api_key="dummykey1234",
+        per_type=10,
+        max_total=1,
+        exclude_hashes=frozenset({sha_old}),
+    )
+    assert summary["skipped_excluded"] == 1
+    assert summary["downloaded"] == 1
+    assert summary["downloaded_sha256"] == [sha_new]
+    assert queried == [sha_new]
+    assert (out / "zips" / f"{sha_new}.zip").is_file()
+    assert not (out / "zips" / f"{sha_old}.zip").exists()
+
+
+def test_load_exclude_hashes_extra_edge_and_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover F1-F5: Ctrl-Z binary read, bad JSON/types/UTF-8, RecursionError, caps, dir."""
+    sha_a = "a" * 64
+    sha_b = "b" * 64
+
+    # F1: Ctrl-Z (0x1A) must NOT truncate read on Windows
+    ctrl_z = tmp_path / "ctrlz.txt"
+    ctrl_z.write_bytes(f"{sha_a}\x1a\n{sha_b}\n".encode("ascii"))
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(ctrl_z)
+
+    # F2: non-list downloaded_sha256 / samples must fail closed
+    for bad_key in ("downloaded_sha256", "samples"):
+        bad_struct = tmp_path / f"bad_{bad_key}.json"
+        bad_struct.write_text(json.dumps({bad_key: "not-a-list"}), encoding="utf-8")
+        with pytest.raises(lab_fetch.FetchConfigError):
+            lab_fetch.load_exclude_hashes(bad_struct)
+
+    # Broken JSON, scalar JSON, deep nesting (RecursionError), invalid UTF-8, directory
+    broken = tmp_path / "broken.json"
+    broken.write_text("{broken", encoding="utf-8")
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(broken)
+
+    scalar = tmp_path / "scalar.json"
+    scalar.write_text("42", encoding="utf-8")
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(scalar)
+
+    deep = tmp_path / "deep.json"
+    deep.write_text("[1]", encoding="utf-8")
+    orig_loads = json.loads
+
+    def _raise_rec(_s: str) -> object:
+        raise RecursionError("max recursion depth exceeded")
+
+    monkeypatch.setattr(json, "loads", _raise_rec)
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(deep)
+    monkeypatch.setattr(json, "loads", orig_loads)
+
+    bad_utf8 = tmp_path / "bad_utf8.txt"
+    bad_utf8.write_bytes(b"\xff\xfe" + sha_a.encode("ascii"))
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(bad_utf8)
+
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(tmp_path)
+
+    # F5: 64-digit JSON integer must NOT be coerced into a SHA-256 hash
+    int_json = tmp_path / "int_list.json"
+    int_json.write_text(f"[{10**63}]", encoding="utf-8")
+    assert lab_fetch.load_exclude_hashes(int_json) == frozenset()
+
+    # Caps via monkeypatch
+    monkeypatch.setattr(lab_fetch, "MAX_EXCLUDE_FILE_BYTES", 32)
+    too_big = tmp_path / "big.txt"
+    too_big.write_text(sha_a + "\n", encoding="utf-8")
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(too_big)
+
+    monkeypatch.setattr(lab_fetch, "MAX_EXCLUDE_FILE_BYTES", 16 * 1024 * 1024)
+    monkeypatch.setattr(lab_fetch, "MAX_EXCLUDE_HASHES", 1)
+    too_many = tmp_path / "many.txt"
+    too_many.write_text(f"{sha_a}\n{sha_b}\n", encoding="utf-8")
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(too_many)
+
+
+def test_fetch_samples_per_type_bounds_and_cli_exclude(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify MAX_PER_TYPE=1000 allowed, 1001 rejected, and main() CLI wiring."""
+    sha_old = "3" * 64
+    sha_new = "4" * 64
+
+    class _FakeResp:
+        def __init__(self, body: bytes, headers: dict[str, str] | None = None) -> None:
+            self._buf = body
+            self._pos = 0
+            self.status = 200
+            self._headers = headers or {}
+
+        def getheader(self, name: str) -> str | None:
+            return self._headers.get(name)
+
+        def read(self, n: int = -1) -> bytes:
+            if self._pos >= len(self._buf):
+                return b""
+            chunk = self._buf[self._pos :] if n < 0 else self._buf[self._pos : self._pos + n]
+            self._pos += len(chunk)
+            return chunk
+
+        def close(self) -> None:
+            return None
+
+    class _FakeConn:
+        def close(self) -> None:
+            return None
+
+    def _fake_post(_host, _port, _path, form, **_kw):
+        if form["query"] == "get_file_type":
+            body = json.dumps(
+                {
+                    "query_status": "ok",
+                    "data": [
+                        {"sha256_hash": sha_old, "signature": "FamA"},
+                        {"sha256_hash": sha_new, "signature": "FamB"},
+                    ],
+                }
+            ).encode("utf-8")
+            return _FakeConn(), _FakeResp(body)
+        zbytes = b"PK\x03\x04zipdata"
+        return _FakeConn(), _FakeResp(zbytes, {"Content-Length": str(len(zbytes))})
+
+    monkeypatch.setattr(lab_fetch, "_post_form_open", _fake_post)
+    out = tmp_path / "out_bounds"
+    # 1000 allowed
+    summary = lab_fetch.fetch_samples(
+        out_dir=out,
+        file_types=["js"],
+        api_key="dummykey1234",
+        per_type=1000,
+        max_total=1,
+        exclude_hashes=frozenset({sha_old}),
+    )
+    assert summary["skipped_excluded"] == 1
+    assert summary["downloaded"] == 1
+    # 1001 rejected
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.fetch_samples(
+            out_dir=out,
+            file_types=["js"],
+            api_key="dummykey1234",
+            per_type=1001,
+            max_total=1,
+        )
+
+    # main() CLI integration
+    key_file = tmp_path / "api.key"
+    key_file.write_text("dummykey1234\n", encoding="utf-8")
+    excl_file = tmp_path / "excl.txt"
+    excl_file.write_text(f"{sha_old}\n", encoding="utf-8")
+    cli_out = tmp_path / "cli_out"
+    monkeypatch.setenv("MALAZ_LAB_FETCH_CONFIRM", "1")
+    monkeypatch.setattr(lab_fetch, "load_api_key", lambda _p: "dummykey1234")
+    rc = lab_fetch.main(
+        [
+            "--out-dir",
+            str(cli_out),
+            "--file-types",
+            "js",
+            "--api-key-file",
+            str(key_file),
+            "--per-type",
+            "1000",
+            "--max-total",
+            "1",
+            "--exclude-hashes-file",
+            str(excl_file),
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "skipped_excluded=1" in captured.out
+    assert "downloaded=1" in captured.out

@@ -91,7 +91,9 @@ ALLOWED_FILE_TYPES: frozenset[str] = frozenset(
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_ZIP_BYTES = 64 * 1024 * 1024
 STREAM_CHUNK_BYTES = 64 * 1024
-MAX_PER_TYPE = 100
+MAX_PER_TYPE = 1000
+MAX_EXCLUDE_FILE_BYTES = 16 * 1024 * 1024
+MAX_EXCLUDE_HASHES = 200_000
 MAX_TOTAL_HARD_CAP = 500
 MAX_RATE_LIMIT_RETRIES = 2
 MAX_RETRY_AFTER_SECONDS = 5.0
@@ -505,6 +507,103 @@ def _is_existing_valid_zip(path: Path) -> bool:
         return False
 
 
+def load_exclude_hashes(path: Path) -> frozenset[str]:
+    """Load lowercase 64-hex SHA-256 exclusion hashes from text or JSON.
+
+    Accepts either plain text (one SHA-256 per line, ``#`` comments allowed) or
+    JSON (a list of hashes, a ``family_map.json``-style dict, or a manifest/summary
+    dict containing ``downloaded_sha256`` or ``samples[].sha256``). Fails closed
+    on symlinks/reparse points, oversize files, NUL bytes, or malformed JSON.
+    """
+    if not os.path.lexists(str(path)):
+        raise FetchConfigError(f"--exclude-hashes-file does not exist: {path}")
+    if _is_reparse_or_symlink(path) or not path.is_file():
+        raise FetchConfigError(f"--exclude-hashes-file is not a regular file: {path}")
+    try:
+        st = os.lstat(str(path))
+    except OSError as exc:
+        raise FetchConfigError(f"cannot stat --exclude-hashes-file: {exc}") from exc
+    if st.st_size > MAX_EXCLUDE_FILE_BYTES:
+        raise FetchConfigError(
+            f"--exclude-hashes-file exceeds {MAX_EXCLUDE_FILE_BYTES}-byte cap"
+        )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(str(path), flags)
+        with os.fdopen(fd, "rb") as fh:
+            raw_bytes = fh.read(MAX_EXCLUDE_FILE_BYTES + 1)
+    except OSError as exc:
+        raise FetchConfigError(f"cannot read --exclude-hashes-file: {exc}") from exc
+    if len(raw_bytes) > MAX_EXCLUDE_FILE_BYTES:
+        raise FetchConfigError(
+            f"--exclude-hashes-file exceeds {MAX_EXCLUDE_FILE_BYTES}-byte cap"
+        )
+    if b"\x00" in raw_bytes:
+        raise FetchConfigError("--exclude-hashes-file contains NUL byte")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FetchConfigError(f"--exclude-hashes-file is not valid UTF-8: {exc}") from exc
+
+    hashes: set[str] = set()
+
+    def _add(raw_val: object) -> None:
+        if not isinstance(raw_val, str):
+            return
+        hs = raw_val.strip().lower()
+        if _SHA256_RE.fullmatch(hs):
+            hashes.add(hs)
+            if len(hashes) > MAX_EXCLUDE_HASHES:
+                raise FetchConfigError(
+                    f"--exclude-hashes-file exceeds {MAX_EXCLUDE_HASHES} hashes"
+                )
+
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            doc = json.loads(text)
+        except (ValueError, RecursionError) as exc:
+            raise FetchConfigError(f"invalid JSON in --exclude-hashes-file: {exc}") from exc
+        if isinstance(doc, list):
+            for item in doc:
+                if isinstance(item, str):
+                    _add(item)
+                elif isinstance(item, dict) and "sha256" in item:
+                    _add(item["sha256"])
+        elif isinstance(doc, dict):
+            if "downloaded_sha256" in doc:
+                if not isinstance(doc["downloaded_sha256"], list):
+                    raise FetchConfigError(
+                        "--exclude-hashes-file 'downloaded_sha256' must be a JSON array"
+                    )
+                for item in doc["downloaded_sha256"]:
+                    _add(item)
+            elif "samples" in doc:
+                if not isinstance(doc["samples"], list):
+                    raise FetchConfigError(
+                        "--exclude-hashes-file 'samples' must be a JSON array"
+                    )
+                for item in doc["samples"]:
+                    if isinstance(item, dict) and "sha256" in item:
+                        _add(item["sha256"])
+            else:
+                for k in doc:
+                    _add(k)
+        else:
+            raise FetchConfigError("--exclude-hashes-file JSON must be an object or array")
+    else:
+        for line in text.splitlines():
+            clean = line.split("#", 1)[0].strip().lower()
+            if not clean:
+                continue
+            if not _SHA256_RE.fullmatch(clean):
+                raise FetchConfigError(
+                    f"invalid SHA-256 line in --exclude-hashes-file: {clean[:32]!r}"
+                )
+            _add(clean)
+    return frozenset(hashes)
+
+
 def fetch_samples(
     *,
     out_dir: Path,
@@ -518,6 +617,7 @@ def fetch_samples(
     proxy_url: str | None = None,
     max_json_bytes: int = MAX_JSON_BYTES,
     max_zip_bytes: int = MAX_ZIP_BYTES,
+    exclude_hashes: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Query MalwareBazaar by file type and download password-protected ZIPs."""
     host, port, path = validate_api_url(api_url)
@@ -544,6 +644,7 @@ def fetch_samples(
     candidates: list[tuple[str, str]] = []
     seen_hashes: set[str] = set()
     skipped_invalid_hash = 0
+    skipped_excluded = 0
 
     for ftype in file_types:
         if len(candidates) >= max_total:
@@ -588,6 +689,9 @@ def fetch_samples(
             if raw_sha in seen_hashes:
                 continue
             seen_hashes.add(raw_sha)
+            if raw_sha in exclude_hashes:
+                skipped_excluded += 1
+                continue
             # Drop every free-text field (file_name, tags, comment, vendor_intel, ...).
             fam = sanitize_family(row.get("signature"))
             candidates.append((raw_sha, fam))
@@ -654,6 +758,7 @@ def fetch_samples(
         "candidates_seen": len(candidates),
         "downloaded": len(downloaded_sha256),
         "skipped_existing": skipped_existing,
+        "skipped_excluded": skipped_excluded,
         "skipped_not_zip": skipped_not_zip,
         "skipped_oversize": skipped_oversize,
         "skipped_truncated": skipped_truncated,
@@ -682,7 +787,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         required=True,
         help="Path to MalwareBazaar Auth-Key file (POSIX 0600/0400)",
     )
-    ap.add_argument("--per-type", type=int, default=10, help="Max query limit per file type (1..100)")
+    ap.add_argument("--per-type", type=int, default=10, help="Max query limit per file type (1..1000)")
+    ap.add_argument(
+        "--exclude-hashes-file",
+        type=Path,
+        default=None,
+        help="Optional UTF-8 text or JSON file of 64-hex SHA-256 hashes to skip",
+    )
     ap.add_argument("--max-total", type=int, default=50, help="Max total samples per run (1..500)")
     ap.add_argument(
         "--timeout",
@@ -712,6 +823,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         file_types = parse_file_types(args.file_types)
         api_key = load_api_key(args.api_key_file)
+        exclude_hashes = (
+            load_exclude_hashes(args.exclude_hashes_file)
+            if args.exclude_hashes_file is not None
+            else frozenset()
+        )
         summary = fetch_samples(
             out_dir=args.out_dir,
             file_types=file_types,
@@ -722,6 +838,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=args.timeout,
             ca_cert=args.ca_cert,
             proxy_url=args.proxy_url,
+            exclude_hashes=exclude_hashes,
         )
     except FetchConfigError as exc:
         print(f"FEHLER: {exc}", file=sys.stderr)
@@ -733,6 +850,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"Fetch OK: downloaded={summary['downloaded']}, "
         f"skipped_existing={summary['skipped_existing']}, "
+        f"skipped_excluded={summary['skipped_excluded']}, "
         f"skipped_not_zip={summary['skipped_not_zip']}, "
         f"skipped_oversize={summary['skipped_oversize']}, "
         f"skipped_truncated={summary['skipped_truncated']}"
