@@ -16,7 +16,7 @@ cyclonedx-python-lib==11.12.0
 defusedxml==0.7.1
 easygui==0.98.3
 et_xmlfile==2.0.0
-filelock==4.2.6
+filelock==4.7.0
 hypothesis==6.170.14
 idna==3.20
 iniconfig==2.3.1
