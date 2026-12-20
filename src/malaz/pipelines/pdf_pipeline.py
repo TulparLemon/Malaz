@@ -23,6 +23,7 @@ from contextlib import suppress
 from pathlib import PurePosixPath
 
 from .. import config
+from ..core.pdf_decomp_ml import PDF_DECOMP_ML_DEADLINE_SECONDS, score_pdf_decomp_features
 from ..core.pdf_ml import PDF_ML_DEADLINE_SECONDS, score_pdf_bytes
 from ..core.pdf_struct_ml import PDF_STRUCT_ML_DEADLINE_SECONDS, score_pdf_struct_bytes
 from ..core.risky_types import RISKY_SUFFIXES
@@ -36,6 +37,7 @@ from ..models import (
 )
 from . import pdf_qr
 from .base import Pipeline
+from .pdf_decomp_ml_features import extract_pdf_decomp_features
 from .pdf_javascript import (
     _PDF_JS_COMMON as _PDF_JS_COMMON,
 )
@@ -72,6 +74,12 @@ from .pdf_streams import (
     read_pdf_text_value,
     read_stream_bounded,
     warn_is_bomb,
+)
+from .pdf_streams import (
+    _farbe_ist_weiss as _farbe_ist_weiss,
+)
+from .pdf_streams import (
+    has_white_fill_text as _hat_weissen_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -214,103 +222,6 @@ def _embedded_name_for_suffix(name: str) -> str:
     return base.rstrip(". ")
 
 
-_ZAHL = rb"(?:\d+(?:\.\d*)?|\.\d+)"
-# Fill-colour operators: ``g`` (1 operand), ``rg``/``sc``/``scn`` (1-4) and
-# ``k`` (4, CMYK). Bounded to four operands so the pattern cannot scan a long
-# run of numbers; the operator decides how many are actually valid.
-_FARB_OP = re.compile(
-    rb"(?<![\w.])("
-    + _ZAHL
-    + rb"(?:\s+"
-    + _ZAHL
-    + rb"){0,3})\s+(rg|sc|scn|g|k)\b"
-)
-_TEXT_OP = re.compile(
-    rb"(?:\((?:[^()\\]|\\.)*\)\s*Tj|\[(?:[^\]\\]|\\.)*\]\s*TJ)"
-)
-# One token of a content stream. Strings, hex strings, arrays and comments are
-# recognised as a WHOLE so their payload can never be mistaken for an operator:
-# without this, a literal ``(0 0 0 rg)`` before a white ``Tj`` reset the colour
-# state and hid exactly the invisible text this heuristic looks for.
-_PDF_TOKEN = re.compile(
-    rb"\((?:[^()\\]|\\.)*\)"
-    rb"|<[0-9A-Fa-f\s]*>"
-    rb"|\[(?:[^\[\]\\]|\\.)*\]"
-    rb"|%[^\r\n]*"
-    rb"|\S+"
-)
-
-
-def _farbe_ist_weiss(operator: bytes, werte: list[float]) -> bool:
-    """Does this fill-colour operator paint WHITE?
-
-    ``g``/``rg`` are additive (1.0 = full), ``k`` (CMYK) is subtractive
-    (0/0/0/0 = white paper). ``sc``/``scn`` depend on the current colour
-    space; the operand count is the only local hint, so 1 = Gray, 3 = RGB,
-    4 = CMYK. A malformed operand count is never white: an operator we cannot
-    read must not preserve an older white state.
-    """
-    if operator == b"g":
-        return len(werte) == 1 and werte[0] >= 0.999
-    if operator == b"rg":
-        return len(werte) == 3 and all(w >= 0.999 for w in werte)
-    if operator == b"k":
-        return len(werte) == 4 and all(w <= 0.001 for w in werte)
-    if operator in (b"sc", b"scn"):
-        if len(werte) == 1:
-            return werte[0] >= 0.999
-        if len(werte) == 3:
-            return all(w >= 0.999 for w in werte)
-        if len(werte) == 4:
-            return all(w <= 0.001 for w in werte)
-    return False
-
-
-def _hat_weissen_text(inhalt: bytes) -> bool:
-    """Wird Text MIT weisser Fuellung gezeichnet — also unsichtbar?
-
-    Die richtige Frage ist nicht "kommt Weiss irgendwo vor und Text irgendwo
-    auch" (das trifft jedes Formular mit weissem Eingabefeld), sondern: ist
-    der LETZTE Farboperator vor einem Textoperator weiss?
-
-    Die erste Fassung dieser Verschaerfung verlangte, dass zwischen Fuellung
-    und Text KEIN Buchstabe steht — und brach damit den echten Fall: in einem
-    Inhaltstrom steht dort immer ``BT /F1 12 Tf``. Gemessen am Fixture
-    color_on_color.pdf (``1 1 1 rg BT /F1 12 Tf (geheim) Tj ET``), das die
-    Regel danach nicht mehr ausloeste. Der Rahmen ist deshalb nicht "keine
-    Buchstaben", sondern "kein weiterer Farboperator dazwischen".
-
-    BUG-022: the old operator table only matched values starting with ``1``,
-    so ``0 0 0 rg`` / ``0 g`` / ``0 0 0 0 k`` never RESET the white state —
-    white text after a reset stayed "white" (false positive), and a later
-    black-only stream inherited the old white flag. Every fill-colour
-    operator now updates the state, including the black/CMYK-white ones.
-    """
-    letzte_farbe_weiss = False
-    pos = 0
-    while pos < len(inhalt):
-        treffer = _PDF_TOKEN.search(inhalt, pos)
-        if treffer is None:
-            break
-        start = treffer.start()
-        # Text operators start with a string/array token; check them BEFORE
-        # the payload skip, or a literal ``(geheim) Tj`` would never be seen.
-        if letzte_farbe_weiss and _TEXT_OP.match(inhalt, start):
-            return True
-        token = treffer.group()
-        if token[:1] == b"%":
-            pos = treffer.end()
-            continue
-        farbe = _FARB_OP.match(inhalt, start)
-        if farbe is not None:
-            werte = [float(w) for w in farbe.group(1).split()]
-            letzte_farbe_weiss = _farbe_ist_weiss(farbe.group(2), werte)
-            # Consume the whole operator: matching again at its second
-            # operand would read a truncated (and thus black) sequence.
-            pos = farbe.end()
-            continue
-        pos = treffer.end()
-    return False
 
 
 _OBF_CACHE: dict[bytes, re.Pattern] = {}
@@ -373,12 +284,26 @@ class PdfPipeline(Pipeline):
         if enc_indicator is not None:
             indicators.append(enc_indicator)
 
+        prior_pdf_ml_weight = sum(
+            i.weight
+            for i in indicators
+            if i.rule_id
+            in ("PDF_ML_HIGH", "PDF_ML_SUSPICIOUS", "PDF_STRUCT_ML_HIGH", "PDF_STRUCT_ML_SUSPICIOUS")
+            and i.weight is not None
+        )
         try:
             if pdf is not None:
                 indicators.extend(self._structure_scan(ctx, pdf))
                 indicators.extend(pdf_qr.scan_pdf_qr(pdf))
                 indicators.extend(self._javascript_scan(ctx, pdf))
                 indicators.extend(self._layout_forensics(ctx, pdf))
+                indicators.extend(
+                    self._pdf_decomp_ml(ctx, pdf=pdf, prior_ml_weight=prior_pdf_ml_weight)
+                )
+            elif config.PDF_DECOMP_ML_ENABLED:
+                indicators.extend(
+                    self._pdf_decomp_ml(ctx, pdf=None, prior_ml_weight=prior_pdf_ml_weight)
+                )
         finally:
             if pdf is not None:
                 with suppress(Exception):
@@ -793,6 +718,164 @@ class PdfPipeline(Pipeline):
                 )
             ]
         return []
+
+    # -- stage 1d: offline decompressed /FlateDecode PDF-ML (Spec 029) ----- #
+
+    def _pdf_decomp_ml(
+        self,
+        ctx: AnalysisContext,
+        *,
+        pdf=None,
+        prior_ml_weight: int = 0,
+    ) -> list[Indicator]:
+        if not config.PDF_DECOMP_ML_ENABLED:
+            return []
+
+        data = ctx.data
+        if (
+            len(data) == 0
+            or len(data) < ctx.size
+            or len(data) > config.PDF_ML_INPUT_MAX_BYTES
+        ):
+            return [
+                self._indicator(
+                    "PDF_DECOMP_ML_SKIPPED",
+                    "Offline-PDF-Dekompressions-ML übersprungen",
+                    detail=(
+                        "Offline-PDF-Dekompressions-ML wurde uebersprungen (leere, gekuerzte oder zu "
+                        f"grosse PDF-Datei: {ctx.size} Bytes; Limit "
+                        f"{config.PDF_ML_INPUT_MAX_BYTES} Bytes)."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        now = time.monotonic()
+        if ctx.deadline is not None:
+            if now >= ctx.deadline:
+                return [
+                    self._indicator(
+                        "PDF_DECOMP_ML_SKIPPED",
+                        "Offline-PDF-Dekompressions-ML übersprungen",
+                        detail="Offline-PDF-Dekompressions-ML uebersprungen (Scan-Zeitbudget erschoepft).",
+                        severity=Severity.INFO,
+                        category=CAT_STRUCTURE,
+                        weight=0,
+                    )
+                ]
+            eff_deadline = min(ctx.deadline, now + PDF_DECOMP_ML_DEADLINE_SECONDS)
+        else:
+            eff_deadline = now + PDF_DECOMP_ML_DEADLINE_SECONDS
+
+        try:
+            vec, extract_skip = extract_pdf_decomp_features(
+                data, pdf=pdf, deadline=eff_deadline
+            )
+            outcome = score_pdf_decomp_features(vec, deadline=eff_deadline)
+        except Exception as exc:
+            logger.warning("Offline PDF-Decomp-ML failed: %s", exc)
+            return [
+                self._indicator(
+                    "PDF_DECOMP_ML_UNAVAILABLE",
+                    "Offline-PDF-Dekompressions-ML nicht verfügbar",
+                    detail=(
+                        "Offline-PDF-Dekompressions-ML-Auswertung fehlgeschlagen "
+                        f"({type(exc).__name__}: {exc})."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        out: list[Indicator] = []
+        if extract_skip is not None:
+            out.append(
+                self._indicator(
+                    "PDF_DECOMP_ML_SKIPPED",
+                    "Offline-PDF-Dekompressions-ML übersprungen",
+                    detail=(
+                        "Offline-PDF-Dekompressions-ML-Merkmalsextraktion unvollstaendig "
+                        f"({extract_skip})."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            )
+
+        if outcome.status == "unavailable":
+            out.append(
+                self._indicator(
+                    "PDF_DECOMP_ML_UNAVAILABLE",
+                    "Offline-PDF-Dekompressions-ML nicht verfügbar",
+                    detail=(
+                        "Offline-PDF-Dekompressions-ML-Modell konnte nicht geladen oder verifiziert werden "
+                        f"({outcome.skip_reason or 'unbekannter Fehler'})."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            )
+            return out
+
+        if outcome.status == "skipped" and extract_skip is None:
+            out.append(
+                self._indicator(
+                    "PDF_DECOMP_ML_SKIPPED",
+                    "Offline-PDF-Dekompressions-ML übersprungen",
+                    detail=(
+                        "Offline-PDF-Dekompressions-ML-Bewertung uebersprungen "
+                        f"({outcome.skip_reason or 'Limit erreicht'})."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            )
+            return out
+
+        prob = outcome.probability if outcome.probability is not None else 0.0
+        thr = outcome.threshold if outcome.threshold is not None else 0.0
+        # Defense-in-depth mirror of scoring.py::_PDF_ML_CAP_RULE_IDS (max 35 YELLOW).
+        remaining_cap = max(0, 35 - max(0, prior_ml_weight))
+        if outcome.band == "high":
+            weight = min(25, remaining_cap)
+            cap_note = " (Gewicht gegen PDF-ML auf max. 35 gedeckelt)" if weight < 25 else ""
+            out.append(
+                self._indicator(
+                    "PDF_DECOMP_ML_HIGH",
+                    "Offline-PDF-Dekompressions-ML: Hohes Risiko",
+                    detail=(
+                        f"Offline-PDF-Dekompressions-ML-Modell (/FlateDecode) meldet hohes Risiko "
+                        f"({prob * 100:.1f} %, Schwelle {thr * 100:.1f} %){cap_note}."
+                    ),
+                    severity=Severity.MEDIUM,
+                    category=CAT_STRUCTURE,
+                    weight=weight,
+                )
+            )
+        elif outcome.band == "medium":
+            weight = min(15, remaining_cap)
+            cap_note = " (Gewicht gegen PDF-ML auf max. 35 gedeckelt)" if weight < 15 else ""
+            out.append(
+                self._indicator(
+                    "PDF_DECOMP_ML_SUSPICIOUS",
+                    "Offline-PDF-Dekompressions-ML: Auffällig",
+                    detail=(
+                        f"Offline-PDF-Dekompressions-ML-Modell (/FlateDecode) meldet auffaellige "
+                        f"Inhalts- und Aktionsmerkmale ({prob * 100:.1f} %, "
+                        f"Schwelle {thr * 100:.1f} %){cap_note}."
+                    ),
+                    severity=Severity.LOW,
+                    category=CAT_STRUCTURE,
+                    weight=weight,
+                )
+            )
+        return out
 
     # -- stage 1: keyword triage ------------------------------------------- #
 

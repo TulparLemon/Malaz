@@ -683,6 +683,11 @@ PDF_ML_MODEL_PATH = RULES_DIR / "models" / "pdf_ember2024_v1.npz"
 PDF_STRUCT_ML_ENABLED = True
 PDF_STRUCT_ML_MODEL_PATH = RULES_DIR / "models" / "pdf_struct_ml_v1.npz"
 
+# Offline Decompressed /FlateDecode PDF-ML (Spec 029, DET-009a, 64-dim GBDT).
+# Enabled once rules/models/pdf_decomp_ml_v1.npz is trained and SHA-256-pinned.
+PDF_DECOMP_ML_ENABLED = True
+PDF_DECOMP_ML_MODEL_PATH = RULES_DIR / "models" / "pdf_decomp_ml_v1.npz"
+
 # Offline Script & HTML ML (Spec 024, 160-dim Pure-NumPy GBDT across 7 types).
 SCRIPT_ML_ENABLED = True
 SCRIPT_ML_INPUT_MAX_BYTES = 4 * 1024 * 1024
@@ -694,6 +699,7 @@ ENGINE_STATUS_RULE_IDS = frozenset(
         "PE_ML_UNAVAILABLE",
         "PDF_ML_UNAVAILABLE",
         "PDF_STRUCT_ML_UNAVAILABLE",
+        "PDF_DECOMP_ML_UNAVAILABLE",
         "SCRIPT_ML_UNAVAILABLE",
         # Die drei Listen-Marker sind derselbe Fall: sie sagen etwas ueber den
         # IMPORT-STAND dieser Maschine, nicht ueber die Datei. Im

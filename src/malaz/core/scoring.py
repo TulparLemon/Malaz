@@ -54,6 +54,8 @@ _PDF_ML_CAP_RULE_IDS = frozenset(
         "PDF_ML_SUSPICIOUS",
         "PDF_STRUCT_ML_HIGH",
         "PDF_STRUCT_ML_SUSPICIOUS",
+        "PDF_DECOMP_ML_HIGH",
+        "PDF_DECOMP_ML_SUSPICIOUS",
     }
 )
 _PDF_ML_COMBINED_CAP = 35
