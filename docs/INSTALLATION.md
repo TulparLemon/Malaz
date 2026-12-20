@@ -11,7 +11,7 @@
 
 ## 2. Portable Standalone Release (Recommended for End Users)
 
-1. Download `Malaz-1.0.0.zip` alongside `SHA256SUMS-1.0.0.txt`, `SHA256SUMS-1.0.0.txt.asc`, and [RELEASE-SIGNING-KEY.asc](RELEASE-SIGNING-KEY.asc).
+1. Download `Malaz-2.0.0.zip` alongside `SHA256SUMS-2.0.0.txt`, `SHA256SUMS-2.0.0.txt.asc`, and [RELEASE-SIGNING-KEY.asc](RELEASE-SIGNING-KEY.asc).
 2. Verify the PGP signature and SHA-256 checksum ([VERIFYING_RELEASES.md](VERIFYING_RELEASES.md)).
 3. Extract the folder to any writable directory (local drive, network share, or USB stick) and run `Malaz.exe` from inside that folder.
 4. **Optional Windows Explorer Context Menu (`HKCU`, no admin rights):**
@@ -33,7 +33,7 @@ python -m pip install -r requirements.txt
 python -m pip install --no-build-isolation --no-deps -e .
 ```
 
-All heavy parser libraries (`pikepdf`, `oletools`, `XLMMacroDeobfuscator`, `openpyxl`, `Pillow`, `pefile`, `yara-python`) are loaded defensively: if an optional library is absent in a custom source environment, Malaz stays runnable and emits an explicit `*_LIB_MISSING` / `*_SKIPPED` indicator rather than silently passing unchecked content.
+All heavy parser libraries (`pikepdf`, `oletools`, `XLMMacroDeobfuscator`, `openpyxl`, `Pillow`, `pefile`, `yara-x`) are loaded defensively: if an optional library is absent in a custom source environment, Malaz stays runnable and emits an explicit `*_LIB_MISSING` / `*_SKIPPED` indicator rather than silently passing unchecked content.
 
 ### Running the Test & Quality Suite
 
@@ -81,15 +81,15 @@ Nuitka compiles the Python codebase to native C/x86_64 binaries (`src/malaz_exe.
 python -m pip install nuitka
 scripts\build_nuitka.bat
 :: Custom output folder name:
-scripts\build_nuitka.bat standalone Malaz-1.0.0
+scripts\build_nuitka.bat standalone Malaz-2.0.0
 :: Optional single-file executable:
 scripts\build_nuitka.bat onefile
 ```
 
 Every standalone build automatically runs:
 1. Nuitka compilation (bundling `pikepdf`/`qpdf`, `XLMMacroDeobfuscator`, and `rules/yara/malaz_*.yar`),
-2. CycloneDX 1.5 runtime SBOM generation (`python scripts/make_sbom.py --output dist\Malaz-1.0.0\sbom.json`),
-3. End-to-end binary smoke test (`python scripts/smoke_build.py --exe dist\Malaz-1.0.0\Malaz.exe`, verifying `PDF_OBJSTM` parsing with bundled `qpdf`),
+2. CycloneDX 1.5 runtime SBOM generation (`python scripts/make_sbom.py --output dist\Malaz-2.0.0\sbom.json`),
+3. End-to-end binary smoke test (`python scripts/smoke_build.py --exe dist\Malaz-2.0.0\Malaz.exe`, verifying `PDF_OBJSTM` parsing with bundled `qpdf`),
 4. Release hygiene & OpSec gate (`python scripts/check_release.py --directory ...` and `--archive ...`).
 
 ### Authenticode Signing & SBOM Check
@@ -98,10 +98,10 @@ Sign **before** creating the final distribution ZIP so the archive contains the 
 
 ```bat
 signtool sign /fd sha256 /tr https://timestamp.digicert.com /td sha256 /a ^
-  dist\Malaz-1.0.0\Malaz.exe
-signtool verify /pa /v dist\Malaz-1.0.0\Malaz.exe
+  dist\Malaz-2.0.0\Malaz.exe
+signtool verify /pa /v dist\Malaz-2.0.0\Malaz.exe
 
-python scripts/make_sbom.py --output dist\Malaz-1.0.0\sbom.json --check
+python scripts/make_sbom.py --output dist\Malaz-2.0.0\sbom.json --check
 ```
 
 Note that Windows 11 **Smart App Control (SAC)** blocks unsigned executables, and Microsoft SmartScreen requires organic download reputation even for newly issued OV/EV certificates (see [VERIFYING_RELEASES.md](VERIFYING_RELEASES.md)). Crashes on end-user machines write tracebacks locally to `%TEMP%\Malaz_crash.log`.
