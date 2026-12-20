@@ -40,19 +40,21 @@ from ..security.safe_extract import is_safe_member_name
 from .atomicwrite import replace_tree
 from .yara_engine import (
     UpdateCancelledError,
+    compile_yara_sources,
     is_contained,
     iter_rule_files,
     read_response_bounded,
     read_zip_member_bounded,
     resolve_writable_yara_feed_dir,
+    save_yarx,
 )
 
 try:  # optional dependency, mirrors yara_engine
-    import yara as _yara
+    import yara_x as _yara_x
 
     _HAVE_YARA = True
 except Exception:  # pragma: no cover
-    _yara = None
+    _yara_x = None  # type: ignore[assignment]
     _HAVE_YARA = False
 
 
@@ -173,7 +175,7 @@ def _compiles(content: bytes) -> bool:
     if not _HAVE_YARA:
         return True  # engine absent: file validity is checked on next load
     try:
-        _yara.compile(source=content.decode("utf-8", "replace"))
+        compile_yara_sources({"probe.yar": content.decode("utf-8", "replace")})
         return True
     except Exception:
         return False
@@ -252,12 +254,12 @@ def update_external_rules(
                 subpath: content.decode("utf-8", "replace")
                 for subpath, content in staged.items()
             }
-            bundle = _yara.compile(sources=sources)
+            bundle = compile_yara_sources(sources, allow_includes=False, ignore_console=True)
             # Stage the bundle next to its target and swap atomically: a
             # crash mid-update must never leave the feed wiped.
-            temp = external / ".bundle.yarc.tmp"
-            target = external / "bundle.yarc"
-            bundle.save(str(temp))
+            temp = external / ".bundle.yarx.tmp"
+            target = external / "bundle.yarx"
+            save_yarx(bundle, temp)
             # Install first; only then remove the previous source files. If the
             # swap fails, the old feed remains loadable.
             os.replace(temp, target)
@@ -265,7 +267,7 @@ def update_external_rules(
             # check guards the unlink itself: rglob followed a junction planted
             # below external/ and deleted rule files in the user's home
             # (SEC-036).
-            for old in iter_rule_files(external, (".yar", ".yara", ".yarc")):
+            for old in iter_rule_files(external, (".yar", ".yara", ".yarc", ".yarx")):
                 if old == target:
                     continue
                 if not is_contained(external, old):

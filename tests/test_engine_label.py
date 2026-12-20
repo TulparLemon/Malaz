@@ -280,7 +280,7 @@ def test_badge_shows_age_of_external_yara_rules(monkeypatch, tmp_path):
 
     rules = tmp_path / "external"
     rules.mkdir()
-    bundle = rules / "bundle.yarc"
+    bundle = rules / "bundle.yarx"
     bundle.write_bytes(b"x")
     old = time.time() - 40 * 86400 - 3600
     os.utime(bundle, (old, old))

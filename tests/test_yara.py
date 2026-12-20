@@ -48,38 +48,61 @@ def test_extended_rules_match():
 
 
 def test_precompiled_yarc_rules_are_loaded(tmp_path):
-    # docs/USAGE.md promise precompiled .yarc loading; the engine must honour it.
-    import yara
+    # Precompiled .yarx (yara-x) loading must work identically.
+    from malaz.core.yara_engine import compile_yara_sources, save_yarx
 
-    compiled = yara.compile(
-        source='rule yarc_marker { strings: $a = "yarc_probe_42" condition: $a }'
+    compiled = compile_yara_sources(
+        {"compiled.yar": 'rule yarx_marker { strings: $a = "yarx_probe_42" condition: $a }'}
     )
-    compiled.save(str(tmp_path / "compiled.yarc"))
+    save_yarx(compiled, tmp_path / "compiled.yarx")
     engine = YaraEngine(rules_dir=tmp_path)
     assert engine.available
     assert engine.load_error is None
     assert engine.rule_count >= 1
-    matches = engine.scan(b"contains yarc_probe_42 inside")
-    assert any(m.rule == "yarc_marker" for m in matches)
+    matches = engine.scan(b"contains yarx_probe_42 inside")
+    assert any(m.rule == "yarx_marker" for m in matches)
 
 
 def test_broken_yarc_reports_load_error(tmp_path):
-    (tmp_path / "broken.yarc").write_bytes(b"kein gueltiges Regelformat")
+    (tmp_path / "broken.yarx").write_bytes(b"kein gueltiges Regelformat")
     engine = YaraEngine(rules_dir=tmp_path)
     assert engine.load_error is not None
-    assert "broken.yarc" in engine.load_error
+    assert "broken.yarx" in engine.load_error
+
+
+def test_legacy_yarc_only_feed_reports_load_error(tmp_path):
+    ext = tmp_path / "external"
+    ext.mkdir()
+    (ext / "bundle.yarc").write_bytes(b"legacy yara-python bundle")
+    engine = YaraEngine(rules_dir=tmp_path)
+    assert engine.load_error is not None
+    assert "yarc" in engine.load_error.lower()
+
+
+def test_feed_disables_includes(tmp_path):
+    ext = tmp_path / "external"
+    ext.mkdir()
+    secret = tmp_path / "secret.yar"
+    secret.write_text('rule included_secret { condition: true }', encoding="utf-8")
+    (ext / "inc.yar").write_text(
+        f'include "{secret.as_posix()}"\nrule main_r {{ condition: false }}',
+        encoding="utf-8",
+    )
+    engine = YaraEngine(rules_dir=tmp_path)
+    assert engine.load_error is not None
+    assert "inc.yar" in engine.load_error
 
 
 def test_yarc_preferred_over_same_stem_source(tmp_path):
-    # A .yarc next to its .yar source must suppress the source, otherwise
+    # A .yarx next to its .yar source must suppress the source, otherwise
     # every rule would exist twice and fire duplicate findings.
-    import yara
+    from malaz.core.yara_engine import compile_yara_file, save_yarx
 
     (tmp_path / "dup.yar").write_text("rule dup_rule { condition: false }")
-    yara.compile(filepath=str(tmp_path / "dup.yar")).save(str(tmp_path / "dup.yarc"))
+    save_yarx(compile_yara_file(tmp_path / "dup.yar"), tmp_path / "dup.yarx")
     engine = YaraEngine(rules_dir=tmp_path)
     assert engine.load_error is None
-    assert len(engine._rules) == 1  # nur der .yarc, nicht zusaetzlich der .yar
+    assert len(engine._rules) == 1  # nur der .yarx, nicht zusaetzlich der .yar
 
 
 # -- Atom-Qualitaet (Befund aus dem Trail-of-Bits-yara_lint-Lauf) ------------- #
@@ -188,27 +211,37 @@ def test_laufzeitfehler_wird_gemeldet_nicht_verschluckt(monkeypatch):
 
 
 def test_ein_werfender_regelsatz_killt_die_anderen_nicht(monkeypatch):
-    """Der Treffer des heilen Satzes darf nicht mitverworfen werden."""
-    from malaz.core.yara_engine import YaraEngine
+    from malaz.core import yara_engine as ye
 
     class _Treffer:
-        rule = "Test_Regel"
-        namespace = "ns"
+        identifier = "Test_Regel"
+        metadata = (("severity", "high"), ("weight", 30))
+        patterns = ()
 
-        def __init__(self) -> None:
-            self.meta = {"severity": "high", "weight": 30}
-            self.strings: list = []
+    class _Result:
+        matching_rules = (_Treffer(),)
 
-    class _Gut:
-        def match(self, **_k):
-            return [_Treffer()]
+    class _FakeScanner:
+        def __init__(self, ruleset):
+            self._rs = ruleset
 
-    class _Werfend:
-        def match(self, **_k):
-            raise RuntimeError("timeout")
+        def set_timeout(self, _t):
+            pass
 
+        def max_matches_per_pattern(self, _n):
+            pass
+
+        def scan(self, _data):
+            if self._rs == "BAD":
+                raise RuntimeError("timeout")
+            return _Result()
+
+    class _FakeYaraX:
+        Scanner = _FakeScanner
+
+    monkeypatch.setattr(ye, "_yara_x", _FakeYaraX)
     e = YaraEngine.__new__(YaraEngine)
-    e._rules = [_Gut(), _Werfend()]
+    e._rules = ["GOOD", "BAD"]
     e._disabled = set()
     e.load_error = None
     type(e).available = property(lambda self: True)

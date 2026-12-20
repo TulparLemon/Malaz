@@ -1206,6 +1206,33 @@ MUTATIONS: tuple[Mutation, ...] = (
             "ohne deterministischen Befund gemeinsam auf ROT."
         ),
     ),
+    Mutation(
+        name="yara-x-includes-an",
+        file="src/malaz/core/yara_engine.py",
+        old="                compiled = compile_yara_file(path, allow_includes=False, ignore_console=True)",
+        new="                compiled = compile_yara_file(path, allow_includes=True, ignore_console=True)",
+        test="tests/test_yara.py::test_feed_disables_includes",
+        why=(
+            "SEC-010 (#85): Ohne enable_includes(False) koennen Dritt-YARA-Feeds "
+            "lokale/UNC-Dateien per include einlesen."
+        ),
+    ),
+    Mutation(
+        name="yara-x-yarc-only-silent",
+        file="src/malaz/core/yara_engine.py",
+        old=(
+            "                errors.append(\n"
+            '                    f"{feed.name}: veraltetes .yarc-Bundle (yara-python) '
+            '— bitte Feed neu aktualisieren"\n'
+            "                )"
+        ),
+        new="                pass",
+        test="tests/test_yara.py::test_legacy_yarc_only_feed_reports_load_error",
+        why=(
+            "SEC-010 (#86): Ein veraltetes .yarc-only-Feed-Verzeichnis darf nicht "
+            "still als sauber/geladen erscheinen."
+        ),
+    ),
 )
 
 def _apply(text: str, mutation: Mutation) -> str | None:

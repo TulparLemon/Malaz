@@ -19,7 +19,7 @@ from malaz import config
 from malaz.core import yara_signature_base
 from malaz.core.yara_engine import YaraEngine
 
-pytest.importorskip("yara")
+pytest.importorskip("yara_x")
 
 _RULE_SB = b"""
 rule SignatureBase_Test_Rule {
@@ -143,24 +143,26 @@ def test_engine_loads_signature_base_sources(rules_dirs):
 
 
 def test_engine_loads_signature_base_bundle(rules_dirs):
-    import yara
+    """Engine loads a locally compiled yara-x signature_base bundle.yarx."""
+    from malaz.core.yara_engine import compile_yara_sources, save_yarx
 
-    yara.compile(
-        sources={_MARKER_NAMESPACE: _RULE_SB.decode()}
-    ).save(str(rules_dirs / "signature_base" / "bundle.yarc"))
+    save_yarx(
+        compile_yara_sources({"probe.yar": _RULE_SB.decode()}),
+        rules_dirs / "signature_base" / "bundle.yarx",
+    )
     engine = YaraEngine(rules_dir=rules_dirs)
     assert engine.load_error is None
-    assert [m.rule for m in engine.scan(b"SIGBASEMARKERAAA")] == [
-        "SignatureBase_Test_Rule"
-    ]
+    hits = engine.scan(b"SIGBASEMARKERAAA")
+    assert [m.rule for m in hits] == ["SignatureBase_Test_Rule"]
 
 
 def test_bundle_shadows_stray_sources(rules_dirs):
     """Bundle + Quell-Datei duerfen nicht doppelt matchen."""
-    import yara
+    from malaz.core.yara_engine import compile_yara_sources, save_yarx
 
-    yara.compile(sources={"probe.yar": _RULE_SB.decode()}).save(
-        str(rules_dirs / "signature_base" / "bundle.yarc")
+    save_yarx(
+        compile_yara_sources({"probe.yar": _RULE_SB.decode()}),
+        rules_dirs / "signature_base" / "bundle.yarx",
     )
     (rules_dirs / "signature_base" / "stray.yar").write_bytes(_RULE_SB)
     hits = YaraEngine(rules_dir=rules_dirs).scan(b"SIGBASEMARKERAAA")
@@ -210,7 +212,7 @@ def test_update_builds_bundle_attribution_and_licence(rules_dirs, monkeypatch):
     assert result.rules >= 1
     assert captured["url"] == config.YARA_SIGNATURE_BASE_URL
     feed = rules_dirs / "signature_base"
-    assert (feed / "bundle.yarc").is_file()
+    assert (feed / "bundle.yarx").is_file()
     assert list(feed.rglob("*.yar")) == []  # nichts bleibt als Quelle liegen
     assert (feed / "LICENSE-DRL-1.1.txt").read_text(encoding="utf-8").startswith("DRL")
     note = (feed / "README-signature-base.txt").read_text(encoding="utf-8")
@@ -293,7 +295,7 @@ def test_update_replaces_old_feed(rules_dirs, monkeypatch):
 
     assert result.ok
     assert not (rules_dirs / "signature_base" / "alt.yar").exists()
-    assert (rules_dirs / "signature_base" / "bundle.yarc").is_file()
+    assert (rules_dirs / "signature_base" / "bundle.yarx").is_file()
 
 
 def test_update_never_deletes_behind_a_junction(rules_dirs, tmp_path, monkeypatch):
@@ -313,7 +315,7 @@ def test_update_never_deletes_behind_a_junction(rules_dirs, tmp_path, monkeypatc
     assert result.ok
     assert victim.read_bytes() == _RULE_SB_B
     assert not (feed / "alt.yar").exists()
-    assert (feed / "bundle.yarc").is_file()
+    assert (feed / "bundle.yarx").is_file()
 
 
 def test_update_aborts_on_empty_archive_without_wiping(rules_dirs, monkeypatch):
@@ -445,16 +447,16 @@ def test_oversized_exclusion_list_is_skipped_like_an_oversized_rule(
 def test_failed_swap_keeps_the_previous_feed(rules_dirs, monkeypatch):
     """Scheitert der Rename, muss der vorherige Feed unangetastet bleiben.
 
-    Die unlink-Schleife lief VOR ``os.replace``: ``bundle.yarc`` war bereits
-    geloescht, das neue Bundle blieb als ``.bundle.yarc.tmp`` liegen (die Engine
+    Die unlink-Schleife lief VOR ``os.replace``: ``bundle.yarx`` war bereits
+    geloescht, das neue Bundle blieb als ``.bundle.yarx.tmp`` liegen (die Engine
     globt ``*.yarc``/``*.yar``/``*.yara`` — die Datei passt auf keines davon)
     und der Feed war verloren. Ein von einem anderen Prozess gehaltenes
-    ``bundle.yarc`` (AV-Scanner) genuegt als Ausloeser.
+    ``bundle.yarx`` (AV-Scanner) genuegt als Ausloeser.
     """
     feed = rules_dirs / "signature_base"
     (feed / "alt.yar").write_bytes(_RULE_SB_B)
     previous = b"vorheriger-bestand"
-    (feed / "bundle.yarc").write_bytes(previous)
+    (feed / "bundle.yarx").write_bytes(previous)
     _patch_download(monkeypatch, _feed_zip({"probe.yar": _RULE_SB}))
 
     def refuse_replace(src, dst):
@@ -467,7 +469,7 @@ def test_failed_swap_keeps_the_previous_feed(rules_dirs, monkeypatch):
     assert not result.ok
     assert "PermissionError" in result.error
     # Vorheriger Zustand vollstaendig erhalten — nichts geloescht.
-    assert (feed / "bundle.yarc").read_bytes() == previous
+    assert (feed / "bundle.yarx").read_bytes() == previous
     assert (feed / "alt.yar").read_bytes() == _RULE_SB_B
 
 
@@ -480,7 +482,7 @@ def test_feed_updates_never_touch_each_other(rules_dirs, monkeypatch):
 
     _patch_download(monkeypatch, _feed_zip({"probe.yar": _RULE_SB}))
     assert yara_signature_base.update_signature_base_rules().ok
-    sb_bundle = rules_dirs / "signature_base" / "bundle.yarc"
+    sb_bundle = rules_dirs / "signature_base" / "bundle.yarx"
     assert sb_bundle.is_file()
 
     # ReversingLabs-Update laeuft direkt danach: darf signature_base nicht anfassen.
@@ -496,7 +498,7 @@ def test_feed_updates_never_touch_each_other(rules_dirs, monkeypatch):
     assert hits == {"SignatureBase_Test_Rule", "External_Test_Rule_A"}
 
     # ... und umgekehrt: ein zweites signature-base-Update laesst external/ in Ruhe.
-    ext_bundle = rules_dirs / "external" / "bundle.yarc"
+    ext_bundle = rules_dirs / "external" / "bundle.yarx"
     _patch_download(monkeypatch, _feed_zip({"probe.yar": _RULE_SB}))
     assert yara_signature_base.update_signature_base_rules().ok
     assert ext_bundle.is_file()
@@ -508,7 +510,7 @@ def test_status_reports_installed_feed(rules_dirs, monkeypatch):
 
     text = "\n".join(yara_signature_base.describe_install())
 
-    assert "bundle.yarc" in text
+    assert "bundle.yarx" in text
     assert "Regeln:" in text
     assert "README-signature-base.txt" in text
 
@@ -602,7 +604,7 @@ def test_signature_base_oversized_license_aborts_and_preserves_existing_bundle(
     rules_dirs, monkeypatch
 ):
     feed = rules_dirs / "signature_base"
-    existing_bundle = feed / "bundle.yarc"
+    existing_bundle = feed / "bundle.yarx"
     existing_bundle.write_bytes(b"existing-valid-bundle")
 
     buf = io.BytesIO()

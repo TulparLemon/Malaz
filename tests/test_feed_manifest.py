@@ -111,7 +111,7 @@ def test_yara_and_directory_age_are_filesystem_only(tmp_path, monkeypatch):
     empty = feed_manifest.yara_rules_age(now)
     assert empty.state == "off" and empty.age_days is None
 
-    bundle = rules / "bundle.yarc"
+    bundle = rules / "bundle.yarx"
     bundle.write_bytes(b"x")
     old = (now - timedelta(days=40)).timestamp()
     os.utime(bundle, (old, old))

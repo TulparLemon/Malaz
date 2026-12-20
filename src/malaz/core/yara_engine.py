@@ -1,10 +1,10 @@
 """YARA signature engine.
 
-Loads ``.yar`` source rules from ``rules/yara`` (compiled at runtime), the
-third-party feeds below it (``external``, ``signature_base`` — only ever
-written by an explicit user action) and, when present, precompiled ``.yarc``
-rulesets directly into RAM for fast signature matching. Degrades gracefully
-when ``yara-python`` is unavailable.
+Loads ``.yar`` source rules from ``rules/yara`` (compiled at runtime via
+``yara-x``), the third-party feeds below it (``external``, ``signature_base``
+— only ever written by an explicit user action) and, when present, locally
+precompiled ``.yarx`` rulesets directly into RAM for fast signature matching.
+Degrades gracefully when ``yara-x`` is unavailable.
 """
 
 from __future__ import annotations
@@ -30,12 +30,78 @@ from ..models import Severity
 log = logging.getLogger(__name__)
 
 try:  # optional dependency
-    import yara as _yara
+    import yara_x as _yara_x
 
     _HAVE_YARA = True
 except Exception:  # pragma: no cover
-    _yara = None
+    _yara_x = None  # type: ignore[assignment]
     _HAVE_YARA = False
+
+_MAX_YARX_BYTES = 64 * 1024 * 1024
+_MAX_MATCHES_PER_PATTERN = 100
+_RULE_DECL_RE = re.compile(r"\brule\s+[A-Za-z_][A-Za-z0-9_]*\b")
+
+
+def count_yara_source_rules(sources: dict[str, str]) -> int:
+    """Approximate rule count from YARA source text (cheap, deterministic)."""
+    return sum(len(_RULE_DECL_RE.findall(src)) for src in sources.values())
+
+
+def compile_yara_sources(
+    sources: dict[str, str],
+    *,
+    allow_includes: bool = False,
+    ignore_console: bool = True,
+):
+    """Compile one or more YARA source strings into a ``yara_x.Rules`` object."""
+    if _yara_x is None:
+        raise RuntimeError("yara-x ist nicht installiert")
+    compiler = _yara_x.Compiler(relaxed_re_syntax=False)
+    compiler.enable_includes(allow_includes)
+    if ignore_console:
+        compiler.ignore_module("console")
+    for name, text in sources.items():
+        compiler.new_namespace(name)
+        compiler.add_source(text, origin=name)
+    for warning in compiler.warnings():
+        log.debug("YARA-X warning: %s", warning)
+    return compiler.build()
+
+
+def compile_yara_file(
+    path: Path,
+    *,
+    allow_includes: bool = False,
+    ignore_console: bool = True,
+):
+    """Compile a single ``.yar``/``.yara`` file into a ``yara_x.Rules`` object."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return compile_yara_sources(
+        {path.name: text},
+        allow_includes=allow_includes,
+        ignore_console=ignore_console,
+    )
+
+
+def save_yarx(rules, target: Path) -> None:
+    """Serialize locally compiled ``yara_x.Rules`` to ``target`` (<= 64 MiB)."""
+    with target.open("wb") as fh:
+        rules.serialize_into(fh)
+    size = target.stat().st_size
+    if size > _MAX_YARX_BYTES:
+        target.unlink(missing_ok=True)
+        raise ValueError(f"Kompiliertes .yarx ueberschreitet {_MAX_YARX_BYTES}-Byte-Limit ({size})")
+
+
+def load_yarx(path: Path):
+    """Deserialize a locally generated ``.yarx`` file under a strict size cap."""
+    if _yara_x is None:
+        raise RuntimeError("yara-x ist nicht installiert")
+    size = path.stat().st_size
+    if size <= 0 or size > _MAX_YARX_BYTES:
+        raise ValueError(f"Ungueltige .yarx-Groesse: {size} Bytes")
+    with path.open("rb") as fh:
+        return _yara_x.Rules.deserialize_from(fh)
 
 
 _SEVERITY_MAP = {
@@ -190,7 +256,7 @@ def has_yara_feed_files(feed_dir: Path) -> bool:
     """True when ``feed_dir`` contains at least one compiled or source YARA rule."""
     if not feed_dir.is_dir():
         return False
-    for _ in iter_rule_files(feed_dir, (".yarc", ".yar", ".yara")):
+    for _ in iter_rule_files(feed_dir, (".yarx", ".yar", ".yara")):
         return True
     return False
 
@@ -305,38 +371,52 @@ class YaraEngine:
         errors: list[str] = []
         load_error: str | None = None
         try:
-            rule_files: list[Path] = []
-            yarc_stems: set[str] = set()
+            all_sources: list[Path] = []
+            yarx_by_stem: dict[str, Path] = {}
             if self.rules_dir.exists():
                 for pattern in ("*.yar", "*.yara"):
-                    rule_files.extend(sorted(self.rules_dir.glob(pattern)))
-                yarc_stems = {p.stem for p in self.rules_dir.glob("*.yarc")}
-            rule_files = [p for p in rule_files if p.stem not in yarc_stems]
-            for path in rule_files:
+                    all_sources.extend(sorted(self.rules_dir.glob(pattern)))
+                yarx_by_stem = {
+                    os.path.normcase(p.stem): p for p in sorted(self.rules_dir.glob("*.yarx"))
+                }
+            source_by_stem = {os.path.normcase(p.stem): p for p in all_sources}
+            loaded_stems: set[str] = set()
+            for stem_key, yarx in sorted(yarx_by_stem.items()):
+                try:
+                    rules.append(load_yarx(yarx))
+                    loaded_stems.add(stem_key)
+                except Exception as exc:
+                    fallback = source_by_stem.get(stem_key)
+                    if fallback is not None:
+                        log.warning(
+                            "YARX failed to load (%s: %s) — falling back to %s",
+                            yarx.name,
+                            exc,
+                            fallback.name,
+                        )
+                    else:
+                        errors.append(f"{yarx.name}: {exc}")
+                        log.warning(
+                            "YARX rule file failed to load: %s: %s", yarx.name, exc
+                        )
+            for path in all_sources:
+                if os.path.normcase(path.stem) in loaded_stems:
+                    continue
                 try:
                     if _imports_console(path):
                         errors.append(
-                            f"{path.name}: import \"console\" ist gesperrt"
+                            f'{path.name}: import "console" ist gesperrt'
                         )
                         log.warning(
                             "YARA rule file rejected (console import): %s", path.name
                         )
                         continue
-                    rules.append(_yara.compile(filepath=str(path)))
-                except _yara.Error as exc:
+                    rules.append(compile_yara_file(path, allow_includes=False))
+                except Exception as exc:
                     errors.append(f"{path.name}: {exc}")
                     log.warning(
                         "YARA rule file failed to compile: %s: %s", path.name, exc
                     )
-            if self.rules_dir.exists():
-                for yarc in sorted(self.rules_dir.glob("*.yarc")):
-                    try:
-                        rules.append(_yara.load(str(yarc)))
-                    except _yara.Error as exc:
-                        errors.append(f"{yarc.name}: {exc}")
-                        log.warning(
-                            "YARC rule file failed to load: %s: %s", yarc.name, exc
-                        )
             for name in config.YARA_FEED_DIRS:
                 self._load_feed(
                     resolve_active_yara_feed_dir(name, self.rules_dir),
@@ -373,27 +453,38 @@ class YaraEngine:
         """
         if not feed.exists():
             return
-        yarcs = sorted(iter_rule_files(feed, (".yarc",)))
-        if yarcs:
-            for yarc in yarcs:
-                if not is_contained(feed, yarc):
+        yarxs = sorted(iter_rule_files(feed, (".yarx",)))
+        if yarxs:
+            for yarx in yarxs:
+                if not is_contained(feed, yarx):
                     errors.append(
-                        f"{yarc.relative_to(feed)}: ausserhalb des Regelverzeichnisses"
+                        f"{yarx.relative_to(feed)}: ausserhalb des Regelverzeichnisses"
                     )
                     continue
                 try:
-                    loaded = _yara.load(str(yarc))
+                    loaded = load_yarx(yarx)
                     rules.append(loaded)
                     feed_rule_ids.add(id(loaded))
-                except _yara.Error as exc:
-                    errors.append(f"{yarc.relative_to(feed)}: {exc}")
+                except Exception as exc:
+                    errors.append(f"{yarx.relative_to(feed)}: {exc}")
                     log.warning(
-                        "Feed YARC failed to load (%s): %s: %s", feed.name, yarc.name, exc
+                        "Feed YARX failed to load (%s): %s: %s", feed.name, yarx.name, exc
                     )
             return
-        for path in sorted(
+        sources = sorted(
             [*iter_rule_files(feed, (".yar",)), *iter_rule_files(feed, (".yara",))]
-        ):
+        )
+        if not sources:
+            legacy_yarcs = sorted(iter_rule_files(feed, (".yarc",)))
+            if legacy_yarcs:
+                errors.append(
+                    f"{feed.name}: veraltetes .yarc-Bundle (yara-python) — bitte Feed neu aktualisieren"
+                )
+                log.warning(
+                    "Legacy .yarc feed ignored without .yar/.yarx sources (%s)", feed.name
+                )
+            return
+        for path in sources:
             if not is_contained(feed, path):
                 errors.append(
                     f"{path.name}: ausserhalb des Regelverzeichnisses"
@@ -402,7 +493,7 @@ class YaraEngine:
             try:
                 if _imports_console(path):
                     errors.append(
-                        f"{path.name}: import \"console\" ist gesperrt"
+                        f'{path.name}: import "console" ist gesperrt'
                     )
                     log.warning(
                         "Feed YARA rule rejected (console import, %s): %s",
@@ -410,10 +501,10 @@ class YaraEngine:
                         path.name,
                     )
                     continue
-                compiled = _yara.compile(filepath=str(path), includes=False)
+                compiled = compile_yara_file(path, allow_includes=False, ignore_console=True)
                 rules.append(compiled)
                 feed_rule_ids.add(id(compiled))
-            except _yara.Error as exc:
+            except Exception as exc:
                 errors.append(f"{path.name}: {exc}")
                 log.warning(
                     "Feed YARA rule file failed to compile (%s): %s: %s",
@@ -485,10 +576,15 @@ class YaraEngine:
                 break
             try:
                 timeout = max(1, math.ceil(min(10.0, remaining)))
-                if filepath is not None:
-                    hits = rule_set.match(filepath=str(filepath), timeout=timeout)
-                else:
-                    hits = rule_set.match(data=data, timeout=timeout)
+                scanner = _yara_x.Scanner(rule_set)
+                scanner.set_timeout(timeout)
+                scanner.max_matches_per_pattern(_MAX_MATCHES_PER_PATTERN)
+                scan_result = (
+                    scanner.scan_file(str(filepath))
+                    if filepath is not None
+                    else scanner.scan(data or b"")
+                )
+                hits = scan_result.matching_rules
                 is_feed = id(rule_set) in feed_rule_ids
                 matches.extend((is_feed, match) for match in hits)
             except Exception as exc:  # pragma: no cover - defensive
@@ -498,12 +594,13 @@ class YaraEngine:
 
         results: list[YaraMatch] = []
         for is_feed, match in matches:
+            rule_name = match.identifier
             # Only FEED rules are user-disableable. A curated rule with the
             # same name must keep firing (BUG-078); its vetting is the
             # regression suite, not a name list.
-            if is_feed and match.rule in disabled:
+            if is_feed and rule_name in disabled:
                 continue
-            meta = getattr(match, "meta", {}) or {}
+            meta = dict(getattr(match, "metadata", ()) or ())
             severity = _SEVERITY_MAP.get(
                 str(meta.get("severity", "high")).lower(), Severity.HIGH
             )
@@ -516,15 +613,15 @@ class YaraEngine:
             elif isinstance(weight_raw, str) and weight_raw.lstrip("-").isdigit():
                 weight = int(weight_raw)
             strings = []
-            for item in getattr(match, "strings", []) or []:
+            for item in getattr(match, "patterns", ()) or ():
                 identifier = getattr(item, "identifier", None)
                 if identifier:
                     strings.append(identifier)
             results.append(
                 YaraMatch(
-                    rule=match.rule,
+                    rule=rule_name,
                     severity=severity,
-                    description=str(meta.get("description", match.rule)),
+                    description=str(meta.get("description", rule_name)),
                     weight=weight,
                     matched_strings=strings,
                     author=str(meta.get("author", ""))[:120],

@@ -19,9 +19,8 @@ pyzipper==0.4.0
 # CI-Konfiguration strukturell prüfen (tests/test_ci_config.py,
 # scripts/ci_gate.py --check-workflow). Nur Entwicklung, nicht im Release.
 pyyaml==6.0.3
-# Regel-Linter (Trail-of-Bits-Skill yara-authoring). Die Engine ist BSD-lizenziert
 # und damit auch für die GPL-3.0-Distribution unbedenklich; sie wird zur
-# Laufzeit NICHT gebraucht — Malaz selbst nutzt yara-python (siehe requirements.txt).
+# yara-x is now a runtime dependency (see requirements.txt).
 yara-x==1.22.1
 
 # SBOM-Erzeugung (scripts/make_sbom.py): Requirement-Parsing/Marker.

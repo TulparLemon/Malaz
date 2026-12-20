@@ -313,7 +313,7 @@ def yara_rules_age(now: datetime | None = None) -> AgeEntry:
     files: list[Path] = []
     try:
         for path in active_dir.rglob("*"):
-            if path.is_file() and path.suffix.lower() in {".yar", ".yara", ".yarc"}:
+            if path.is_file() and path.suffix.lower() in {".yar", ".yara", ".yarx"}:
                 files.append(path)
     except OSError:
         files = []

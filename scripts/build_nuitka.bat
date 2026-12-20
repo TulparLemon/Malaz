@@ -159,6 +159,7 @@ pushd "%ROOT%\src"
     --include-package=pyxlsb2 ^
     --include-package=jaraco ^
     --include-package=zxingcpp ^
+    --include-package=yara_x ^
     --include-package-data=XLMMacroDeobfuscator ^
     --include-module=XLMMacroDeobfuscator.deobfuscator ^
     --include-module=XLMMacroDeobfuscator.configs.settings ^

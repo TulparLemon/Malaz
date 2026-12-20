@@ -126,6 +126,7 @@ SKIP_BINARY_SUFFIXES = {
     ".woff",
     ".woff2",
     ".yarc",
+    ".yarx",
 }
 
 SECRET_PATTERNS = {
