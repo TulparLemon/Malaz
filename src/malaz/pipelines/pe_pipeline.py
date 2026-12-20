@@ -252,7 +252,7 @@ def _section_sample_entropy(
     head_len = _SECTION_ENTROPY_MAX_BYTES // 2
     mid_len = _SECTION_ENTROPY_MAX_BYTES // 4
     tail_len = _SECTION_ENTROPY_MAX_BYTES - head_len - mid_len
-    mid_off = start + (avail - mid_len) // 2
+    mid_off = max(start + head_len, start + (avail - mid_len) // 2)
     tail_off = start + avail - tail_len
     best = max(
         shannon_entropy(data[start : start + head_len]),
@@ -1128,15 +1128,12 @@ class PePipeline(Pipeline):
                         entropy_skipped += 1
                         entropy = 0.0
                     else:
-                        entropy, was_truncated = _section_sample_entropy(
+                        entropy, _was_truncated = _section_sample_entropy(
                             ctx.data,
                             int(section.PointerToRawData),
                             int(section.SizeOfRawData),
                         )
-                        if (
-                            was_truncated
-                            or section.SizeOfRawData > _SECTION_ENTROPY_MAX_BYTES
-                        ):
+                        if section.SizeOfRawData > _SECTION_ENTROPY_MAX_BYTES:
                             entropy_truncated += 1
                             if len(entropy_truncated_names) < 4:
                                 entropy_truncated_names.append(display)

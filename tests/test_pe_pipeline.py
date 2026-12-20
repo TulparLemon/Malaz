@@ -650,3 +650,103 @@ def test_section_entropy_bounds_and_benign_large_section() -> None:
     assert _section_sample_entropy(blob, len(blob) + 10, 100) == (0.0, False)
     assert _section_sample_entropy(blob, -1, 100) == (0.0, False)
     assert _section_sample_entropy(blob, 0, 0) == (0.0, False)
+
+
+def test_section_entropy_nonzero_start_and_exact_boundaries() -> None:
+    """Real PE sections have PointerToRawData > 0; test 1 MiB exact vs +1 and truncation."""
+    import random
+
+    from malaz.pipelines.pe_pipeline import (
+        _SECTION_ENTROPY_MAX_BYTES,
+        _section_sample_entropy,
+    )
+
+    rng = random.Random(123)
+    prefix = b"\x00" * 0x400
+    # Exact 1 MiB boundary -> NOT truncated
+    exact = prefix + b"A" * _SECTION_ENTROPY_MAX_BYTES
+    ent_eq, trunc_eq = _section_sample_entropy(exact, 0x400, _SECTION_ENTROPY_MAX_BYTES)
+    assert trunc_eq is False
+    assert ent_eq < 0.1
+
+    # 1 MiB + 1 with high entropy in mid window (start > 0, no head/mid overlap)
+    one_over = prefix + b"\x00" * (512 * 1024) + rng.randbytes(256 * 1024) + b"\x00" * (257 * 1024)
+    ent_ov, trunc_ov = _section_sample_entropy(one_over, 0x400, len(one_over) - 0x400)
+    assert trunc_ov is True
+    assert ent_ov > 7.5
+
+    # Tail payload with non-zero start > 0
+    with_start = prefix + b"\x00" * (1280 * 1024) + rng.randbytes(256 * 1024)
+    ent_st, trunc_st = _section_sample_entropy(with_start, 0x400, len(with_start) - 0x400)
+    assert trunc_st is True
+    assert ent_st > 7.5
+
+    # Declared raw_size > 1 MiB but file truncated so avail <= 1 MiB
+    short_tail = prefix + b"\x00" * 4096
+    ent_tr, trunc_tr = _section_sample_entropy(short_tail, 0x400, 2 * 1024 * 1024)
+    assert trunc_tr is False
+    assert ent_tr < 0.1
+
+
+def test_pe_pipeline_detects_padded_high_entropy_section_and_emits_limit() -> None:
+    """End-to-end PePipeline call site must catch >1 MiB zero-padded packed section."""
+    import random
+    import struct
+
+    from malaz.pipelines.pe_pipeline import PePipeline
+
+    rng = random.Random(99)
+    # Build minimal valid PE32 with one >1 MiB section (.text) zero-padded then random tail
+    dos = bytearray(0x40)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x40)
+    pe_sig = b"PE\x00\x00"
+    # COFF header: Machine=i386, NumberOfSections=2, SizeOfOptionalHeader=0xE0
+    coff = struct.pack("<HHIIIHH", 0x014C, 2, 0, 0, 0, 0xE0, 0x0102)
+    opt = bytearray(0xE0)
+    struct.pack_into("<H", opt, 0, 0x010B)  # PE32 magic
+    struct.pack_into("<I", opt, 16, 0x1000)  # AddressOfEntryPoint
+    struct.pack_into("<I", opt, 28, 0x400000)  # ImageBase
+    struct.pack_into("<I", opt, 32, 0x1000)  # SectionAlignment
+    struct.pack_into("<I", opt, 36, 0x200)  # FileAlignment
+    struct.pack_into("<I", opt, 56, 0x400000)  # SizeOfImage
+    struct.pack_into("<I", opt, 60, 0x200)  # SizeOfHeaders
+    struct.pack_into("<I", opt, 92, 16)  # NumberOfRvaAndSizes
+
+    sec1_data = b"\x00" * (1280 * 1024) + rng.randbytes(256 * 1024)
+    sec2_data = b"\x00" * (1280 * 1024) + rng.randbytes(256 * 1024)
+    sec1_hdr = struct.pack(
+        "<8sIIIIIIHHI",
+        b".text\x00\x00\x00",
+        len(sec1_data),
+        0x1000,
+        len(sec1_data),
+        0x200,
+        0,
+        0,
+        0,
+        0,
+        0x60000020,  # CODE | EXECUTE | READ
+    )
+    sec2_hdr = struct.pack(
+        "<8sIIIIIIHHI",
+        b".data\x00\x00\x00",
+        len(sec2_data),
+        0x190000,
+        len(sec2_data),
+        0x200 + len(sec1_data),
+        0,
+        0,
+        0,
+        0,
+        0xC0000040,  # INITIALIZED_DATA | READ | WRITE
+    )
+    header = bytes(dos) + pe_sig + coff + bytes(opt) + sec1_hdr + sec2_hdr
+    header = header.ljust(0x200, b"\x00")
+    blob = header + sec1_data + sec2_data
+
+    ctx = _ctx(blob)
+    indicators = PePipeline().analyze(ctx)
+    ids = {ind.rule_id for ind in indicators}
+    assert "PE_HIGH_ENTROPY_SECTIONS" in ids
+    assert "PE_SECTION_ENTROPY_LIMIT" in ids
