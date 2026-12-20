@@ -430,3 +430,38 @@ def test_airgap_extractor_rejects_traversal_and_sha_mismatch(tmp_path: Path) -> 
     )
     with pytest.raises(ValueError, match="SHA-256"):
         extract_pdf_decomp_features_corpus(corpus, mf_bad, tmp_path / "out2.npz")
+
+
+def test_block_b_uri_cap_block_c_bomb_and_neginf(monkeypatch) -> None:
+    from malaz.pipelines import pdf_decomp_ml_features as fmod
+
+    # -inf rejected just like +inf
+    clear_pdf_decomp_ml_cache()
+    neg_inf = np.zeros(PDF_DECOMP_ML_FEATURE_DIM, dtype=np.float32)
+    neg_inf[5] = -np.inf
+    out_neg = score_pdf_decomp_features(neg_inf)
+    assert out_neg.status == "skipped"
+    assert out_neg.skip_reason == "invalid_inf"
+
+    # Stream > 512_000 B sets skip_reason='max_uri_scan_bytes' and NaN in Block B
+    import random
+    big_pdf = _make_flate_pdf(content_bytes=b"BT /F1 12 Tf (A) Tj ET " + random.Random(0).randbytes(520_000))
+    vec_big, skip_big = fmod.extract_pdf_decomp_features(big_pdf)
+    assert skip_big == "max_uri_scan_bytes"
+    assert bool(np.all(np.isnan(vec_big[16:36])))
+
+    # Block C warn_is_bomb(warn) triggers even when payload is NOT None
+    small_pdf = _make_flate_pdf(content_bytes=b"BT /F1 12 Tf (ok) Tj ET")
+    orig_read = fmod.read_stream_bounded
+    calls = {"n": 0}
+
+    def _fake_read(stream, pikepdf, *, max_stream_bytes=None):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            return b"BT (trunc) Tj ET", "entpackter Stream > Limit (Dekompressionsbombe-Verdacht)"
+        return orig_read(stream, pikepdf, max_stream_bytes=max_stream_bytes)
+
+    monkeypatch.setattr(fmod, "read_stream_bounded", _fake_read)
+    vec_c, skip_c = fmod.extract_pdf_decomp_features(small_pdf)
+    assert skip_c == "stream_bomb"
+    assert bool(np.all(np.isnan(vec_c[36:44])))

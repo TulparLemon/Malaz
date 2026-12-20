@@ -215,7 +215,7 @@ def _record_raw_byte_anomalies(data: bytes, vec: np.ndarray) -> None:
 
 
 def _fill_block_d_from_js(js_chunks: list[str], js_warnings: list[str], vec: np.ndarray) -> bool:
-    """Fill Block D [48..63]; returns True if JS analysis was truncated/incomplete."""
+    """Fill Block D [48..63]; retains limit flag vec[63]=1.0 when truncated/warned."""
     if not js_chunks:
         vec[48:63] = 0.0
         vec[63] = 1.0 if js_warnings else 0.0
@@ -344,11 +344,14 @@ def extract_pdf_decomp_features(
             if not is_stream and not is_dict:
                 continue
 
+            obj_type = ""
+            obj_subtype = ""
             try:
                 obj_type = str(obj.get(pikepdf.Name.Type) or "")
                 obj_subtype = str(obj.get(pikepdf.Name.Subtype) or "")
             except Exception:
-                continue
+                _note_skip("object_parse_error")
+                block_a_incomplete = True
 
             if obj_type == "/ObjStm":
                 a_counts[0] += 1
@@ -395,9 +398,13 @@ def extract_pdf_decomp_features(
             try:
                 aa_obj = obj.get(pikepdf.Name.AA)
                 if isinstance(aa_obj, pikepdf.Dictionary):
-                    for _, aa_val in list(aa_obj.items())[:16]:
-                        if isinstance(aa_val, pikepdf.Dictionary):
-                            action_dicts.append((aa_val, 1))
+                    if len(aa_obj) > 16:
+                        _note_skip("max_aa_entries")
+                        block_b_incomplete = True
+                    else:
+                        for _, aa_val in aa_obj.items():
+                            if isinstance(aa_val, pikepdf.Dictionary):
+                                action_dicts.append((aa_val, 1))
             except Exception:
                 pass
             seen_local_ids: set[int] = set()
@@ -482,10 +489,20 @@ def extract_pdf_decomp_features(
                 sample = payload if plen <= 262_144 else payload[:262_144]
                 if sample:
                     entropies.append(float(shannon_entropy(sample)))
-                if plen <= 512_000 and len(seen_uris) < MAX_OBJECTS:
+                if plen > 512_000:
+                    _note_skip("max_uri_scan_bytes")
+                    block_b_incomplete = True
+                elif len(seen_uris) >= MAX_OBJECTS:
+                    _note_skip("max_uris")
+                    block_b_incomplete = True
+                else:
                     for m in _URI_IN_STREAM_RE.finditer(payload):
                         u = m.group(0).decode("ascii", errors="ignore")
-                        if u and u not in seen_uris and len(seen_uris) < MAX_OBJECTS:
+                        if u and u not in seen_uris:
+                            if len(seen_uris) >= MAX_OBJECTS:
+                                _note_skip("max_uris")
+                                block_b_incomplete = True
+                                break
                             seen_uris.add(u)
                             _classify_uri_into(u, uri_counters)
 
@@ -572,12 +589,11 @@ def extract_pdf_decomp_features(
                     res = page.get(pikepdf.Name.Resources)
                     xobjs = res.get(pikepdf.Name.XObject) if res is not None else None
                     if xobjs is not None:
-                        xobj_items = list(xobjs.items())
-                        if len(xobj_items) > MAX_PAGE_XOBJS:
+                        if len(xobjs) > MAX_PAGE_XOBJS:
                             _note_skip("max_page_xobjs")
                             block_c_incomplete = True
                             break
-                        for _, xo in xobj_items:
+                        for _, xo in xobjs.items():
                             try:
                                 if str(xo.get(pikepdf.Name.Subtype) or "") == "/Image":
                                     w = _safe_float(xo.get(pikepdf.Name.Width)) or 0.0
@@ -605,11 +621,14 @@ def extract_pdf_decomp_features(
                     contents = None
                 if contents is None:
                     continue
-                streams = list(contents) if isinstance(contents, pikepdf.Array) else [contents]
-                if len(streams) > MAX_PAGE_STREAMS:
-                    _note_skip("max_page_streams")
-                    block_c_incomplete = True
-                    break
+                if isinstance(contents, pikepdf.Array):
+                    if len(contents) > MAX_PAGE_STREAMS:
+                        _note_skip("max_page_streams")
+                        block_c_incomplete = True
+                        break
+                    streams = list(contents)
+                else:
+                    streams = [contents]
                 for st in streams:
                     if content_budget <= 0 or ops_seen >= MAX_CONTENT_STREAM_OPS:
                         _note_skip(
@@ -626,8 +645,12 @@ def extract_pdf_decomp_features(
                     payload, warn = read_stream_bounded(
                         st, pikepdf, max_stream_bytes=min(1024 * 1024, max(1, content_budget))
                     )
+                    if warn is not None and warn_is_bomb(warn):
+                        _note_skip("stream_bomb")
+                        block_c_incomplete = True
+                        break
                     if payload is None:
-                        _note_skip("stream_bomb" if (warn and warn_is_bomb(warn)) else "stream_decode_error")
+                        _note_skip("stream_decode_error")
                         block_c_incomplete = True
                         break
                     content_budget -= len(payload)
