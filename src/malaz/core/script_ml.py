@@ -1,7 +1,7 @@
 """Pure-NumPy GBDT inference and integrity-pinned model loader for Offline Script-ML.
 
 Layer 2 module (regex-free; zero ``gui``/``workers``/``PySide6``/``pefile``/
-``lightgbm``/``scipy`` dependencies). Loads ``rules/models/script_ml_v1.npz``
+``lightgbm``/``scipy`` dependencies). Loads ``rules/models/script_ml_v2.npz``
 via the shared hardened engine in :mod:`malaz.core.gbdt_ml` and extracts 160
 deterministic script/HTML/SVG features via :mod:`malaz.core.script_ml_features`.
 """
@@ -30,11 +30,11 @@ SCRIPT_ML_MODEL_MAX_BYTES: int = 2 * 1024 * 1024
 SCRIPT_ML_MODEL_ZIP_MAX_UNCOMPRESSED_BYTES: int = 16 * 1024 * 1024
 SCRIPT_ML_MODEL_MAX_DEPTH: int = 32
 
-# Pinned SHA-256 of rules/models/script_ml_v1.npz (pinned after training & export).
+# Pinned SHA-256 of rules/models/script_ml_v2.npz (pinned after training & export).
 # Fail-closed: an empty or mismatched pin always raises ScriptMlModelError ->
 # SCRIPT_ML_UNAVAILABLE.
 SCRIPT_ML_MODEL_SHA256: str = (
-    "4b25c42a8d7fe068c3f4a360df63866ac526ab385479a9e22c48c63393ac7fd0"
+    "88836e743463e54e35dfb10576a08109d02005d184ca88e4259dc8ca023341d1"
 )
 
 if SCRIPT_ML_MODEL_MAX_BYTES >= SCRIPT_ML_MODEL_ZIP_MAX_UNCOMPRESSED_BYTES:

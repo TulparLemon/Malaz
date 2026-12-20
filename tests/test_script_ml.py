@@ -70,7 +70,7 @@ def _make_synthetic_script_model(
     """Build a valid minimal Pure-NumPy GBDT .npz under ``rules_root/models/``."""
     models_dir = rules_root / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
-    model_path = models_dir / "script_ml_v1.npz"
+    model_path = models_dir / "script_ml_v2.npz"
 
     if split_feature is None:
         left_child = np.array([-1], dtype=np.int32)
@@ -797,7 +797,7 @@ def test_feature_extractor_large_deobf_tokens_preserved_in_block5() -> None:
 
 
 def test_bundled_script_ml_model_loads_with_pinned_sha256_and_scores_clean_js() -> None:
-    """Spec 024: bundled rules/models/script_ml_v1.npz must verify SHA-256 and score clean JS."""
+    """Spec 024: bundled rules/models/script_ml_v2.npz must verify SHA-256 and score clean JS."""
     clear_script_ml_cache()
     model = load_script_ml_model()
     assert len(model.tree_offsets) > 0

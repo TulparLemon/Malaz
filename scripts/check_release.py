@@ -210,7 +210,7 @@ _EXPECTED_ML_MODELS: frozenset[str] = frozenset(
         "pdf_ember2024_v1.npz",
         "pdf_struct_ml_v1.npz",
         "pdf_decomp_ml_v1.npz",
-        "script_ml_v1.npz",
+        "script_ml_v2.npz",
     }
 )
 
@@ -231,7 +231,7 @@ def _pinned_ml_model_sha256s() -> dict[str, str]:
         "pdf_ember2024_v1.npz": (PDF_ML_MODEL_SHA256 or "").strip().lower(),
         "pdf_struct_ml_v1.npz": (PDF_STRUCT_ML_MODEL_SHA256 or "").strip().lower(),
         "pdf_decomp_ml_v1.npz": (PDF_DECOMP_ML_MODEL_SHA256 or "").strip().lower(),
-        "script_ml_v1.npz": (SCRIPT_ML_MODEL_SHA256 or "").strip().lower(),
+        "script_ml_v2.npz": (SCRIPT_ML_MODEL_SHA256 or "").strip().lower(),
     }
 
 
