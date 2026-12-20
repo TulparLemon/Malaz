@@ -636,3 +636,112 @@ def test_proxy_connect_request_and_403_fail_closed(tmp_path, monkeypatch):
     )
     assert list(out_dir.rglob("*.zip")) == []
     assert list(out_dir.rglob("*.part")) == []
+
+
+def test_load_exclude_hashes_formats_and_fail_closed(tmp_path: Path) -> None:
+    """load_exclude_hashes parses text/JSON formats and fails closed on bad inputs."""
+    sha_a = "a" * 64
+    sha_b = "b" * 64
+    sha_c = "c" * 64
+
+    txt_file = tmp_path / "exclude.txt"
+    txt_file.write_text(f"# comment\n{sha_a.upper()}  # inline\n\n{sha_b}\n", encoding="utf-8")
+    assert lab_fetch.load_exclude_hashes(txt_file) == frozenset({sha_a, sha_b})
+
+    fmap = tmp_path / "family_map.json"
+    fmap.write_text(json.dumps({sha_a: "AgentTesla", sha_c: "Gozi", "bad": "ignored"}), encoding="utf-8")
+    assert lab_fetch.load_exclude_hashes(fmap) == frozenset({sha_a, sha_c})
+
+    summ = tmp_path / "fetch_summary.json"
+    summ.write_text(json.dumps({"downloaded_sha256": [sha_b, "not-a-hash"]}), encoding="utf-8")
+    assert lab_fetch.load_exclude_hashes(summ) == frozenset({sha_b})
+
+    man = tmp_path / "manifest.json"
+    man.write_text(json.dumps({"samples": [{"sha256": sha_a}, {"sha256": sha_c}]}), encoding="utf-8")
+    assert lab_fetch.load_exclude_hashes(man) == frozenset({sha_a, sha_c})
+
+    arr = tmp_path / "list.json"
+    arr.write_text(json.dumps([sha_a, {"sha256": sha_b}]), encoding="utf-8")
+    assert lab_fetch.load_exclude_hashes(arr) == frozenset({sha_a, sha_b})
+
+    # Fail-closed checks
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(tmp_path / "missing.txt")
+
+    bad_line = tmp_path / "bad.txt"
+    bad_line.write_text("not-a-sha256\n", encoding="utf-8")
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(bad_line)
+
+    nul_file = tmp_path / "nul.txt"
+    nul_file.write_bytes(sha_a.encode("ascii") + b"\x00\n")
+    with pytest.raises(lab_fetch.FetchConfigError):
+        lab_fetch.load_exclude_hashes(nul_file)
+
+
+def test_fetch_samples_skips_excluded_hashes_and_fetches_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Excluded hashes must be skipped before download so max_total fills with new files."""
+    sha_old = "1" * 64
+    sha_new = "2" * 64
+    queried: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes, headers: dict[str, str] | None = None) -> None:
+            self._buf = body
+            self._pos = 0
+            self.status = 200
+            self._headers = headers or {}
+
+        def getheader(self, name: str) -> str | None:
+            return self._headers.get(name)
+
+        def read(self, n: int = -1) -> bytes:
+            if self._pos >= len(self._buf):
+                return b""
+            chunk = self._buf[self._pos :] if n < 0 else self._buf[self._pos : self._pos + n]
+            self._pos += len(chunk)
+            return chunk
+
+        def close(self) -> None:
+            return None
+
+    class _FakeConn:
+        def close(self) -> None:
+            return None
+
+    def _fake_post(_host, _port, _path, form, **_kw):
+        q = form["query"]
+        if q == "get_file_type":
+            assert form["limit"] == "10"
+            body = json.dumps(
+                {
+                    "query_status": "ok",
+                    "data": [
+                        {"sha256_hash": sha_old, "signature": "OldFam"},
+                        {"sha256_hash": sha_new, "signature": "NewFam"},
+                    ],
+                }
+            ).encode("utf-8")
+            return _FakeConn(), _FakeResp(body)
+        queried.append(form["sha256_hash"])
+        zbytes = b"PK\x03\x04fakezip"
+        return _FakeConn(), _FakeResp(zbytes, {"Content-Length": str(len(zbytes))})
+
+    monkeypatch.setattr(lab_fetch, "_post_form_open", _fake_post)
+    out = tmp_path / "lab_out"
+    summary = lab_fetch.fetch_samples(
+        out_dir=out,
+        file_types=["js"],
+        api_key="dummykey1234",
+        per_type=10,
+        max_total=1,
+        exclude_hashes=frozenset({sha_old}),
+    )
+    assert summary["skipped_excluded"] == 1
+    assert summary["downloaded"] == 1
+    assert summary["downloaded_sha256"] == [sha_new]
+    assert queried == [sha_new]
+    assert (out / "zips" / f"{sha_new}.zip").is_file()
+    assert not (out / "zips" / f"{sha_old}.zip").exists()
