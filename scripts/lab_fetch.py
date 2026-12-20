@@ -527,7 +527,7 @@ def load_exclude_hashes(path: Path) -> frozenset[str]:
         raise FetchConfigError(
             f"--exclude-hashes-file exceeds {MAX_EXCLUDE_FILE_BYTES}-byte cap"
         )
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(str(path), flags)
         with os.fdopen(fd, "rb") as fh:
@@ -548,7 +548,9 @@ def load_exclude_hashes(path: Path) -> frozenset[str]:
     hashes: set[str] = set()
 
     def _add(raw_val: object) -> None:
-        hs = str(raw_val).strip().lower()
+        if not isinstance(raw_val, str):
+            return
+        hs = raw_val.strip().lower()
         if _SHA256_RE.fullmatch(hs):
             hashes.add(hs)
             if len(hashes) > MAX_EXCLUDE_HASHES:
@@ -560,7 +562,7 @@ def load_exclude_hashes(path: Path) -> frozenset[str]:
     if stripped.startswith(("{", "[")):
         try:
             doc = json.loads(text)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise FetchConfigError(f"invalid JSON in --exclude-hashes-file: {exc}") from exc
         if isinstance(doc, list):
             for item in doc:
@@ -569,10 +571,18 @@ def load_exclude_hashes(path: Path) -> frozenset[str]:
                 elif isinstance(item, dict) and "sha256" in item:
                     _add(item["sha256"])
         elif isinstance(doc, dict):
-            if isinstance(doc.get("downloaded_sha256"), list):
+            if "downloaded_sha256" in doc:
+                if not isinstance(doc["downloaded_sha256"], list):
+                    raise FetchConfigError(
+                        "--exclude-hashes-file 'downloaded_sha256' must be a JSON array"
+                    )
                 for item in doc["downloaded_sha256"]:
                     _add(item)
-            elif isinstance(doc.get("samples"), list):
+            elif "samples" in doc:
+                if not isinstance(doc["samples"], list):
+                    raise FetchConfigError(
+                        "--exclude-hashes-file 'samples' must be a JSON array"
+                    )
                 for item in doc["samples"]:
                     if isinstance(item, dict) and "sha256" in item:
                         _add(item["sha256"])
