@@ -352,3 +352,67 @@ def make_pdf_indicator(
     """Build a PDF pipeline indicator with ``source`` defaulted."""
     kwargs.setdefault("source", source)
     return Indicator(rule_id=rule_id, title=title, **kwargs)
+
+
+# Shared white-fill-text content-stream detector (reused by pdf_pipeline & pdf_decomp_ml_features).
+_ZAHL = rb"(?:\d+(?:\.\d*)?|\.\d+)"
+_FARB_OP = re.compile(
+    rb"(?<![\w.])("
+    + _ZAHL
+    + rb"(?:\s+"
+    + _ZAHL
+    + rb"){0,3})\s+(rg|sc|scn|g|k)\b"
+)
+_TEXT_OP = re.compile(
+    rb"(?:\((?:[^()\\]|\\.)*\)\s*Tj|\[(?:[^\]\\]|\\.)*\]\s*TJ)"
+)
+_PDF_TOKEN = re.compile(
+    rb"\((?:[^()\\]|\\.)*\)"
+    rb"|<[0-9A-Fa-f\s]*>"
+    rb"|\[(?:[^\[\]\\]|\\.)*\]"
+    rb"|%[^\r\n]*"
+    rb"|\S+"
+)
+
+
+def _farbe_ist_weiss(operator: bytes, werte: list[float]) -> bool:
+    """Return True if a fill-colour operator paints white."""
+    if operator == b"g":
+        return len(werte) == 1 and werte[0] >= 0.999
+    if operator == b"rg":
+        return len(werte) == 3 and all(w >= 0.999 for w in werte)
+    if operator == b"k":
+        return len(werte) == 4 and all(w <= 0.001 for w in werte)
+    if operator in (b"sc", b"scn"):
+        if len(werte) == 1:
+            return werte[0] >= 0.999
+        if len(werte) == 3:
+            return all(w >= 0.999 for w in werte)
+        if len(werte) == 4:
+            return all(w <= 0.001 for w in werte)
+    return False
+
+
+def has_white_fill_text(inhalt: bytes) -> bool:
+    """Return True if text is drawn with a white fill colour (invisible)."""
+    letzte_farbe_weiss = False
+    pos = 0
+    while pos < len(inhalt):
+        treffer = _PDF_TOKEN.search(inhalt, pos)
+        if treffer is None:
+            break
+        start = treffer.start()
+        if letzte_farbe_weiss and _TEXT_OP.match(inhalt, start):
+            return True
+        token = treffer.group()
+        if token[:1] == b"%":
+            pos = treffer.end()
+            continue
+        farbe = _FARB_OP.match(inhalt, start)
+        if farbe is not None:
+            werte = [float(w) for w in farbe.group(1).split()]
+            letzte_farbe_weiss = _farbe_ist_weiss(farbe.group(2), werte)
+            pos = farbe.end()
+            continue
+        pos = treffer.end()
+    return False

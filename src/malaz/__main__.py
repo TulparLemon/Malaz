@@ -626,6 +626,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--extract-pdf-decomp-features",
+        metavar="CORPUS_DIR",
+        default=None,
+        help=(
+            "Air-Gap-Labor: anonyme 64-Dim-PDF-/FlateDecode-Feature-Vektoren exportieren "
+            "(erfordert MALAZ_LAB_MODE=1, --manifest und --out)"
+        ),
+    )
+    parser.add_argument(
         "--manifest",
         metavar="MANIFEST.json",
         default=None,
@@ -703,8 +712,40 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.out),
         )
 
+    if args.extract_pdf_decomp_features is not None:
+        if os.environ.get("MALAZ_LAB_MODE") != "1":
+            print(
+                "FEHLER: --extract-pdf-decomp-features ist nur im isolierten Labor "
+                "erlaubt (erfordert Umgebungsvariable MALAZ_LAB_MODE=1).",
+                file=sys.stderr,
+            )
+            return 2
+        if (
+            args.extract_script_features is not None
+            or args.cli
+            or args.evaluate
+            or args.quick_scan
+            or args.status
+            or args.clamav_status
+            or args.files
+        ):
+            parser.error("--extract-pdf-decomp-features ist nicht mit anderen Modi kombinierbar.")
+        if not args.manifest or not args.out:
+            parser.error(
+                "--extract-pdf-decomp-features erfordert --manifest <DATEI> und --out <NPZ>."
+            )
+        from .lab.pdf_decomp_ml_extract import run_pdf_decomp_extract_cli
+
+        return run_pdf_decomp_extract_cli(
+            Path(args.extract_pdf_decomp_features),
+            Path(args.manifest),
+            Path(args.out),
+        )
     if args.manifest is not None or args.out is not None:
-        parser.error("--manifest und --out sind nur mit --extract-script-features erlaubt.")
+        parser.error(
+            "--manifest und --out sind nur mit --extract-script-features oder "
+            "--extract-pdf-decomp-features erlaubt."
+        )
 
     if args.quick_scan:
         conflicting = [

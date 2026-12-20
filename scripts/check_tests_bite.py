@@ -1198,8 +1198,16 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         name="pdf-struct-ml-double-cap-aus",
         file="src/malaz/pipelines/pdf_pipeline.py",
-        old="            weight = min(25, remaining_cap)",
-        new="            weight = 25",
+        old=(
+            "        remaining_cap = max(0, 35 - max(0, byte_ml_weight))\n"
+            '        if outcome.band == "high":\n'
+            "            weight = min(25, remaining_cap)"
+        ),
+        new=(
+            "        remaining_cap = max(0, 35 - max(0, byte_ml_weight))\n"
+            '        if outcome.band == "high":\n'
+            "            weight = 25"
+        ),
         test="tests/test_pdf_struct_ml.py::test_double_ml_anti_fp_cap_high_and_solo",
         why=(
             "DET-008b (#84): Ohne Doppel-ML-Deckel <= 35 eskalieren zwei ML-Modelle "
@@ -1215,6 +1223,59 @@ MUTATIONS: tuple[Mutation, ...] = (
         why=(
             "SEC-010 (#85): Ohne enable_includes(False) koennen Dritt-YARA-Feeds "
             "lokale/UNC-Dateien per include einlesen."
+        ),
+    ),
+    Mutation(
+        name="pdf-decomp-ml-sha-pin-aus",
+        file="src/malaz/core/pdf_decomp_ml.py",
+        old=(
+            'PDF_DECOMP_ML_MODEL_SHA256: str = '
+            '"91b90673f6b0dc909ec00a57f26320612c5bca7c40b5f0d522fc9f476a1a49ba"'
+        ),
+        new='PDF_DECOMP_ML_MODEL_SHA256: str = "0" * 64',
+        test="tests/test_pdf_decomp_ml.py::test_bundled_model_loads_matches_pin",
+        why="DET-009a (#87): Der feste SHA-256-Pin schuetzt pdf_decomp_ml_v1.npz vor Manipulation.",
+    ),
+    Mutation(
+        name="pdf-decomp-ml-multi-cap-aus",
+        file="src/malaz/core/scoring.py",
+        old='        "PDF_DECOMP_ML_HIGH",\n        "PDF_DECOMP_ML_SUSPICIOUS",',
+        new='',
+        test="tests/test_pdf_decomp_ml.py::test_single_source_multi_ml_cap_spec_029",
+        why="DET-009a (#88): Der Single-Source-Multi-ML-Deckel (<= 35 YELLOW) muss PDF_DECOMP_ML_* umfassen.",
+    ),
+    Mutation(
+        name="pdf-decomp-ml-inf-guard-aus",
+        file="src/malaz/core/pdf_decomp_ml.py",
+        old=(
+            '    if bool(np.any(np.isinf(vec))):\n'
+            '        return PdfDecompMlOutcome("skipped", None, None, "invalid_inf", None)'
+        ),
+        new='    if False:\n        return PdfDecompMlOutcome("skipped", None, None, "invalid_inf", None)',
+        test="tests/test_pdf_decomp_ml.py::test_score_accepts_nan_and_rejects_inf",
+        why="DET-009a (#89): +/-inf im PDF-Decomp-Feature-Vektor muss strikt abgelehnt werden.",
+    ),
+    Mutation(
+        name="pdf-decomp-ml-skipped-aus",
+        file="src/malaz/pipelines/pdf_pipeline.py",
+        old=(
+            "        out: list[Indicator] = []\n"
+            "        if extract_skip is not None:\n"
+            "            out.append(\n"
+            "                self._indicator(\n"
+            '                    "PDF_DECOMP_ML_SKIPPED",'
+        ),
+        new=(
+            "        out: list[Indicator] = []\n"
+            "        if False:\n"
+            "            out.append(\n"
+            "                self._indicator(\n"
+            '                    "PDF_DECOMP_ML_SKIPPED",'
+        ),
+        test="tests/test_pdf_decomp_ml.py::test_pdf_pipeline_emits_skipped_and_caps_multi_ml",
+        why=(
+            "DET-009a (#90): Bei unvollstaendiger Merkmalsextraktion muss "
+            "PDF_DECOMP_ML_SKIPPED emittiert werden (kein stilles GRUEN)."
         ),
     ),
     Mutation(

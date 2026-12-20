@@ -143,10 +143,14 @@ def extract_pdf_struct_keywords(
             vec[idx] = float(max(0, data.count(b"stream") - endstream_cnt))
         elif name == "xref":
             vec[idx] = float(max(0, data.count(b"xref") - startxref_cnt))
-        elif name == "page_command":
-            vec[idx] = float(sum(1 for _ in _PAGE_KEY_RE.finditer(data)))
-        elif name == "AA":
-            vec[idx] = float(sum(1 for _ in _AA_KEY_RE.finditer(data)))
+        elif name in ("page_command", "AA"):
+            pat = _PAGE_KEY_RE if name == "page_command" else _AA_KEY_RE
+            hit_count = 0
+            for _ in pat.finditer(data):
+                hit_count += 1
+                if deadline is not None and (hit_count & 1023) == 0 and time.monotonic() >= deadline:
+                    return None, "deadline"
+            vec[idx] = float(hit_count)
         else:
             vec[idx] = float(data.count(token))
     return vec, None

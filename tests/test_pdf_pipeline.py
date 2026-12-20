@@ -1164,6 +1164,8 @@ def test_javascript_praesenz_ist_gelb_nicht_gruen(monkeypatch):
     # Isolate JS keyword-weight verdict from Offline PDF-ML (Spec 023), otherwise
     # PDF_ML_HIGH (+35) would both elevate this stub to RED and mask a weight-0 regression.
     monkeypatch.setattr(config, "PDF_ML_ENABLED", False)
+    monkeypatch.setattr(config, "PDF_STRUCT_ML_ENABLED", False)
+    monkeypatch.setattr(config, "PDF_DECOMP_ML_ENABLED", False)
     roh = _pdf(b"<</S/JavaScript/JS(app.alert\\(1\\);)>>")
     inds = PdfPipeline().analyze(_ctx(roh))
     js = [i for i in inds if i.rule_id in ("PDF_KW_JS", "PDF_KW_JavaScript")]

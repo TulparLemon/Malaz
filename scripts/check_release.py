@@ -196,13 +196,20 @@ _ML_MODEL_LICENSES: tuple[tuple[str, str, str], ...] = (
         "rules/models/LICENSE-RIT-PDFMal-2026.txt",
         "required MIT license file for bundled RIT-PDFMal-2026 model is missing",
     ),
+    (
+        "rules/models/license-pdf-decomp-ml.txt",
+        "rules/models/LICENSE-PDF-Decomp-ML.txt",
+        "required GPL-3.0-or-later license file for bundled PDF-Decomp-ML model is missing",
+    ),
 )
 _ML_MODEL_MAX_BYTES = 3 * 1024 * 1024
+_ML_TOTAL_MAX_BYTES = int(4.5 * 1024 * 1024)
 _EXPECTED_ML_MODELS: frozenset[str] = frozenset(
     {
         "pe_ember2024_v1.npz",
         "pdf_ember2024_v1.npz",
         "pdf_struct_ml_v1.npz",
+        "pdf_decomp_ml_v1.npz",
         "script_ml_v1.npz",
     }
 )
@@ -213,6 +220,7 @@ def _pinned_ml_model_sha256s() -> dict[str, str]:
     src_dir = str(Path(__file__).resolve().parent.parent / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
+    from malaz.core.pdf_decomp_ml import PDF_DECOMP_ML_MODEL_SHA256
     from malaz.core.pdf_ml import PDF_ML_MODEL_SHA256
     from malaz.core.pdf_struct_ml import PDF_STRUCT_ML_MODEL_SHA256
     from malaz.core.pe_ml import PE_ML_MODEL_SHA256
@@ -222,6 +230,7 @@ def _pinned_ml_model_sha256s() -> dict[str, str]:
         "pe_ember2024_v1.npz": (PE_ML_MODEL_SHA256 or "").strip().lower(),
         "pdf_ember2024_v1.npz": (PDF_ML_MODEL_SHA256 or "").strip().lower(),
         "pdf_struct_ml_v1.npz": (PDF_STRUCT_ML_MODEL_SHA256 or "").strip().lower(),
+        "pdf_decomp_ml_v1.npz": (PDF_DECOMP_ML_MODEL_SHA256 or "").strip().lower(),
         "script_ml_v1.npz": (SCRIPT_ML_MODEL_SHA256 or "").strip().lower(),
     }
 
@@ -322,6 +331,15 @@ def _check_ml_model_entries(
                 )
             )
 
+    total_ml_bytes = sum(sz for _, sz in found_names.values())
+    if total_ml_bytes > _ML_TOTAL_MAX_BYTES:
+        findings.append(
+            Finding(
+                "rules/models",
+                "ml-total-size",
+                f"bundled ML models exceed global budget ({total_ml_bytes} > {_ML_TOTAL_MAX_BYTES})",
+            )
+        )
     expected_lower = {name.lower() for name in _EXPECTED_ML_MODELS}
     if set(found_names) != expected_lower:
         missing = sorted(expected_lower - set(found_names))

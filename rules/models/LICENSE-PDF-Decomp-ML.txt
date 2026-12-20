@@ -1,0 +1,16 @@
+Malaz Offline Decompressed /FlateDecode PDF-ML Model (pdf_decomp_ml_v1.npz)
+License: GPL-3.0-or-later (identical to Malaz)
+
+Provenance:
+- Clean-room 64-dimension feature extractor implemented in:
+  src/malaz/pipelines/pdf_decomp_ml_features.py
+- Pure-NumPy inference engine implemented in:
+  src/malaz/core/pdf_decomp_ml.py
+- No third-party extractor code or non-commercial/CC-BY-NC-SA datasets were used.
+- Benign training/calibration features come strictly from SPDX-licensed
+  open-source PDFs (pdf_clean_oss_v2) and clean-cal-v1 (clean-vb100 excluded).
+- Malicious training features were extracted exclusively inside an air-gapped
+  VM from MalwareBazaar dev-split samples as anonymous numeric vectors
+  (allow_pickle=False, zero strings/filenames/URLs/hashes exported).
+- Model size: 30,722 bytes (SHA-256:
+  91b90673f6b0dc909ec00a57f26320612c5bca7c40b5f0d522fc9f476a1a49ba).
