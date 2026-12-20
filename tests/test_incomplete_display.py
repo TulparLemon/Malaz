@@ -177,6 +177,8 @@ def test_jede_stufenmeldung_ist_entweder_gemeldet_oder_bewusst_ausgenommen():
         "PE_ML_UNAVAILABLE",
         "PDF_ML_SKIPPED",
         "PDF_ML_UNAVAILABLE",
+        "PDF_STRUCT_ML_SKIPPED",
+        "PDF_STRUCT_ML_UNAVAILABLE",
         "SCRIPT_ML_SKIPPED",
         "SCRIPT_ML_UNAVAILABLE",
         "HEIC_BOX_LIMIT",

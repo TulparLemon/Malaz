@@ -24,6 +24,7 @@ from pathlib import PurePosixPath
 
 from .. import config
 from ..core.pdf_ml import PDF_ML_DEADLINE_SECONDS, score_pdf_bytes
+from ..core.pdf_struct_ml import PDF_STRUCT_ML_DEADLINE_SECONDS, score_pdf_struct_bytes
 from ..core.risky_types import RISKY_SUFFIXES
 from ..models import (
     CAT_SCRIPT,
@@ -357,7 +358,16 @@ class PdfPipeline(Pipeline):
 
         # Offline PDF-ML (Spec 023) operates on raw bytes independently of _open_pdf
         # so encrypted and structurally broken malware PDFs are still scored.
-        indicators.extend(self._pdf_ml(ctx))
+        byte_ml_indicators = self._pdf_ml(ctx)
+        indicators.extend(byte_ml_indicators)
+        byte_ml_weight = sum(
+            i.weight
+            for i in byte_ml_indicators
+            if i.rule_id in ("PDF_ML_HIGH", "PDF_ML_SUSPICIOUS") and i.weight is not None
+        )
+        # Complement byte-level PDF-ML with 29-keyword structural ML (DET-008b, MIT).
+        # Combined ML weight is strictly capped at 35 (YELLOW) without deterministic evidence.
+        indicators.extend(self._pdf_struct_ml(ctx, byte_ml_weight=byte_ml_weight))
 
         pdf, enc_indicator = self._open_pdf(ctx)
         if enc_indicator is not None:
@@ -649,6 +659,137 @@ class PdfPipeline(Pipeline):
                     severity=Severity.MEDIUM,
                     category=CAT_STRUCTURE,
                     weight=20,
+                )
+            ]
+        return []
+
+    # -- stage 1c: offline PDF structural keyword ML (DET-008b, MIT) -------- #
+
+    def _pdf_struct_ml(self, ctx: AnalysisContext, *, byte_ml_weight: int = 0) -> list[Indicator]:
+        if not config.PDF_STRUCT_ML_ENABLED:
+            return []
+
+        data = ctx.data
+        if (
+            len(data) == 0
+            or len(data) < ctx.size
+            or len(data) > config.PDF_ML_INPUT_MAX_BYTES
+        ):
+            return [
+                self._indicator(
+                    "PDF_STRUCT_ML_SKIPPED",
+                    "Offline-PDF-Struktur-ML übersprungen",
+                    detail=(
+                        "Offline-PDF-Struktur-ML wurde uebersprungen (leere, gekuerzte oder zu "
+                        f"grosse PDF-Datei: {ctx.size} Bytes; Limit "
+                        f"{config.PDF_ML_INPUT_MAX_BYTES} Bytes)."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        now = time.monotonic()
+        if ctx.deadline is not None:
+            if now >= ctx.deadline:
+                return [
+                    self._indicator(
+                        "PDF_STRUCT_ML_SKIPPED",
+                        "Offline-PDF-Struktur-ML übersprungen",
+                        detail="Offline-PDF-Struktur-ML uebersprungen (Scan-Zeitbudget erschoepft).",
+                        severity=Severity.INFO,
+                        category=CAT_STRUCTURE,
+                        weight=0,
+                    )
+                ]
+            eff_deadline = min(ctx.deadline, now + PDF_STRUCT_ML_DEADLINE_SECONDS)
+        else:
+            eff_deadline = now + PDF_STRUCT_ML_DEADLINE_SECONDS
+
+        try:
+            outcome = score_pdf_struct_bytes(data, deadline=eff_deadline)
+        except Exception as exc:
+            logger.warning("Offline PDF-Struct-ML failed: %s", exc)
+            return [
+                self._indicator(
+                    "PDF_STRUCT_ML_UNAVAILABLE",
+                    "Offline-PDF-Struktur-ML nicht verfügbar",
+                    detail=(
+                        "Offline-PDF-Struktur-ML-Auswertung fehlgeschlagen "
+                        f"({type(exc).__name__}: {exc})."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        if outcome.status == "unavailable":
+            return [
+                self._indicator(
+                    "PDF_STRUCT_ML_UNAVAILABLE",
+                    "Offline-PDF-Struktur-ML nicht verfügbar",
+                    detail=(
+                        "Offline-PDF-Struktur-ML-Modell konnte nicht geladen oder verifiziert werden "
+                        f"({outcome.skip_reason or 'unbekannter Fehler'})."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        if outcome.status == "skipped":
+            return [
+                self._indicator(
+                    "PDF_STRUCT_ML_SKIPPED",
+                    "Offline-PDF-Struktur-ML übersprungen",
+                    detail=(
+                        "Offline-PDF-Struktur-ML-Merkmalsextraktion uebersprungen "
+                        f"({outcome.skip_reason or 'Limit erreicht'})."
+                    ),
+                    severity=Severity.INFO,
+                    category=CAT_STRUCTURE,
+                    weight=0,
+                )
+            ]
+
+        prob = outcome.probability if outcome.probability is not None else 0.0
+        thr = outcome.threshold if outcome.threshold is not None else 0.0
+        # Double-ML anti-FP invariant: combined byte-ML + structural-ML weight never exceeds 35 (YELLOW).
+        remaining_cap = max(0, 35 - max(0, byte_ml_weight))
+        if outcome.band == "high":
+            weight = min(25, remaining_cap)
+            cap_note = " (Gewicht gegen PDF-ML auf max. 35 gedeckelt)" if weight < 25 else ""
+            return [
+                self._indicator(
+                    "PDF_STRUCT_ML_HIGH",
+                    "Offline-PDF-Struktur-ML: Hohes Risiko",
+                    detail=(
+                        f"Offline-PDF-Struktur-ML-Modell (RIT-PDFMal-2026) meldet hohes Risiko "
+                        f"({prob * 100:.1f} %, Schwelle {thr * 100:.1f} %){cap_note}."
+                    ),
+                    severity=Severity.MEDIUM,
+                    category=CAT_STRUCTURE,
+                    weight=weight,
+                )
+            ]
+        if outcome.band == "medium":
+            weight = min(15, remaining_cap)
+            cap_note = " (Gewicht gegen PDF-ML auf max. 35 gedeckelt)" if weight < 15 else ""
+            return [
+                self._indicator(
+                    "PDF_STRUCT_ML_SUSPICIOUS",
+                    "Offline-PDF-Struktur-ML: Auffällig",
+                    detail=(
+                        f"Offline-PDF-Struktur-ML-Modell (RIT-PDFMal-2026) meldet auffaellige "
+                        f"Struktur-Schluesselwoerter ({prob * 100:.1f} %, "
+                        f"Schwelle {thr * 100:.1f} %){cap_note}."
+                    ),
+                    severity=Severity.LOW,
+                    category=CAT_STRUCTURE,
+                    weight=weight,
                 )
             ]
         return []

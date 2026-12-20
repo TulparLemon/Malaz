@@ -969,8 +969,18 @@ MUTATIONS: tuple[Mutation, ...] = (
     Mutation(
         name="pdf-ml-high-threshold-aus",
         file="src/malaz/pipelines/pdf_pipeline.py",
-        old='        if outcome.band == "high":',
-        new='        if False and outcome.band == "high":',
+        old=(
+            '        if outcome.band == "high":\n'
+            "            return [\n"
+            "                self._indicator(\n"
+            '                    "PDF_ML_HIGH",'
+        ),
+        new=(
+            '        if False and outcome.band == "high":\n'
+            "            return [\n"
+            "                self._indicator(\n"
+            '                    "PDF_ML_HIGH",'
+        ),
         test="tests/test_pdf_ml.py::test_pdf_ml_pipeline_high_and_scoring",
         why=(
             "Spec 023 (#66): ohne PDF_ML_HIGH-Emission verliert das Offline-PDF-ML-"
@@ -1158,6 +1168,42 @@ MUTATIONS: tuple[Mutation, ...] = (
         why=(
             "DET-008c (#81): Ohne Per-Arch-Schwellen (Win32/Win64/Dot_Net) "
             "bremst Dot_Net die Win32-/Win64-Erkennung um ~3.8 pp TPR aus."
+        ),
+    ),
+    Mutation(
+        name="pdf-struct-ml-sha-pin-aus",
+        file="src/malaz/core/pdf_struct_ml.py",
+        old=(
+            'PDF_STRUCT_ML_MODEL_SHA256: str = '
+            '"8424e97e49f78478f345f9a6e29fbc7c0fce6118ac0e68b0fce86b0057560649"'
+        ),
+        new='PDF_STRUCT_ML_MODEL_SHA256: str = "0" * 64',
+        test="tests/test_pdf_struct_ml.py::test_bundled_model_loads_matches_pin_and_scores_clean_benign_pdf",
+        why=(
+            "DET-008b (#82): Der feste SHA-256-Pin schuetzt pdf_struct_ml_v1.npz "
+            "gegen Manipulation und fehlende Verifikation."
+        ),
+    ),
+    Mutation(
+        name="pdf-struct-ml-high-band-aus",
+        file="src/malaz/pipelines/pdf_pipeline.py",
+        old='        remaining_cap = max(0, 35 - max(0, byte_ml_weight))\n        if outcome.band == "high":',
+        new='        remaining_cap = max(0, 35 - max(0, byte_ml_weight))\n        if False:',
+        test="tests/test_pdf_struct_ml.py::test_double_ml_anti_fp_cap_high_and_solo",
+        why=(
+            "DET-008b (#83): Ohne PDF_STRUCT_ML_HIGH bleibt die strukturelle "
+            "RIT-PDFMal-2026-Erkennung still."
+        ),
+    ),
+    Mutation(
+        name="pdf-struct-ml-double-cap-aus",
+        file="src/malaz/pipelines/pdf_pipeline.py",
+        old="            weight = min(25, remaining_cap)",
+        new="            weight = 25",
+        test="tests/test_pdf_struct_ml.py::test_double_ml_anti_fp_cap_high_and_solo",
+        why=(
+            "DET-008b (#84): Ohne Doppel-ML-Deckel <= 35 eskalieren zwei ML-Modelle "
+            "ohne deterministischen Befund gemeinsam auf ROT."
         ),
     ),
 )

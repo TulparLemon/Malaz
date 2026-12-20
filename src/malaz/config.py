@@ -679,6 +679,10 @@ PDF_ML_ENABLED = True
 PDF_ML_INPUT_MAX_BYTES = MAX_READ_SIZE
 PDF_ML_MODEL_PATH = RULES_DIR / "models" / "pdf_ember2024_v1.npz"
 
+# Offline PDF Structural Keyword ML (DET-008b, MIT RIT-PDFMal-2026, 29-dim GBDT).
+PDF_STRUCT_ML_ENABLED = True
+PDF_STRUCT_ML_MODEL_PATH = RULES_DIR / "models" / "pdf_struct_ml_v1.npz"
+
 # Offline Script & HTML ML (Spec 024, 160-dim Pure-NumPy GBDT across 7 types).
 SCRIPT_ML_ENABLED = True
 SCRIPT_ML_INPUT_MAX_BYTES = 4 * 1024 * 1024
@@ -689,6 +693,7 @@ ENGINE_STATUS_RULE_IDS = frozenset(
         "CAPA_UNAVAILABLE",
         "PE_ML_UNAVAILABLE",
         "PDF_ML_UNAVAILABLE",
+        "PDF_STRUCT_ML_UNAVAILABLE",
         "SCRIPT_ML_UNAVAILABLE",
         # Die drei Listen-Marker sind derselbe Fall: sie sagen etwas ueber den
         # IMPORT-STAND dieser Maschine, nicht ueber die Datei. Im
