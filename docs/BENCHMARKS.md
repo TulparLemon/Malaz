@@ -223,3 +223,14 @@ Data-driven analysis of the remaining non-PDF misses on `mb-1k-docs` (`315` real
 | :--- | ---: | ---: | :--- |
 | `static_only` | `240/315 (76.2%)` -> **`253/315 (80.3%, +13 docs)`** | `26/40 (65.0%)` -> **`37/40 (92.5%, +27.5 pp)`** (`dev`: `54.2% -> 91.7%`, blind `test`: `81.2% -> 93.8%`) | **`passed: true`** (`recall_red_pp: +0.78 pp`, `fp_red_pp: 0.0`, `delta_unchecked: 0`) |
 | `full_offline` | `263/315 (83.5%)` -> **`270/315 (85.7%, +7 beyond AV+YARA+DIE)`** | `30/40 (75.0%)` -> **`37/40 (92.5%, +17.5 pp)`** (`dev`: `66.7% -> 91.7%`, blind `test`: `87.5% -> 93.8%`) | **`passed: true`** (`recall_red_pp: +0.00 pp`, `fp_red_pp: 0.0`, `delta_unchecked: -1`) |
+
+### 5.9 PE Section Entropy Sampling & Per-Architecture ML Thresholds (`DET-008c`)
+
+Targeted improvements derived from `mb-1k-pe` Day-1 (`73` real MalwareBazaar `dev` PEs: `27` `.exe` + `46` `.dll`, `0 / 107` benign `RED` FP) and `EMBER2024` `W47-52` validation shard analysis (`540,000` PEs; zero `test`/`challenge` peeking during calibration):
+
+- **Head/Mid/Tail PE section entropy sampling (`pe_pipeline.py`, mutation `#80`):** Sections `> 1 MiB` sample head (`512 KiB`), middle (`256 KiB`), and tail (`256 KiB`) strictly disjointly within the exact same `1 MiB` $O(1)$ budget while preserving `PE_SECTION_ENTROPY_LIMIT`.
+- **SHA-256-pinned per-architecture PE-ML thresholds (`pe_ml.py`, mutation `#81`):** Enforces strict `(magic, machine)` pairing and section-backed `IMAGE_COR20_HEADER` verification (`cb >= 72`, metadata RVA/size > 0) before selecting per-arch thresholds against `PE_ML_MODEL_SHA256`:
+  - `Win32`: `t_med = 0.975267`, `t_high = 0.994500` (`EMBER2024 Win32_test` 1/10th: `71.97% -> 76.74%`, `+4.77 pp` TPR_u at `0.0502%` FPR_u; `0 / 92` real benign hits, `max = 0.0097`)
+  - `Win64`: `t_med = 0.991119`, `t_high = 0.995465` (`EMBER2024 Win64_test` 1/10th: `78.04% -> 81.34%`, `+3.30 pp` TPR_u at `0.0167%` FPR_u; `0 / 260` real benign hits, `max = 0.0307`)
+  - `Dot_Net`: `t_med = 0.994433`, `t_high = 0.997899` (`EMBER2024 Dot_Net_test` 1/10th: `71.89%` TPR_u at `0.0331%` FPR_u; `0 / 7` real benign hits, `max = 0.0260`; `t_high` stricter than Spec-021b global `0.997757`)
+  - **Combined (`53,848` benign / `54,152` malicious unsigned test sample):** **`73.39% -> 77.23%` (`+3.84 pp` TPR_u) at `0.0409%` (`<= 0.05%`) FPR_u**, **`0 / 164` golden benign drift**, and **2 malicious PE fixture upgrades** (`malicious/no_imports.exe`: `YELLOW 20 -> 35`, `malicious/with_pdb.exe`: `GREEN 5 -> YELLOW 20`).

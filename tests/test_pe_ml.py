@@ -677,40 +677,137 @@ def test_pe_ml_pipeline_high_and_scoring(
     assert compute_score([*res_high, pe_unsigned, pe_rwx, *av_clean_2]).score == 42
 
 
-def _make_stub_pe(machine: int, *, magic: int = 0x010B, clr_rva: int = 0, clr_size: int = 0) -> bytes:
+def _make_stub_pe(
+    machine: int,
+    *,
+    magic: int = 0x010B,
+    clr_rva: int = 0,
+    clr_size: int = 0,
+    with_backed_cor20: bool = False,
+    cor20_cb: int = 72,
+    cor20_meta_rva: int = 0x2100,
+    cor20_meta_size: int = 0x100,
+    num_dirs: int = 16,
+    opt_size_override: int | None = None,
+) -> bytes:
     import struct
 
     dos = bytearray(0x40)
     dos[0:2] = b"MZ"
     struct.pack_into("<I", dos, 0x3C, 0x40)
-    opt_size = 0xE0 if magic == 0x010B else 0xF0
-    coff = struct.pack("<HHIIIHH", machine, 0, 0, 0, 0, opt_size, 0x0102)
-    opt = bytearray(opt_size)
-    struct.pack_into("<H", opt, 0, magic)
-    if magic == 0x010B:
-        struct.pack_into("<I", opt, 92, 16)
+    opt_size = (0xE0 if magic == 0x010B else 0xF0) if opt_size_override is None else opt_size_override
+    num_sections = 1 if with_backed_cor20 else 0
+    coff = struct.pack("<HHIIIHH", machine, num_sections, 0, 0, 0, opt_size, 0x0102)
+    opt = bytearray(max(opt_size, 0))
+    if opt_size >= 2:
+        struct.pack_into("<H", opt, 0, magic)
+    if magic == 0x010B and opt_size >= 96:
+        struct.pack_into("<I", opt, 92, num_dirs)
         dd_off = 96
-    else:
-        struct.pack_into("<I", opt, 108, 16)
+    elif magic == 0x020B and opt_size >= 112:
+        struct.pack_into("<I", opt, 108, num_dirs)
         dd_off = 112
-    if clr_rva or clr_size:
+    else:
+        dd_off = None
+    if dd_off is not None and (clr_rva or clr_size) and dd_off + 15 * 8 <= opt_size:
         struct.pack_into("<II", opt, dd_off + 14 * 8, clr_rva, clr_size)
-    return bytes(dos) + b"PE\x00\x00" + coff + bytes(opt)
+
+    if not with_backed_cor20:
+        return bytes(dos) + b"PE\x00\x00" + coff + bytes(opt)
+
+    sec_rva = 0x2000
+    sec_raw_size = 0x200
+    raw_ptr = 0x200
+    sec_hdr = struct.pack(
+        "<8sIIIIIIHHI",
+        b".text\x00\x00\x00",
+        sec_raw_size,
+        sec_rva,
+        sec_raw_size,
+        raw_ptr,
+        0,
+        0,
+        0,
+        0,
+        0x60000020,
+    )
+    header = (bytes(dos) + b"PE\x00\x00" + coff + bytes(opt) + sec_hdr).ljust(raw_ptr, b"\x00")
+    sec_data = bytearray(sec_raw_size)
+    struct.pack_into("<I", sec_data, 0, cor20_cb)
+    struct.pack_into("<II", sec_data, 8, cor20_meta_rva, cor20_meta_size)
+    return header + bytes(sec_data)
 
 
 def test_detect_pe_arch_and_bounds() -> None:
-    """detect_pe_arch classifies Win32, Win64, ARM64, Dot_Net and rejects junk."""
+    """detect_pe_arch enforces magic/machine pairing, backed COR20, and bounds."""
+    import struct
+
     from malaz.core.pe_ml import detect_pe_arch
 
     assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B)) == "Win32"
     assert detect_pe_arch(_make_stub_pe(0x8664, magic=0x020B)) == "Win64"
     assert detect_pe_arch(_make_stub_pe(0xAA64, magic=0x020B)) == "Win64"
-    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=72)) == "Dot_Net"
-    assert detect_pe_arch(_make_stub_pe(0x8664, magic=0x020B, clr_rva=0x2000, clr_size=80)) == "Dot_Net"
-    # Fake short COM descriptor (< 72 bytes) must NOT downgrade native Win32 to Dot_Net
-    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=8)) == "Win32"
-    # Unknown machine / malformed / non-MZ fail closed to "unknown"
+
+    # Real section-backed COR20 header -> Dot_Net
+    assert (
+        detect_pe_arch(
+            _make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=72, with_backed_cor20=True)
+        )
+        == "Dot_Net"
+    )
+    assert (
+        detect_pe_arch(
+            _make_stub_pe(0x8664, magic=0x020B, clr_rva=0x2000, clr_size=80, with_backed_cor20=True)
+        )
+        == "Dot_Net"
+    )
+
+    # M1: forged unbacked COM_DESCRIPTOR (no section / no COR20) MUST NOT downgrade Win32/Win64
+    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=72)) == "Win32"
+    assert detect_pe_arch(_make_stub_pe(0x8664, magic=0x020B, clr_rva=0x2000, clr_size=72)) == "Win64"
+    # Backed section but invalid cb < 72 or zero metadata -> stays native Win32
+    assert (
+        detect_pe_arch(
+            _make_stub_pe(
+                0x014C, magic=0x010B, clr_rva=0x2000, clr_size=72, with_backed_cor20=True, cor20_cb=40
+            )
+        )
+        == "Win32"
+    )
+    assert (
+        detect_pe_arch(
+            _make_stub_pe(
+                0x014C, magic=0x010B, clr_rva=0x2000, clr_size=72, with_backed_cor20=True, cor20_meta_size=0
+            )
+        )
+        == "Win32"
+    )
+    # Short clr_size < 72 or clr_rva == 0 -> stays native Win32
+    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=71)) == "Win32"
+    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, clr_rva=0, clr_size=72)) == "Win32"
+
+    # N1: magic/machine mismatch fails closed to unknown
+    assert detect_pe_arch(_make_stub_pe(0x8664, magic=0x010B)) == "unknown"
+    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x020B)) == "unknown"
+    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x0107)) == "unknown"
     assert detect_pe_arch(_make_stub_pe(0x01C0, magic=0x010B)) == "unknown"
+
+    # M3: strict bounds edge cases
+    assert detect_pe_arch(b"") == "unknown"
+    assert detect_pe_arch(b"MZ" + b"\x00" * 61) == "unknown"
+    bad_lfanew_low = bytearray(128)
+    bad_lfanew_low[0:2] = b"MZ"
+    struct.pack_into("<I", bad_lfanew_low, 0x3C, 0x20)
+    assert detect_pe_arch(bytes(bad_lfanew_low)) == "unknown"
+    bad_lfanew_hi = bytearray(128)
+    bad_lfanew_hi[0:2] = b"MZ"
+    struct.pack_into("<I", bad_lfanew_hi, 0x3C, 0x1000)
+    assert detect_pe_arch(bytes(bad_lfanew_hi)) == "unknown"
+    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, opt_size_override=1)) == "unknown"
+    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, opt_size_override=95)) == "unknown"
+    assert detect_pe_arch(_make_stub_pe(0x8664, magic=0x020B, opt_size_override=111)) == "unknown"
+    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, num_dirs=14)) == "Win32"
+    assert detect_pe_arch(_make_stub_pe(0x014C, magic=0x010B, num_dirs=0xFFFFFFFF)) == "Win32"
     assert detect_pe_arch(b"not a pe") == "unknown"
     assert detect_pe_arch(b"MZ" + b"\x00" * 100) == "unknown"
 
@@ -738,7 +835,7 @@ def test_resolve_pe_ml_thresholds_per_arch_and_pinning() -> None:
     assert (t_med_64, t_high_64) == PE_ML_PER_ARCH_THRESHOLDS["Win64"]
 
     t_med_dn, t_high_dn, arch_dn = resolve_pe_ml_thresholds(
-        _make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=72), model
+        _make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=72, with_backed_cor20=True), model
     )
     assert arch_dn == "Dot_Net"
     assert (t_med_dn, t_high_dn) == PE_ML_PER_ARCH_THRESHOLDS["Dot_Net"]
@@ -753,3 +850,41 @@ def test_resolve_pe_ml_thresholds_per_arch_and_pinning() -> None:
     t_med_o, t_high_o, arch_o = resolve_pe_ml_thresholds(_make_stub_pe(0x014C, magic=0x010B), other)
     assert arch_o == "global"
     assert (t_med_o, t_high_o) == (other.t_med, other.t_high)
+
+
+def test_pe_pipeline_uses_per_arch_thresholds_end_to_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M3: PePipeline._pe_ml must actually wire resolve_pe_ml_thresholds()."""
+    from pathlib import Path
+
+    import numpy as np
+
+    import malaz.pipelines.pe_pipeline as pe_mod
+    from malaz.core.pe_ml import PE_ML_MODEL_SHA256
+    from malaz.pipelines.base import AnalysisContext
+
+    class _FakeModel:
+        sha256 = PE_ML_MODEL_SHA256
+        t_med = 0.995464
+        t_high = 0.997757
+
+        def predict_proba(self, _f: object) -> float:
+            return 0.994600
+
+    fake_model = _FakeModel()
+    monkeypatch.setattr(pe_mod, "get_pe_ml_model", lambda: fake_model)
+    monkeypatch.setattr(pe_mod, "authenticode_status", lambda _ctx: "Unsigned")
+    monkeypatch.setattr(
+        pe_mod,
+        "extract_pe_ml_features",
+        lambda _data, deadline=None: (np.zeros(2558, dtype=np.float32), None),
+    )
+
+    win32 = _make_stub_pe(0x014C, magic=0x010B)
+    ctx_32 = AnalysisContext(path=Path("x32.exe"), data=win32, size=len(win32), detected_type="pe")
+    ids_32 = [ind.rule_id for ind in pe_mod.PePipeline()._pe_ml(ctx_32)]
+    assert ids_32 == ["PE_ML_HIGH"]
+
+    dotnet = _make_stub_pe(0x014C, magic=0x010B, clr_rva=0x2000, clr_size=72, with_backed_cor20=True)
+    ctx_dn = AnalysisContext(path=Path("dn.exe"), data=dotnet, size=len(dotnet), detected_type="pe")
+    ids_dn = [ind.rule_id for ind in pe_mod.PePipeline()._pe_ml(ctx_dn)]
+    assert ids_dn == ["PE_ML_SUSPICIOUS"]

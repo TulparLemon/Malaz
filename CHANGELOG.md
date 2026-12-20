@@ -26,7 +26,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Securit
   - Verified live on `mb-1k-docs` (`40` real MalwareBazaar RTFs: `24` `dev` + `16` blind `test`, `0/163` RED FP): RTF recall rose `65.0% -> 92.5%` (`static_only`, blind `test` `passed: true` `+0.78 pp` RED) and `75.0% -> 92.5%` (`full_offline`, `+7` RTFs missed by Defender+ClamAV+YARA+DIE, blind `test` `passed: true`, `delta_unchecked: -1`), with `0/860` RED FP and `28/28` clean RTFs `GREEN` on unburned `clean-vb100-v2-std`.
 - **Verification:** Added 19 mutation checks (`scripts/check_tests_bite.py`: `#61`–`#79`).
 - **PE section entropy Head/Mid/Tail sampling (`DET-008c`, #80):** Sections larger than 1 MiB now sample head (512 KiB), middle (256 KiB), and tail (256 KiB) within the same 1 MiB total budget so leading zero-padding cannot hide packed payloads while preserving `PE_SECTION_ENTROPY_LIMIT` (#80).
-- **Per-architecture PE-ML calibration (`DET-008c`, #81):** Applied SHA-256-pinned thresholds per PE architecture (`Win32: 0.99450`, `Win64: 0.99546`, `Dot_Net: 0.99790`) calibrated on `EMBER2024` W47-52 (`+3.84 pp` overall test TPR_u at `0.041%` FPR_u, `0/359` real benign hits; **81/81 mutations**).
+- **Per-architecture PE-ML calibration (`DET-008c`, #81):** Applied SHA-256-pinned thresholds per PE architecture (`Win32: 0.975267/0.994500`, `Win64: 0.991119/0.995465`, `Dot_Net: 0.994433/0.997899` vs. Spec-021b global `0.995464/0.997757`; `Dot_Net t_high` is stricter, `t_med` slightly lower) calibrated on `EMBER2024` W47-52 (`+3.84 pp` overall test TPR_u at `0.041%` FPR_u, `0/359` real benign hits; **81/81 mutations**).
 
 ## [1.3.0] - 2026-11-27
 

@@ -106,13 +106,54 @@ PE_ML_PER_ARCH_THRESHOLDS: dict[str, tuple[float, float]] = {
 }
 
 
+def _rva_to_file_offset(
+    data: bytes, sec_off: int, num_sections: int, rva: int
+) -> int | None:
+    """Resolve an RVA to a raw file offset using at most 256 section headers."""
+    n = len(data)
+    limit = min(num_sections, 256)
+    for idx in range(limit):
+        entry = sec_off + idx * 40
+        if entry + 40 > n:
+            return None
+        virt_size = struct.unpack_from("<I", data, entry + 8)[0]
+        virt_addr = struct.unpack_from("<I", data, entry + 12)[0]
+        raw_size = struct.unpack_from("<I", data, entry + 16)[0]
+        raw_ptr = struct.unpack_from("<I", data, entry + 20)[0]
+        span = max(virt_size, raw_size)
+        if span == 0:
+            continue
+        if virt_addr <= rva < virt_addr + span:
+            rel = rva - virt_addr
+            if rel >= raw_size:
+                return None
+            file_off = raw_ptr + rel
+            return file_off if 0 <= file_off <= n else None
+    return None
+
+
+def _has_valid_cor20_header(
+    data: bytes, sec_off: int, num_sections: int, clr_rva: int, clr_size: int
+) -> bool:
+    """Return True iff COM_DESCRIPTOR points to a backed IMAGE_COR20_HEADER."""
+    if clr_rva <= 0 or clr_size < 72:
+        return False
+    file_off = _rva_to_file_offset(data, sec_off, num_sections, clr_rva)
+    if file_off is None or file_off + 72 > len(data):
+        return False
+    cb = struct.unpack_from("<I", data, file_off)[0]
+    metadata_rva, metadata_size = struct.unpack_from("<II", data, file_off + 8)
+    return cb >= 72 and metadata_rva > 0 and metadata_size > 0
+
+
 def detect_pe_arch(data: bytes) -> str:
     """Classify PE header as ``Win32``, ``Win64``, ``Dot_Net``, or ``unknown``.
 
-    Pure bounds-checked header inspection without pefile. A PE32/PE32+ header
-    cannot execute as a different machine type under Windows, so per-arch
-    thresholds are immune to cross-architecture spoofing. For ``Dot_Net`` the
-    CLR data directory entry must declare at least a 72-byte COR20 header.
+    Pure bounds-checked header inspection without pefile. Enforces strict
+    ``(magic, machine)`` pairing (mismatch fails closed to ``unknown``) and
+    requires a section-backed ``IMAGE_COR20_HEADER`` (``cb >= 72`` plus
+    non-zero metadata RVA/size) before selecting ``Dot_Net`` thresholds, so an
+    8-byte forged ``DataDirectory[14]`` cannot downgrade native Win32/Win64 PEs.
     """
     n = len(data)
     if n < 64 or data[:2] != b"MZ":
@@ -123,28 +164,28 @@ def detect_pe_arch(data: bytes) -> str:
     if data[pe_off : pe_off + 4] != b"PE\x00\x00":
         return "unknown"
     machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+    num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
     opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
     opt_off = pe_off + 24
     if opt_size < 2 or opt_off + opt_size > n:
         return "unknown"
     magic = struct.unpack_from("<H", data, opt_off)[0]
-    if magic == 0x010B and opt_size >= 96 and opt_off + 96 <= n:
+    if magic == 0x010B and machine == 0x014C and opt_size >= 96:
+        base_arch = "Win32"
         num_dirs = struct.unpack_from("<I", data, opt_off + 92)[0]
         dd_off = opt_off + 96
-    elif magic == 0x020B and opt_size >= 112 and opt_off + 112 <= n:
+    elif magic == 0x020B and machine in (0x8664, 0xAA64) and opt_size >= 112:
+        base_arch = "Win64"
         num_dirs = struct.unpack_from("<I", data, opt_off + 108)[0]
         dd_off = opt_off + 112
     else:
         return "unknown"
     if num_dirs > 14 and dd_off + 15 * 8 <= opt_off + opt_size:
         clr_rva, clr_size = struct.unpack_from("<II", data, dd_off + 14 * 8)
-        if clr_rva > 0 and clr_size >= 72:
+        sec_off = opt_off + opt_size
+        if _has_valid_cor20_header(data, sec_off, num_sections, clr_rva, clr_size):
             return "Dot_Net"
-    if machine in (0x8664, 0xAA64):
-        return "Win64"
-    if machine == 0x014C:
-        return "Win32"
-    return "unknown"
+    return base_arch
 
 
 def resolve_pe_ml_thresholds(
