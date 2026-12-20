@@ -5,7 +5,7 @@ Model Artifact:
   - File      : rules/models/script_ml_v2.npz
   - License   : GPL-3.0-or-later (see top-level LICENSE file)
   - SHA-256   : 88836e743463e54e35dfb10576a08109d02005d184ca88e4259dc8ca023341d1
-  - Size      : 27,301 bytes (0.026 MiB; 164 trees, 160 numeric features)
+  - Size      : 49,787 bytes (0.047 MiB; 247 trees, 160 numeric features)
 
 Contents & Commercial Compatibility:
   The bundled script_ml_v2.npz archive contains exclusively numeric Gradient
