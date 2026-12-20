@@ -186,6 +186,13 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 1
+            if "PDF_STRUCT_ML_UNAVAILABLE" in output or "PDF_STRUCT_ML_SKIPPED" in output:
+                print(
+                    "FEHLER: Offline-PDF-Struktur-ML auf PDF-Probe ausgefallen oder übersprungen "
+                    "(PDF_STRUCT_ML_UNAVAILABLE/PDF_STRUCT_ML_SKIPPED) — Modell/Pin im Build prüfen.",
+                    file=sys.stderr,
+                )
+                return 1
             # 2. Unsigned benign PE probe: bundled PE-ML model must load cleanly
             #    (PE_ML_UNAVAILABLE must NOT appear).
             pe_probe = Path(tmp) / "benign_probe.exe"

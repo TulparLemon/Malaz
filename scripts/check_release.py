@@ -191,29 +191,37 @@ _ML_MODEL_LICENSES: tuple[tuple[str, str, str], ...] = (
         "rules/models/LICENSE-Script-ML.txt",
         "required GPL-3.0-or-later license & provenance file for bundled Script-ML model is missing",
     ),
+    (
+        "rules/models/license-rit-pdfmal-2026.txt",
+        "rules/models/LICENSE-RIT-PDFMal-2026.txt",
+        "required MIT license file for bundled RIT-PDFMal-2026 model is missing",
+    ),
 )
 _ML_MODEL_MAX_BYTES = 3 * 1024 * 1024
 _EXPECTED_ML_MODELS: frozenset[str] = frozenset(
     {
         "pe_ember2024_v1.npz",
         "pdf_ember2024_v1.npz",
+        "pdf_struct_ml_v1.npz",
         "script_ml_v1.npz",
     }
 )
 
 
 def _pinned_ml_model_sha256s() -> dict[str, str]:
-    """Load pinned SHA-256 constants from runtime PE-ML, PDF-ML, and Script-ML modules."""
+    """Load pinned SHA-256 constants from runtime PE-ML, PDF-ML, PDF-Struct-ML, and Script-ML modules."""
     src_dir = str(Path(__file__).resolve().parent.parent / "src")
     if src_dir not in sys.path:
         sys.path.insert(0, src_dir)
     from malaz.core.pdf_ml import PDF_ML_MODEL_SHA256
+    from malaz.core.pdf_struct_ml import PDF_STRUCT_ML_MODEL_SHA256
     from malaz.core.pe_ml import PE_ML_MODEL_SHA256
     from malaz.core.script_ml import SCRIPT_ML_MODEL_SHA256
 
     return {
         "pe_ember2024_v1.npz": (PE_ML_MODEL_SHA256 or "").strip().lower(),
         "pdf_ember2024_v1.npz": (PDF_ML_MODEL_SHA256 or "").strip().lower(),
+        "pdf_struct_ml_v1.npz": (PDF_STRUCT_ML_MODEL_SHA256 or "").strip().lower(),
         "script_ml_v1.npz": (SCRIPT_ML_MODEL_SHA256 or "").strip().lower(),
     }
 
