@@ -139,7 +139,7 @@ def _engine_badges(dispatcher) -> list[tuple[str, str, str]]:
     if not yara_engine.available:
         yara = (
             "error",
-            "yara-python fehlt — die Signatur-Engine ist komplett blind.",
+            "yara-x fehlt — die Signatur-Engine ist komplett blind.",
         )
     elif yara_engine.load_error:
         yara = (

@@ -226,7 +226,7 @@ def _count_rules(compiled) -> int:
     """Individual rules inside a compiled rule set (0 when not countable)."""
     try:
         return len(list(compiled))
-    except Exception:  # pragma: no cover - yara-python has no cheap counter
+    except Exception:  # pragma: no cover - yara-x has no cheap counter
         return 0
 
 
@@ -336,7 +336,7 @@ def update_signature_base_rules(
                 f"übersprungen) — gelten ab dem nächsten Scan."
             )
         else:
-            # Auch ohne yara-python wird zuerst ein vollständiger Nachbarbaum
+            # Auch ohne yara-x wird zuerst ein vollständiger Nachbarbaum
             # geschrieben und dann als Ganzes veröffentlicht.
             staging = Path(
                 tempfile.mkdtemp(prefix=f".{target_dir.name}.staging-", dir=target_dir.parent)
@@ -422,7 +422,7 @@ def describe_install() -> list[str]:
     else:
         lines.append("Bundle:      fehlt.")
     sources = [p.name for p in iter_rule_files(target_dir, (".yar", ".yara"))]
-    lines.append(f"Quell-Dateien: {len(sources)} (nur ohne yara-python erwartet)")
+    lines.append(f"Quell-Dateien: {len(sources)} (nur ohne yara-x erwartet)")
     attribution = target_dir / "README-signature-base.txt"
     licence = target_dir / "LICENSE-DRL-1.1.txt"
     names = [p.name for p in (attribution, licence) if p.is_file()]

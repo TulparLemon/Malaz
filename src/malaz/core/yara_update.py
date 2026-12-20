@@ -278,7 +278,7 @@ def update_external_rules(
                 f"vorkompiliert ({result.skipped} übersprungen) — gelten ab "
                 f"dem nächsten Scan.")
         else:
-            # Ohne yara-python werden die Quellen selbst installiert. Auch
+            # Ohne yara-x werden die Quellen selbst installiert. Auch
             # dieser Zweig darf keinen halben Feed hinterlassen: erst komplett
             # in eine Nachbarinstanz schreiben, dann den Baum veröffentlichen.
             staging = Path(
