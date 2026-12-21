@@ -39,8 +39,11 @@ from ..procio import (
     strip_scan_target,
     tool_output_truncated,
 )
-from .windows_av import _norm_file_key as _clam_norm_key
-from .windows_av import _safe_file_fingerprint as _clam_file_fingerprint
+from ._av_prefetch import (
+    PrefetchCache,
+    collect_eligible_files,
+    norm_file_key,
+)
 
 log = logging.getLogger(__name__)
 
@@ -201,8 +204,6 @@ def _db_load_failure(output: str) -> str:
     return ""
 
 
-
-
 _CLAM_LINE_OK_RE = re.compile(r"^(?P<path>.+?):\s+OK\s*$")
 _CLAM_LINE_FOUND_RE = re.compile(r"^(?P<path>.+?):\s+(?P<name>\S+)\s+FOUND\s*$")
 
@@ -261,8 +262,7 @@ class ClamAVScanner:
         # just because the user turned the stage off (BUG-037).
         self._clamscan, self._clamdscan = self._locate_binaries()
         self.database = self._locate_db()
-        self._prefetch_lock = threading.Lock()
-        self._prefetch_cache: dict[str, tuple[tuple[int, int], ClamAVResult]] = {}
+        self._prefetch: PrefetchCache[ClamAVResult] = PrefetchCache()
         if self.enabled:
             self.binary = self._choose_binary()
         else:
@@ -572,57 +572,42 @@ class ClamAVScanner:
             return cached
         return self._run(str(target))
 
+    def _prefetch_store(self) -> PrefetchCache[ClamAVResult] | None:
+        return getattr(self, "_prefetch", None)
+
     def _lookup_prefetch(self, target: Path) -> ClamAVResult | None:
-        cache = getattr(self, "_prefetch_cache", None)
-        if not cache:
+        store = self._prefetch_store()
+        if store is None:
             return None
-        fp = _clam_file_fingerprint(target)
-        if fp is None:
-            return None
-        key = _clam_norm_key(target)
-        lock = getattr(self, "_prefetch_lock", None)
-        if lock is not None:
-            with lock:
-                entry = cache.get(key)
-        else:
-            entry = cache.get(key)
-        if entry is None:
-            return None
-        cached_fp, result = entry
-        if cached_fp != fp:
-            return None
-        return result
+        return store.lookup(target)
 
     def clear_prefetch(self) -> None:
         """Drop any prefetched ClamAV batch results."""
-        with self._prefetch_lock:
-            self._prefetch_cache.clear()
+        store = self._prefetch_store()
+        if store is not None:
+            store.clear()
 
     def prefetch_directory(self, directory: Path, files: list[Path]) -> int:
         """Run one folder-level ClamAV scan (clamdscan --multiscan / clamscan -r).
 
         Fail-closed: only caches files explicitly reported as ``OK`` or ``FOUND``
-        and strictly below ``_daemon_size_limit()`` for ``clamd``.
+        and strictly below the effective file-size limit (for both ``clamscan``
+        and ``clamdscan``).
         """
         self.clear_prefetch()
-        if not self.available or self.binary is None or not files:
+        store = self._prefetch_store()
+        if store is None or not self.available or self.binary is None or not files:
             return 0
         if not directory.is_dir():
             return 0
-        root_real = os.path.normcase(os.path.realpath(str(directory)))
         is_clamscan = self.binary.name.lower().startswith("clamscan")
-        daemon_limit = 0 if is_clamscan else self._daemon_size_limit()
-        eligible: dict[str, tuple[int, int]] = {}
-        for f in files:
-            fp = _clam_file_fingerprint(f)
-            if fp is None:
-                continue
-            if daemon_limit and fp[0] > daemon_limit:
-                continue
-            key = _clam_norm_key(f)
-            if key == root_real or not key.startswith(root_real + os.sep):
-                continue
-            eligible[key] = fp
+        max_mb = max(1, config.CLAMAV_DAEMON_MAX_FILE_SIZE // config.MB)
+        if is_clamscan:
+            effective_limit = max_mb * config.MB
+        else:
+            dlim = self._daemon_size_limit()
+            effective_limit = dlim if dlim > 0 else config.CLAMAV_DAEMON_MAX_FILE_SIZE
+        eligible = collect_eligible_files(directory, files, max_file_size=effective_limit)
         if not eligible:
             return 0
 
@@ -630,7 +615,6 @@ class ClamAVScanner:
         args = [str(self.binary)]
         if is_clamscan:
             args += ["-r", "--no-summary"]
-            max_mb = max(1, config.CLAMAV_DAEMON_MAX_FILE_SIZE // config.MB)
             scan_mb = max(max_mb, config.CLAMAV_SCAN_MAX_SIZE // config.MB)
             args += [
                 f"--max-filesize={max_mb}M",
@@ -658,15 +642,17 @@ class ClamAVScanner:
         rc, raw_out, raw_err = proc
         if tool_output_truncated(proc) or rc not in (0, 1):
             return 0
-        output = self._decode(raw_out) + self._decode(raw_err)
+        output = self._decode(raw_out) + "\n" + self._decode(raw_err)
+        if _db_load_failure(output):
+            return 0
         if not is_clamscan and self._daemon_lost(output):
             return 0
 
-        new_cache: dict[str, tuple[tuple[int, int], ClamAVResult]] = {}
+        new_cache: dict[str, tuple[tuple[int, int, int, int], ClamAVResult]] = {}
         for line in output.splitlines():
             fm = _CLAM_LINE_FOUND_RE.match(line)
             if fm:
-                key = _clam_norm_key(fm.group("path"))
+                key = norm_file_key(fm.group("path"))
                 if key in eligible:
                     sig = fm.group("name")
                     new_cache[key] = (
@@ -682,7 +668,7 @@ class ClamAVScanner:
                 continue
             om = _CLAM_LINE_OK_RE.match(line)
             if om:
-                key = _clam_norm_key(om.group("path"))
+                key = norm_file_key(om.group("path"))
                 if key in eligible and key not in new_cache:
                     new_cache[key] = (
                         eligible[key],
@@ -693,8 +679,7 @@ class ClamAVScanner:
                             detail="ClamAV Batch-Scan: keine Bedrohungen gefunden.",
                         ),
                     )
-        with self._prefetch_lock:
-            self._prefetch_cache = new_cache
+        store.replace(new_cache)
         log.info(
             "ClamAV prefetch: %d/%d Dateien gecacht (rc=%s, dir=%s)",
             len(new_cache),

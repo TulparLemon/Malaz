@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 from pathlib import Path
 
@@ -227,3 +228,172 @@ def test_evaluation_scan_dir_calls_prefetch_and_clears(tmp_path):
     assert res == ["a.txt", "b.txt"]
     assert events[0] == ("prefetch", d, 2)
     assert events[-1] == ("clear",)
+
+
+def test_defender_prefetch_containerfile_plus_file_does_not_mask_unparsed_threat(
+    tmp_path, monkeypatch
+):
+    files = _make_files(tmp_path, ("archive.zip", "other.exe"))
+    d = tmp_path / "samples"
+    arc, other = files
+    sc = windows_av.WindowsDefenderScanner(enabled=False)
+    sc.enabled = True
+    sc.mpcmdrun = Path("C:/Fake/MpCmdRun.exe")
+    sc.disable_remediation = True
+
+    # 1 threat block with both containerfile: and file:, while summary says 2 threats!
+    out = (
+        f"Scanning {d} found 2 threats.\n"
+        "Threat                  : Trojan:Win32/ZipDrop\n"
+        f"    containerfile       : {arc}\n"
+        f"    file                : {arc}->inner.exe\n"
+    )
+    monkeypatch.setattr(windows_av, "run_tool", lambda args, timeout=None: (2, out.encode(), b""))
+    monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
+
+    assert sc.prefetch_directory(d, files) == 1
+    assert sc.scan_path(arc).threat_found is True
+    # other.exe MUST NOT be cached as clean!
+    assert sc._lookup_prefetch(other) is None
+
+
+def test_defender_prefetch_unresolved_path_and_arrow_filename(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("arrow.txt", "clean.txt"))
+    d = tmp_path / "samples"
+    arrow_f, clean_f = files
+    # 1) Literal '->' path in eligible (POSIX) resolves full path before splitting
+    lit = "/tmp/dir/a->b.txt"
+    lit_key = windows_av.norm_file_key(lit)
+    assert windows_av._resolve_mpcmdrun_path(lit, {lit_key: (1, 1, 1, 1)}) == lit_key
+    # Nested container path falls back to outer eligible path
+    arc_key = windows_av.norm_file_key(str(arrow_f))
+    assert (
+        windows_av._resolve_mpcmdrun_path(f"{arrow_f}->inner.exe", {arc_key: (1, 1, 1, 1)})
+        == arc_key
+    )
+    sc = windows_av.WindowsDefenderScanner(enabled=False)
+    sc.enabled = True
+    sc.mpcmdrun = Path("C:/Fake/MpCmdRun.exe")
+    sc.disable_remediation = True
+    monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
+
+    # 2) Unresolved path outside eligible -> MUST NOT cache clean_f as clean!
+    out_unres = (
+        f"Scanning {d} found 1 threats.\n"
+        "Threat                  : Trojan:Win32/Outside\n"
+        "    file                : C:\\Elsewhere\\mystery.exe\n"
+    )
+    monkeypatch.setattr(
+        windows_av, "run_tool", lambda args, timeout=None: (2, out_unres.encode(), b"")
+    )
+    assert sc.prefetch_directory(d, files) == 0
+    assert sc._lookup_prefetch(clean_f) is None
+
+
+def test_defender_prefetch_rc2_with_found_zero_threats_caches_nothing(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("a.txt", "b.txt"))
+    d = tmp_path / "samples"
+    sc = windows_av.WindowsDefenderScanner(enabled=False)
+    sc.enabled = True
+    sc.mpcmdrun = Path("C:/Fake/MpCmdRun.exe")
+    monkeypatch.setattr(
+        windows_av, "run_tool", lambda args, timeout=None: (2, b"found 0 threats", b"")
+    )
+    monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
+    assert sc.prefetch_directory(d, files) == 0
+
+
+def test_defender_prefetch_toctou_same_size_changed_mtime(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("a.txt",))
+    d = tmp_path / "samples"
+    sc = windows_av.WindowsDefenderScanner(enabled=False)
+    sc.enabled = True
+    sc.mpcmdrun = Path("C:/Fake/MpCmdRun.exe")
+    monkeypatch.setattr(
+        windows_av, "run_tool", lambda args, timeout=None: (0, b"found no threats", b"")
+    )
+    monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
+    assert sc.prefetch_directory(d, files) == 1
+    st = files[0].stat()
+    import os
+
+    os.utime(files[0], ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    assert sc._lookup_prefetch(files[0]) is None
+
+
+def test_clamscan_prefetch_enforces_max_filesize_limit(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("small.txt", "exact.bin"))
+    d = tmp_path / "samples"
+    small_f, exact_f = files
+    exact_f.write_bytes(b"Z" * 1024)
+
+    monkeypatch.setattr(clamav.config, "MB", 1024)
+    monkeypatch.setattr(clamav.config, "CLAMAV_DAEMON_MAX_FILE_SIZE", 1024)
+    monkeypatch.setattr(clamav.config, "CLAMAV_SCAN_MAX_SIZE", 2048)
+
+    sc = clamav.ClamAVScanner(enabled=False)
+    sc.enabled = True
+    sc.binary = Path("C:/Fake/clamscan.exe")
+    out = f"{small_f}: OK\n{exact_f}: OK\n"
+    monkeypatch.setattr(clamav, "run_tool", lambda args, timeout=None: (0, out.encode(), b""))
+    monkeypatch.setattr(clamav, "tool_output_truncated", lambda _p: False)
+
+    # exact_f has size == limit (1024) -> strictly excluded!
+    assert sc.prefetch_directory(d, files) == 1
+    assert sc.scan_path(small_f).clean is True
+    assert sc._lookup_prefetch(exact_f) is None
+
+
+def test_clamav_prefetch_discards_on_db_load_failure(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("a.txt",))
+    d = tmp_path / "samples"
+    sc = clamav.ClamAVScanner(enabled=False)
+    sc.enabled = True
+    sc.binary = Path("C:/Fake/clamscan.exe")
+    monkeypatch.setattr(
+        clamav,
+        "run_tool",
+        lambda args, timeout=None: (
+            0,
+            f"{files[0]}: OK\n".encode(),
+            b"LibClamAV Error: problem parsing database",
+        ),
+    )
+    monkeypatch.setattr(clamav, "tool_output_truncated", lambda _p: False)
+    assert sc.prefetch_directory(d, files) == 0
+
+
+def test_prefetch_confinement_rejects_outside_file(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("inside.txt",))
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"outside")
+    d = tmp_path / "samples"
+    sc = windows_av.WindowsDefenderScanner(enabled=False)
+    sc.enabled = True
+    sc.mpcmdrun = Path("C:/Fake/MpCmdRun.exe")
+    monkeypatch.setattr(
+        windows_av, "run_tool", lambda args, timeout=None: (0, b"found no threats", b"")
+    )
+    monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
+    assert sc.prefetch_directory(d, [*files, outside]) == 1
+    assert sc._lookup_prefetch(outside) is None
+
+
+def test_evaluation_scan_dir_clears_prefetch_even_when_prefetch_raises(tmp_path):
+    _make_files(tmp_path, ("a.txt",))
+    d = tmp_path / "samples"
+    cleared = []
+
+    class BoomDispatcher:
+        def prefetch_av(self, directory, fls):
+            raise RuntimeError("boom")
+
+        def scan_path(self, path):
+            return path.name
+
+        def clear_av_prefetch(self):
+            cleared.append(True)
+
+    with contextlib.suppress(RuntimeError):
+        _scan_dir(BoomDispatcher(), d)
+    assert cleared == [True]
