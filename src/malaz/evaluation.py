@@ -59,8 +59,14 @@ def _scan_dir(
     """
     files, truncated = expand_scan_paths([str(directory)])
     results = []
-    for path in files:
-        results.append(dispatcher.scan_path(path))
+    try:
+        if not truncated and hasattr(dispatcher, "prefetch_av"):
+            dispatcher.prefetch_av(directory, files)
+        for path in files:
+            results.append(dispatcher.scan_path(path))
+    finally:
+        if hasattr(dispatcher, "clear_av_prefetch"):
+            dispatcher.clear_av_prefetch()
     return results, truncated
 
 

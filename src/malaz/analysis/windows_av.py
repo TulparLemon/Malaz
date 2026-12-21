@@ -63,6 +63,11 @@ from ..procio import (
     strip_scan_target,
     tool_output_truncated,
 )
+from ._av_prefetch import (
+    PrefetchCache,
+    collect_eligible_files,
+    norm_file_key,
+)
 
 log = logging.getLogger(__name__)
 
@@ -144,7 +149,7 @@ def _strip_result_echo(output: str) -> str:
     "removed.pdf" or "scan aborted.pdf" cannot fake a signal any more.
     """
     lines = []
-    for line in output.splitlines():
+    for line in (ln.rstrip("\r") for ln in output.split("\n")):
         matches = list(_STRUCTURED_RESULT_RE.finditer(line))
         lines.append(line[matches[-1].start() :] if matches else line)
     return "\n".join(lines)
@@ -234,7 +239,7 @@ _SKIPPED_DE_OEM_RE = re.compile(r"(?i)\bwurden?[ \t]+\S{0,2}bersprungen\b")
 
 def _has_raw_skipped_line(output: str) -> bool:
     """Linear-time structured check for ``Scanning <path> was|were skipped.``."""
-    for line in output.splitlines():
+    for line in (ln.rstrip("\r") for ln in output.split("\n")):
         tokens = line.strip().lower().split()
         if (
             len(tokens) >= 4
@@ -317,6 +322,79 @@ def _platform_version_key(path: Path) -> tuple:
     return tuple(int(x) for x in nums) if nums else (0,)
 
 
+_FOUND_THREATS_COUNT_RE = re.compile(
+    r"^\s*Scanning\b.*\bfound\s+(\d+)\s+threats?\.?\s*$", re.IGNORECASE
+)
+_MPCMDRUN_THREAT_LINE_RE = re.compile(r"^\s*Threat\s*:\s*(.+?)\s*$", re.IGNORECASE)
+_MPCMDRUN_FILE_LINE_RE = re.compile(
+    r"^\s*(?:file|containerfile)\s*:\s*(.+?)\s*$", re.IGNORECASE
+)
+
+
+def _resolve_mpcmdrun_path(raw_path: str, eligible: dict) -> str | None:
+    """Resolve an MpCmdRun threat path against ``eligible``.
+
+    Only splits on ``->`` (nested container notation) when the full literal
+    path does not exist in ``eligible`` — protecting filenames containing ``->``.
+    """
+    cleaned = raw_path.strip().strip('"')
+    if not cleaned or "\x00" in cleaned:
+        return None
+    full_key = norm_file_key(cleaned)
+    if full_key in eligible:
+        return full_key
+    if "->" in cleaned:
+        outer = cleaned.split("->", 1)[0].strip()
+        if outer:
+            outer_key = norm_file_key(outer)
+            if outer_key in eligible:
+                return outer_key
+    return None
+
+
+def _parse_mpcmdrun_threat_blocks(
+    output: str, eligible: dict
+) -> tuple[dict[str, str], int, bool]:
+    """Parse ``Threat : ...`` blocks from MpCmdRun output (fail-closed).
+
+    Returns ``(hits_by_norm_path, parsed_threat_blocks, has_unresolved)``.
+    Counts **threat blocks** (not individual ``file:``/``containerfile:`` lines)
+    and flags ``has_unresolved=True`` whenever any threat block or resource line
+    cannot be mapped to a file in ``eligible``.
+    """
+    hits: dict[str, str] = {}
+    parsed_blocks = 0
+    has_unresolved = False
+
+    current_threat: str | None = None
+    block_matched_any = False
+
+    def _finish_block() -> None:
+        nonlocal current_threat, block_matched_any, has_unresolved
+        if current_threat is not None and not block_matched_any:
+            has_unresolved = True
+        current_threat = None
+        block_matched_any = False
+
+    for line in (ln.rstrip("\r") for ln in output.split("\n")):
+        tm = _MPCMDRUN_THREAT_LINE_RE.match(line)
+        if tm:
+            _finish_block()
+            current_threat = tm.group(1).strip() or "Threat"
+            parsed_blocks += 1
+            continue
+        fm = _MPCMDRUN_FILE_LINE_RE.match(line)
+        if fm:
+            key = _resolve_mpcmdrun_path(fm.group(1), eligible)
+            if key is None:
+                has_unresolved = True
+            else:
+                hits.setdefault(key, current_threat or "Threat")
+                block_matched_any = True
+
+    _finish_block()
+    return hits, parsed_blocks, has_unresolved
+
 @dataclass
 class AVResult:
     """Outcome of a Defender scan."""
@@ -358,6 +436,7 @@ class WindowsDefenderScanner:
             )
         elif self.mpcmdrun is not None:
             log.info("MpCmdRun gefunden: %s", self.mpcmdrun)
+        self._prefetch: PrefetchCache[AVResult] = PrefetchCache()
 
     # -- discovery --------------------------------------------------------- #
 
@@ -400,7 +479,148 @@ class WindowsDefenderScanner:
         if not target.is_file():
             return AVResult(skipped_reason="Datei existiert nicht auf dem Datenträger")
 
+        cached = self._lookup_prefetch(target)
+        if cached is not None:
+            return cached
+
         return self._run(str(target))
+
+    def _prefetch_store(self) -> PrefetchCache[AVResult] | None:
+        return getattr(self, "_prefetch", None)
+
+    def _lookup_prefetch(self, target: Path) -> AVResult | None:
+        store = self._prefetch_store()
+        if store is None:
+            return None
+        return store.lookup(target)
+
+    def clear_prefetch(self) -> None:
+        """Drop any prefetched batch scan results."""
+        store = self._prefetch_store()
+        if store is not None:
+            store.clear()
+
+    def prefetch_directory(self, directory: Path, files: list[Path]) -> int:
+        """Run one folder-level MpCmdRun scan to avoid per-file cold starts.
+
+        Fail-closed: on timeout, truncation, skipped/failed/remediated output,
+        ``rc == 2`` with 0 threats, or any unresolved threat path/block,
+        unverified files are NOT cached as clean and fall back to per-file
+        ``scan_path()``.
+        """
+        self.clear_prefetch()
+        store = self._prefetch_store()
+        if store is None or not self.available or self.mpcmdrun is None or not files:
+            return 0
+        if not directory.is_dir():
+            return 0
+        eligible = collect_eligible_files(directory, files)
+        if not eligible:
+            return 0
+
+        dir_target = os.path.realpath(str(directory))
+        args = [
+            str(self.mpcmdrun),
+            "-Scan",
+            "-ScanType",
+            str(config.AV_SCAN_TYPE),
+            "-File",
+            dir_target,
+        ]
+        if self.disable_remediation:
+            args.append("-DisableRemediation")
+        timeout = max(self.timeout, min(900, 60 + len(eligible)))
+        try:
+            proc = run_tool(args, timeout=timeout)
+        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            return 0
+        except Exception as exc:
+            log.warning("MpCmdRun prefetch fehlgeschlagen: %s: %s", type(exc).__name__, exc)
+            return 0
+
+        rc, raw_out, raw_err = proc
+        if tool_output_truncated(proc):
+            log.warning("MpCmdRun prefetch Ausgabe abgeschnitten -> Einzelscan-Fallback")
+            return 0
+        output = self._decode(raw_out) + "\n" + self._decode(raw_err)
+        analysis_text = _strip_result_echo(strip_scan_target(output, dir_target))
+        if (
+            _looks_disabled(analysis_text)
+            or _looks_like_scan_failure(analysis_text)
+            or _remediation_detected(analysis_text)
+            or _has_raw_skipped_line(output)
+            or _looks_skipped(analysis_text)
+        ):
+            log.info("MpCmdRun prefetch nicht eindeutig (rc=%s) -> Einzelscan-Fallback", rc)
+            return 0
+
+        new_cache: dict[str, tuple[tuple[int, int, int, int], AVResult]] = {}
+        verdict = _merge_verdicts(_structured_verdict(output), _verdict_from_output(analysis_text))
+        if rc == 0 and verdict == "clean":
+            res_clean = AVResult(
+                scanned=True,
+                threat_found=False,
+                returncode=0,
+                detail="Windows Defender Batch-Scan: keine Bedrohungen gefunden.",
+            )
+            for key, fp in eligible.items():
+                new_cache[key] = (fp, res_clean)
+        elif rc == 2 or verdict == "threat":
+            hits, parsed_blocks, has_unresolved = _parse_mpcmdrun_threat_blocks(output, eligible)
+            # MAJ-1: match against target-stripped analysis_text so folder names
+            # like 'found 1 threats' cannot spoof the summary count; require an
+            # unambiguous single count.
+            stripped_out = strip_scan_target(output, dir_target)
+            raw_counts = [
+                m.group(1)
+                for ln in (raw_ln.rstrip("\r") for raw_ln in stripped_out.split("\n"))
+                if not _MPCMDRUN_THREAT_LINE_RE.match(ln)
+                and not _MPCMDRUN_FILE_LINE_RE.match(ln)
+                and (m := _FOUND_THREATS_COUNT_RE.match(ln)) is not None
+            ]
+            reported_count = int(raw_counts[0]) if len(raw_counts) == 1 else -1
+            for key, fp in eligible.items():
+                if key in hits:
+                    tname = hits[key]
+                    new_cache[key] = (
+                        fp,
+                        AVResult(
+                            scanned=True,
+                            threat_found=True,
+                            returncode=rc,
+                            detail=f"Windows Defender (Batch-Scan): {tname}",
+                        ),
+                    )
+            # Fail-closed: only cache non-hit files as clean when Defender
+            # reported >0 threats, at least one resolved hit exists, every
+            # reported threat block was parsed, AND no entry was unresolved.
+            if (
+                reported_count > 0
+                and len(hits) > 0
+                and parsed_blocks == reported_count
+                and not has_unresolved
+            ):
+                res_clean = AVResult(
+                    scanned=True,
+                    threat_found=False,
+                    returncode=0,
+                    detail="Windows Defender Batch-Scan: keine Bedrohungen gefunden.",
+                )
+                for key, fp in eligible.items():
+                    if key not in new_cache:
+                        new_cache[key] = (fp, res_clean)
+        else:
+            return 0
+
+        store.replace(new_cache)
+        log.info(
+            "MpCmdRun prefetch: %d/%d Dateien gecacht (rc=%s, dir=%s)",
+            len(new_cache),
+            len(eligible),
+            rc,
+            directory.name,
+        )
+        return len(new_cache)
 
     def scan_bytes(self, data: bytes, suffix: str = ".bin") -> AVResult:
         """Scan in-memory bytes by staging them to a secure temp file."""

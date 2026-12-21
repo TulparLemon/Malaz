@@ -467,6 +467,21 @@ class Dispatcher:
 
     # -- public API -------------------------------------------------------- #
 
+    def prefetch_av(self, directory: Path, files: list[Path]) -> None:
+        """Optionally warm Defender/ClamAV caches for a folder scan (fail-closed)."""
+        for sc in (self.av_scanner, self.clam_scanner):
+            if getattr(sc, "available", False) and hasattr(sc, "prefetch_directory"):
+                try:
+                    sc.prefetch_directory(directory, files)
+                except Exception as exc:
+                    log.warning("AV-Prefetch fehlgeschlagen: %s: %s", type(exc).__name__, exc)
+
+    def clear_av_prefetch(self) -> None:
+        """Release any prefetched AV results from a folder scan."""
+        for sc in (self.av_scanner, self.clam_scanner):
+            if hasattr(sc, "clear_prefetch"):
+                sc.clear_prefetch()
+
     def scan_path(self, path: str | Path) -> ScanResult:
         """Scan a file on disk (top-level entry point)."""
         self._log_engine_overview()
