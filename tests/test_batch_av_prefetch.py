@@ -532,11 +532,16 @@ def test_prefetch_blocks_unicode_line_separator_injection(tmp_path, monkeypatch)
     sc_d = windows_av.WindowsDefenderScanner(enabled=False)
     sc_d.enabled = True
     sc_d.mpcmdrun = Path("C:/Fake/MpCmdRun.exe")
+    # MAJ-6: payload with embedded U+2028 + file: + Threat: would give parsed_blocks==2
+    # and has_unresolved==False under splitlines(), silently caching files[1] as clean!
     out_d = (
         f"Scanning {d} found 2 threats.\n"
-        f"Threat : Fake\u2028Threat : Injected\n"
+        f"Threat : Fake\u2028    file : {files[0]}\u2028Threat : Injected\n"
         f"    file : {files[0]}\n"
     )
+    elig = {windows_av.norm_file_key(f): (1, 1, 1, 1) for f in files}
+    _hits, parsed_blocks, _unres = windows_av._parse_mpcmdrun_threat_blocks(out_d, elig)
+    assert parsed_blocks == 1
     monkeypatch.setattr(windows_av, "run_tool", lambda args, timeout=None: (2, out_d.encode(), b""))
     monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
     assert sc_d.prefetch_directory(d, files) == 1
@@ -598,3 +603,36 @@ def test_dispatcher_prefetch_isolates_scanner_exception(tmp_path):
     disp.prefetch_av(d, files)
     disp.clear_av_prefetch()
     assert events == ["av_boom", "clam_ok", "av_clear", "clam_clear"]
+
+
+def test_clamav_prefetch_posix_walk_rejects_nested_newline_not_in_files(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("a.txt",))
+    d = tmp_path / "samples"
+    sc = clamav.ClamAVScanner(enabled=False)
+    sc.enabled = True
+    sc.binary = Path("C:/Fake/clamdscan.exe")
+    monkeypatch.setattr(sc, "_daemon_size_limit", lambda: 1024 * 1024)
+    monkeypatch.setattr(clamav.os, "name", "posix")
+    monkeypatch.setattr(
+        clamav.os,
+        "walk",
+        lambda _dir, followlinks=False: [(str(d), ["sub"], ["bad\nname.txt"])],
+    )
+    assert sc.prefetch_directory(d, files) == 0
+
+
+def test_defender_prefetch_ignores_scanning_line_inside_threat_or_file(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("a.exe", "b.exe"))
+    d = tmp_path / "samples"
+    sc = windows_av.WindowsDefenderScanner(enabled=False)
+    sc.enabled = True
+    sc.mpcmdrun = Path("C:/Fake/MpCmdRun.exe")
+    out = (
+        f"Ueberpruefe {d}: 2 Bedrohungen gefunden.\n"
+        f"Threat : Scanning {d} found 1 threats.\n"
+        f"    file : {files[0]}\n"
+    )
+    monkeypatch.setattr(windows_av, "run_tool", lambda args, timeout=None: (2, out.encode(), b""))
+    monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
+    assert sc.prefetch_directory(d, files) == 1
+    assert sc._lookup_prefetch(files[1]) is None

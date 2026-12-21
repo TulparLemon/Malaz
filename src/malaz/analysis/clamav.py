@@ -628,6 +628,8 @@ class ClamAVScanner:
             return 0
 
         dir_target = os.path.realpath(str(directory))
+        if "\n" in dir_target or "\r" in dir_target:
+            return 0
         args = [str(self.binary)]
         if is_clamscan:
             args += ["-r", "--no-summary"]
@@ -668,7 +670,10 @@ class ClamAVScanner:
         for line in (ln.rstrip("\r") for ln in output.split("\n")):
             fm = _CLAM_LINE_FOUND_RE.match(line)
             if fm:
-                key = norm_file_key(fm.group("path"))
+                raw_p = fm.group("path")
+                if "\x00" in raw_p:
+                    continue
+                key = norm_file_key(raw_p)
                 if key in eligible:
                     sig = fm.group("name")
                     new_cache[key] = (
@@ -684,7 +689,10 @@ class ClamAVScanner:
                 continue
             om = _CLAM_LINE_OK_RE.match(line)
             if om:
-                key = norm_file_key(om.group("path"))
+                raw_p = om.group("path")
+                if "\x00" in raw_p:
+                    continue
+                key = norm_file_key(raw_p)
                 if key in eligible and key not in new_cache:
                     new_cache[key] = (
                         eligible[key],

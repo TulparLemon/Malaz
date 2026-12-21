@@ -239,7 +239,7 @@ _SKIPPED_DE_OEM_RE = re.compile(r"(?i)\bwurden?[ \t]+\S{0,2}bersprungen\b")
 
 def _has_raw_skipped_line(output: str) -> bool:
     """Linear-time structured check for ``Scanning <path> was|were skipped.``."""
-    for line in output.splitlines():
+    for line in (ln.rstrip("\r") for ln in output.split("\n")):
         tokens = line.strip().lower().split()
         if (
             len(tokens) >= 4
@@ -338,7 +338,7 @@ def _resolve_mpcmdrun_path(raw_path: str, eligible: dict) -> str | None:
     path does not exist in ``eligible`` — protecting filenames containing ``->``.
     """
     cleaned = raw_path.strip().strip('"')
-    if not cleaned:
+    if not cleaned or "\x00" in cleaned:
         return None
     full_key = norm_file_key(cleaned)
     if full_key in eligible:
@@ -376,7 +376,7 @@ def _parse_mpcmdrun_threat_blocks(
         current_threat = None
         block_matched_any = False
 
-    for line in output.splitlines():
+    for line in (ln.rstrip("\r") for ln in output.split("\n")):
         tm = _MPCMDRUN_THREAT_LINE_RE.match(line)
         if tm:
             _finish_block()
