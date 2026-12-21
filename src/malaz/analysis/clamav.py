@@ -608,8 +608,10 @@ class ClamAVScanner:
             return 0
         if os.name != "nt":
             try:
-                for entry in os.scandir(directory):
-                    if "\n" in entry.name or "\r" in entry.name:
+                for _root, dirnames, filenames in os.walk(directory, followlinks=False):
+                    if any(("\n" in n or "\r" in n) for n in dirnames) or any(
+                        ("\n" in n or "\r" in n) for n in filenames
+                    ):
                         return 0
             except OSError:
                 return 0
@@ -663,7 +665,7 @@ class ClamAVScanner:
             return 0
 
         new_cache: dict[str, tuple[tuple[int, int, int, int], ClamAVResult]] = {}
-        for line in output.splitlines():
+        for line in (ln.rstrip("\r") for ln in output.split("\n")):
             fm = _CLAM_LINE_FOUND_RE.match(line)
             if fm:
                 key = norm_file_key(fm.group("path"))

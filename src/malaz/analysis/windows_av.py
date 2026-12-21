@@ -149,7 +149,7 @@ def _strip_result_echo(output: str) -> str:
     "removed.pdf" or "scan aborted.pdf" cannot fake a signal any more.
     """
     lines = []
-    for line in output.splitlines():
+    for line in (ln.rstrip("\r") for ln in output.split("\n")):
         matches = list(_STRUCTURED_RESULT_RE.finditer(line))
         lines.append(line[matches[-1].start() :] if matches else line)
     return "\n".join(lines)
@@ -322,7 +322,9 @@ def _platform_version_key(path: Path) -> tuple:
     return tuple(int(x) for x in nums) if nums else (0,)
 
 
-_FOUND_THREATS_COUNT_RE = re.compile(r"found\s+(\d+)\s+threats?", re.IGNORECASE)
+_FOUND_THREATS_COUNT_RE = re.compile(
+    r"^\s*Scanning\b.*\bfound\s+(\d+)\s+threats?\.?\s*$", re.IGNORECASE
+)
 _MPCMDRUN_THREAT_LINE_RE = re.compile(r"^\s*Threat\s*:\s*(.+?)\s*$", re.IGNORECASE)
 _MPCMDRUN_FILE_LINE_RE = re.compile(
     r"^\s*(?:file|containerfile)\s*:\s*(.+?)\s*$", re.IGNORECASE
@@ -568,7 +570,14 @@ class WindowsDefenderScanner:
             # MAJ-1: match against target-stripped analysis_text so folder names
             # like 'found 1 threats' cannot spoof the summary count; require an
             # unambiguous single count.
-            raw_counts = _FOUND_THREATS_COUNT_RE.findall(analysis_text)
+            stripped_out = strip_scan_target(output, dir_target)
+            raw_counts = [
+                m.group(1)
+                for ln in (raw_ln.rstrip("\r") for raw_ln in stripped_out.split("\n"))
+                if not _MPCMDRUN_THREAT_LINE_RE.match(ln)
+                and not _MPCMDRUN_FILE_LINE_RE.match(ln)
+                and (m := _FOUND_THREATS_COUNT_RE.match(ln)) is not None
+            ]
             reported_count = int(raw_counts[0]) if len(raw_counts) == 1 else -1
             for key, fp in eligible.items():
                 if key in hits:

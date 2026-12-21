@@ -472,3 +472,129 @@ def test_clamav_prefetch_existing_test_uses_nonzero_limit(tmp_path, monkeypatch)
     )
     monkeypatch.setattr(clamav, "tool_output_truncated", lambda _p: False)
     assert sc.prefetch_directory(d, files) == 1
+
+
+def test_defender_prefetch_filename_spoof_with_localized_summary(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("found 1 threats.exe", "other.exe"))
+    d = tmp_path / "samples"
+    spoof, other = files
+    sc = windows_av.WindowsDefenderScanner(enabled=False)
+    sc.enabled = True
+    sc.mpcmdrun = Path("C:/Fake/MpCmdRun.exe")
+    sc.disable_remediation = True
+    # Localized summary does not match English regex; filename holds 'found 1 threats'.
+    out = (
+        f"Ueberpruefe {d}: 2 Bedrohungen gefunden.\n"
+        "Threat                  : Trojan:Win32/Spoof\n"
+        f"    file                : {spoof}\n"
+    )
+    monkeypatch.setattr(windows_av, "run_tool", lambda args, timeout=None: (2, out.encode(), b""))
+    monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
+    assert sc.prefetch_directory(d, files) == 1
+    assert sc.scan_path(spoof).threat_found is True
+    assert sc._lookup_prefetch(other) is None
+
+
+def test_defender_prefetch_parsed_blocks_gt_reported_count_fail_closed(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("a.exe", "b.exe", "clean.txt"))
+    d = tmp_path / "samples"
+    sc = windows_av.WindowsDefenderScanner(enabled=False)
+    sc.enabled = True
+    sc.mpcmdrun = Path("C:/Fake/MpCmdRun.exe")
+    out = (
+        f"Scanning {d} found 1 threats.\n"
+        "Threat                  : Trojan:Win32/One\n"
+        f"    file                : {files[0]}\n"
+        "Threat                  : Trojan:Win32/Two\n"
+        f"    file                : {files[1]}\n"
+    )
+    monkeypatch.setattr(windows_av, "run_tool", lambda args, timeout=None: (2, out.encode(), b""))
+    monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
+    # 2 blocks != 1 reported -> only confirmed hits cached, clean.txt falls back!
+    assert sc.prefetch_directory(d, files) == 2
+    assert sc._lookup_prefetch(files[2]) is None
+
+
+def test_prefetch_blocks_unicode_line_separator_injection(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("victim.exe", "clean.txt"))
+    d = tmp_path / "samples"
+    # ClamAV: U+2028 must NOT split lines to forge '<victim>: OK'
+    sc_c = clamav.ClamAVScanner(enabled=False)
+    sc_c.enabled = True
+    sc_c.binary = Path("C:/Fake/clamdscan.exe")
+    monkeypatch.setattr(sc_c, "_daemon_size_limit", lambda: 1024 * 1024)
+    evil_c = f"{d}/a\u2028{files[0]}: OK\u2028b: OK\n"
+    monkeypatch.setattr(clamav, "run_tool", lambda args, timeout=None: (0, evil_c.encode(), b""))
+    monkeypatch.setattr(clamav, "tool_output_truncated", lambda _p: False)
+    assert sc_c.prefetch_directory(d, files) == 0
+
+    # Defender: U+2028 inside Threat line must NOT inject a fake Threat block
+    sc_d = windows_av.WindowsDefenderScanner(enabled=False)
+    sc_d.enabled = True
+    sc_d.mpcmdrun = Path("C:/Fake/MpCmdRun.exe")
+    out_d = (
+        f"Scanning {d} found 2 threats.\n"
+        f"Threat : Fake\u2028Threat : Injected\n"
+        f"    file : {files[0]}\n"
+    )
+    monkeypatch.setattr(windows_av, "run_tool", lambda args, timeout=None: (2, out_d.encode(), b""))
+    monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
+    assert sc_d.prefetch_directory(d, files) == 1
+    assert sc_d._lookup_prefetch(files[1]) is None
+
+
+def test_evaluation_scan_dir_skips_prefetch_when_truncated(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("a.txt",))
+    d = tmp_path / "samples"
+    called = []
+    monkeypatch.setattr("malaz.evaluation.expand_scan_paths", lambda _p: (files, True))
+
+    class FakeD:
+        def prefetch_av(self, directory, fls):
+            called.append("prefetch")
+
+        def scan_path(self, path):
+            return path.name
+
+        def clear_av_prefetch(self):
+            called.append("clear")
+
+    res, truncated = _scan_dir(FakeD(), d)
+    assert truncated is True
+    assert res == ["a.txt"]
+    assert called == ["clear"]
+
+
+def test_dispatcher_prefetch_isolates_scanner_exception(tmp_path):
+    from malaz.core.dispatcher import Dispatcher
+
+    files = _make_files(tmp_path, ("a.txt",))
+    d = tmp_path / "samples"
+    events = []
+
+    class BadAV:
+        available = True
+
+        def prefetch_directory(self, directory, fls):
+            events.append("av_boom")
+            raise OSError("boom")
+
+        def clear_prefetch(self):
+            events.append("av_clear")
+
+    class GoodClam:
+        available = True
+
+        def prefetch_directory(self, directory, fls):
+            events.append("clam_ok")
+            return 1
+
+        def clear_prefetch(self):
+            events.append("clam_clear")
+
+    disp = Dispatcher.__new__(Dispatcher)
+    disp.av_scanner = BadAV()
+    disp.clam_scanner = GoodClam()
+    disp.prefetch_av(d, files)
+    disp.clear_av_prefetch()
+    assert events == ["av_boom", "clam_ok", "av_clear", "clam_clear"]
