@@ -457,7 +457,7 @@ class Dispatcher:
             log.info("[Engines] ClamAV: deaktiviert (Konfiguration)")
 
         if not self.yara.available:
-            log.warning("[Engines] YARA: nicht verfügbar (yara-python fehlt)")
+            log.warning("[Engines] YARA: nicht verfügbar (yara-x fehlt)")
         elif self.yara.load_error:
             log.warning("[Engines] YARA: Regelfehler: %s", self.yara.load_error)
 

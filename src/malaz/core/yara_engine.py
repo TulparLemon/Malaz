@@ -533,7 +533,7 @@ class YaraEngine:
     def scan_file_with_status(self, path) -> YaraScanOutcome:
         """Scan a whole file from disk (mmap), used for large files.
 
-        The file is never loaded into a Python bytes buffer; yara-python maps
+        The file is never loaded into a Python bytes buffer; yara-x scans
         it internally. A missing/unreadable file degrades to a scan error,
         which the pipeline turns into a visible incomplete finding.
         """
