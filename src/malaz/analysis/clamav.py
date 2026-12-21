@@ -602,11 +602,25 @@ class ClamAVScanner:
             return 0
         is_clamscan = self.binary.name.lower().startswith("clamscan")
         max_mb = max(1, config.CLAMAV_DAEMON_MAX_FILE_SIZE // config.MB)
+        # MAJ-2: reject folder prefetch if any filename contains CR/LF (prevents
+        # POSIX line-injection forging '<eligible>: OK' lines in stdout).
+        if any(("\n" in str(f) or "\r" in str(f)) for f in files):
+            return 0
+        if os.name != "nt":
+            try:
+                for entry in os.scandir(directory):
+                    if "\n" in entry.name or "\r" in entry.name:
+                        return 0
+            except OSError:
+                return 0
         if is_clamscan:
             effective_limit = max_mb * config.MB
         else:
             dlim = self._daemon_size_limit()
-            effective_limit = dlim if dlim > 0 else config.CLAMAV_DAEMON_MAX_FILE_SIZE
+            # NIT-2: unknown/unreadable daemon size limit -> fail-closed fallback.
+            if dlim <= 0:
+                return 0
+            effective_limit = dlim
         eligible = collect_eligible_files(directory, files, max_file_size=effective_limit)
         if not eligible:
             return 0

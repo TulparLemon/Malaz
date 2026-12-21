@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import subprocess
 from pathlib import Path
 
@@ -191,7 +192,7 @@ def test_clamav_prefetch_discards_on_truncation_or_daemon_loss(tmp_path, monkeyp
     sc = clamav.ClamAVScanner(enabled=False)
     sc.enabled = True
     sc.binary = Path("C:/Fake/clamdscan.exe")
-    monkeypatch.setattr(sc, "_daemon_size_limit", lambda: 0)
+    monkeypatch.setattr(sc, "_daemon_size_limit", lambda: 1024 * 1024)
 
     out = f"{files[0]}: OK\n"
     monkeypatch.setattr(clamav, "run_tool", lambda args, timeout=None: (0, out.encode(), b""))
@@ -315,8 +316,6 @@ def test_defender_prefetch_toctou_same_size_changed_mtime(tmp_path, monkeypatch)
     monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
     assert sc.prefetch_directory(d, files) == 1
     st = files[0].stat()
-    import os
-
     os.utime(files[0], ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
     assert sc._lookup_prefetch(files[0]) is None
 
@@ -397,3 +396,79 @@ def test_evaluation_scan_dir_clears_prefetch_even_when_prefetch_raises(tmp_path)
     with contextlib.suppress(RuntimeError):
         _scan_dir(BoomDispatcher(), d)
     assert cleared == [True]
+
+
+def test_defender_prefetch_folder_name_spoof_cannot_mask_threat(tmp_path, monkeypatch):
+    spoof_dir = tmp_path / "found 1 threats"
+    spoof_dir.mkdir()
+    bad = spoof_dir / "bad.exe"
+    other = spoof_dir / "other.exe"
+    bad.write_bytes(b"bad")
+    other.write_bytes(b"other")
+    files = [bad, other]
+
+    sc = windows_av.WindowsDefenderScanner(enabled=False)
+    sc.enabled = True
+    sc.mpcmdrun = Path("C:/Fake/MpCmdRun.exe")
+    sc.disable_remediation = True
+
+    # Folder name echoes 'found 1 threats', real summary says 2 threats, only 1 block parsed!
+    out = (
+        f"Scanning {spoof_dir} found 2 threats.\n"
+        "Threat                  : Trojan:Win32/Real\n"
+        f"    file                : {bad}\n"
+    )
+    monkeypatch.setattr(windows_av, "run_tool", lambda args, timeout=None: (2, out.encode(), b""))
+    monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
+
+    assert sc.prefetch_directory(spoof_dir, files) == 1
+    assert sc.scan_path(bad).threat_found is True
+    assert sc._lookup_prefetch(other) is None
+
+
+def test_defender_prefetch_failure_clears_stale_cache(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("a.txt",))
+    d = tmp_path / "samples"
+    sc = windows_av.WindowsDefenderScanner(enabled=False)
+    sc.enabled = True
+    sc.mpcmdrun = Path("C:/Fake/MpCmdRun.exe")
+    monkeypatch.setattr(windows_av, "tool_output_truncated", lambda _p: False)
+    monkeypatch.setattr(
+        windows_av, "run_tool", lambda args, timeout=None: (0, b"found no threats", b"")
+    )
+    assert sc.prefetch_directory(d, files) == 1
+    assert sc._lookup_prefetch(files[0]) is not None
+    # Follow-up failure must clear previous cache entry!
+    monkeypatch.setattr(
+        windows_av, "run_tool", lambda args, timeout=None: (0, b"Scan was skipped", b"")
+    )
+    assert sc.prefetch_directory(d, files) == 0
+    assert sc._lookup_prefetch(files[0]) is None
+
+
+def test_clamav_prefetch_rejects_newline_filename_and_zero_daemon_limit(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("a.txt",))
+    d = tmp_path / "samples"
+    sc = clamav.ClamAVScanner(enabled=False)
+    sc.enabled = True
+    sc.binary = Path("C:/Fake/clamdscan.exe")
+    # Zero/unknown daemon limit -> fail-closed skip
+    monkeypatch.setattr(sc, "_daemon_size_limit", lambda: 0)
+    assert sc.prefetch_directory(d, files) == 0
+    # Valid limit, but newline path injection in files -> fail-closed skip
+    monkeypatch.setattr(sc, "_daemon_size_limit", lambda: 1024 * 1024)
+    assert sc.prefetch_directory(d, [Path(f"{d}/evil\n{files[0]}: OK")]) == 0
+
+
+def test_clamav_prefetch_existing_test_uses_nonzero_limit(tmp_path, monkeypatch):
+    files = _make_files(tmp_path, ("ok.txt",))
+    d = tmp_path / "samples"
+    sc = clamav.ClamAVScanner(enabled=False)
+    sc.enabled = True
+    sc.binary = Path("C:/Fake/clamdscan.exe")
+    monkeypatch.setattr(sc, "_daemon_size_limit", lambda: 1024 * 1024)
+    monkeypatch.setattr(
+        clamav, "run_tool", lambda args, timeout=None: (0, f"{files[0]}: OK\n".encode(), b"")
+    )
+    monkeypatch.setattr(clamav, "tool_output_truncated", lambda _p: False)
+    assert sc.prefetch_directory(d, files) == 1

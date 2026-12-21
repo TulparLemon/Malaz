@@ -322,8 +322,6 @@ def _platform_version_key(path: Path) -> tuple:
     return tuple(int(x) for x in nums) if nums else (0,)
 
 
-
-
 _FOUND_THREATS_COUNT_RE = re.compile(r"found\s+(\d+)\s+threats?", re.IGNORECASE)
 _MPCMDRUN_THREAT_LINE_RE = re.compile(r"^\s*Threat\s*:\s*(.+?)\s*$", re.IGNORECASE)
 _MPCMDRUN_FILE_LINE_RE = re.compile(
@@ -567,8 +565,11 @@ class WindowsDefenderScanner:
                 new_cache[key] = (fp, res_clean)
         elif rc == 2 or verdict == "threat":
             hits, parsed_blocks, has_unresolved = _parse_mpcmdrun_threat_blocks(output, eligible)
-            count_match = _FOUND_THREATS_COUNT_RE.search(output)
-            reported_count = int(count_match.group(1)) if count_match else -1
+            # MAJ-1: match against target-stripped analysis_text so folder names
+            # like 'found 1 threats' cannot spoof the summary count; require an
+            # unambiguous single count.
+            raw_counts = _FOUND_THREATS_COUNT_RE.findall(analysis_text)
+            reported_count = int(raw_counts[0]) if len(raw_counts) == 1 else -1
             for key, fp in eligible.items():
                 if key in hits:
                     tname = hits[key]
@@ -587,7 +588,7 @@ class WindowsDefenderScanner:
             if (
                 reported_count > 0
                 and len(hits) > 0
-                and parsed_blocks >= reported_count
+                and parsed_blocks == reported_count
                 and not has_unresolved
             ):
                 res_clean = AVResult(
