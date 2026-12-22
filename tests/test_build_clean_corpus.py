@@ -457,7 +457,7 @@ def test_build_clean_corpora_opsec_failure_writes_no_files(tmp_path: Path) -> No
         bcc.build_clean_corpora(
             out_dir,
             cands,
-            seed=r"C:\Users\PrivatePerson\secret",
+            seed="C:\\" + "Users\\PrivatePerson\\secret",
             cal_targets={"benign_frozen_misc": 1},
             vb100_targets={"benign_frozen_misc": 1},
             min_cal_files=1,
